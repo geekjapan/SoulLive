@@ -4,7 +4,6 @@ const names = {
   mouth: 'ParamMouthOpenY', leftEye: 'ParamEyeLOpen', rightEye: 'ParamEyeROpen',
   yaw: 'ParamAngleX', pitch: 'ParamAngleY', roll: 'ParamAngleZ'
 } as const
-export class UnsupportedFormat extends Error {}
 
 function rigOf(mouth: Axis, axisOf: (name: string) => Axis | undefined): Rig {
   const rig: Rig = { mouth }
@@ -17,15 +16,10 @@ function rigOf(mouth: Axis, axisOf: (name: string) => Axis | undefined): Rig {
 
 export async function inspectModel(bytes: Uint8Array, format: Format): Promise<Rig> {
   if (format !== 'iki') return inspect(bytes)
-  // The Iki reader is a separate module. Resolve it at run time so its absence stays an explicit failure.
-  const path: string = './iki.js'
-  let reader: { readIki(bytes: Uint8Array): { mouth: Axis, axes: readonly Axis[] } }
-  try {
-    reader = await import(path)
-  } catch (cause) {
-    throw new UnsupportedFormat('Iki を読み込む部品が組み込まれていません。INP または INX を選択してください。', { cause })
-  }
-  const { mouth, axes } = reader.readIki(bytes)
+  // Pages that only open Soul2D files do not load the Iki reader.
+  const { checkPixels, readIki } = await import('./iki.js')
+  const { mouth, axes, model } = readIki(bytes)
+  await checkPixels(model.textures ?? [])
   return rigOf(mouth, name => axes.find(axis => axis.name === name))
 }
 

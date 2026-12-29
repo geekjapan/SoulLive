@@ -10,12 +10,17 @@
   "packageManager": "npm@10.9.9",
   "scripts": {
     "runtime": "node tools/runtime.mjs",
-    "build": "tsc",
+    "build": "tsc && node src/model/prepare-iki.mjs",
     "start": "node tools/runtime.mjs --check && node dist/src/main.js",
     "test": "npm run build && node --test dist/test/*.test.js",
     "fixture": "node tools/fixture.mjs",
     "verify": "node tools/runtime.mjs --check && node tools/verify.mjs",
-    "verify:failures": "node tools/runtime.mjs --check && node tools/verify-failures.mjs"
+    "verify:failures": "node tools/runtime.mjs --check && node tools/verify-failures.mjs",
+    "verify:iki": "node tools/runtime.mjs --check && node src/model/verify-iki.mjs"
+  },
+  "dependencies": {
+    "@ikijs/engine": "0.17.2",
+    "@ikijs/format": "0.18.0"
   },
   "devDependencies": {
     "@types/node": "22.18.6",

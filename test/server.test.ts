@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
 import { request } from 'node:http'
 import { start } from '../src/server.js'
 import { maxBytes, receiveSpeech, syncSpeech, type OutputStatus, type Snapshot, type SpeechPacket } from '../src/contract.js'
@@ -83,7 +82,7 @@ test('配信用のポートには操作画面・変更経路・操作キーを�
   assert.deepEqual(Buffer.from(await (await fetch(live.output + 'model/' + modelId)).arrayBuffer()), input)
 })
 
-test('Host 不一致・大きすぎる入力・未接続の形式を拒否し、状態を変えない', async t => {
+test('Host 不一致・大きすぎる入力・形式の取り違えを拒否し、状態を変えない', async t => {
   const { live, origin, headers, post, load, listen } = await open(t)
   await load(header())
   const send = (base: string, options: object, write?: Uint8Array) => new Promise<number>((resolve, reject) => {
@@ -102,11 +101,8 @@ test('Host 不一致・大きすぎる入力・未接続の形式を拒否し、
   assert.equal(await post('/manual', 'x'.repeat(257)), 413)
   assert.equal(await send(origin + '/model/inx',
     { method: 'POST', headers: { ...headers, 'Transfer-Encoding': 'chunked' } }), 400)
-  // Without the Iki module its format must fail, not fall through to another reader.
-  if (!existsSync('dist/src/model/iki.js')) {
-    assert.equal(await post('/model/iki', header()), 501)
-    assert.equal((await fetch(live.output + 'model/iki-player.js')).status, 404)
-  }
+  // The address names the reader. A Soul2D file must not fall through from one to another.
+  assert.equal(await post('/model/iki', header()), 400)
   assert.equal((await (await listen(live.output + 'events')).state()).revision, 1)
 })
 

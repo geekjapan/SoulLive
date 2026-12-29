@@ -40,18 +40,22 @@ npm run fixture -- "$(command -v soul2d-core)"
 npx playwright install chromium --only-shell
 npm run verify -- "$work/stella.inx" "$work/check-inx" 300,270,350,300
 npm run verify -- "$work/stella.inp" "$work/check-inp" 300,270,350,300
+npm run verify -- "$work/stella.iki" "$work/check-iki" 290,253,355,315
+npm run verify:iki -- "$work/stella.iki"
 npm run verify:failures -- "$work/stella.inp" "$work/stella.inx"
 ```
 
 Chromium はサンドボックスを有効にして起動します。使えない Linux 環境では、保護を外さずに `npx playwright install firefox` と `BROWSER=firefox` を指定してください。Firefox は画面のある環境（Xvfb でも可）で起動します。GPU が使えない隔離試験環境では、信頼できる入力に限り `SWIFTSHADER=1` で Chromium のソフトウェア描画を明示できます。通常のブラウザや OBS の設定は変更しません。独自作画の場合はモデルのパスを変更し、口の範囲に `248,295,392,400` を使います。
 
-試験ごとに空きポートを使い、操作画面と出力を別のブラウザコンテキストで開きます。出力解像度は 640×640、DPR は 1。末尾の4値は左上原点の x 最小、y 最小、x 最大、y 最大で、両端を含みます。WebGL 2 の `readPixels` で RGBA のどれかが違う画素を閉口時と比較します。実効値は WASM の `njgGetParameters` から読み戻します。
+試験ごとに空きポートを使い、操作画面と出力を別のブラウザコンテキストで開きます。出力解像度は 640×640、DPR は 1。末尾の4値は左上原点の x 最小、y 最小、x 最大、y 最大で、両端を含みます。WebGL 2 の `readPixels` で RGBA のどれかが違う画素を閉口時と比較します。実効値は、INX・INP では WASM の `njgGetParameters`、Iki ではエンジンの `getParameter` から読み戻します。
 
 - `result.json` の version と renderer、alpha、四隅の α=0、透明・不透明画素の両方、GL エラー 0 を確認します。
 - 半開と全開で口領域に差があり、2枚が異なること、全開で再接続しても同じ画像に戻ることを確認します。初期値 0 への復帰後は全画素差 0 が条件です。
 - モデルにある各部位を単独で動かして差が出ること、固定の解除で元の画像に戻ること、シーンの移動・縮小と復帰、物理が有効な間だけ描画が続くことを確認します。
 - 出力と操作プレビューの両方で、背景 RGB (240,232,224) と (16,24,32) に重ねた画面を撮り、キャンバスの乗算済み RGB ＋ 背景色 × (1 − α) との差が全画素で 2 以内か調べます。透明・半透明・不透明の画素がすべて必要です。
 - 壊れた入力を選択した後も前の表示を保つことを確認します。PNG は出力先のみに保存し、実データはコミットしません。
+
+`verify:iki` は Stella の原本だけが対象です。確認の範囲は [Iki の説明](../src/model/iki-integration.md#確認)にあります。
 
 `verify:failures` は、正常なモデルを表示した後に失敗を1種類ずつ起こします。末尾に 0～12 を付けると1件だけ実行できます。
 

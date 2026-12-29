@@ -1,6 +1,6 @@
 # 共通契約 v2
 
-動作範囲は INX・INP の口の手動指定と透過出力です。ほかの入力は、下記の型とサービスの受け口までを用意しています。
+動作範囲は INX・INP・Iki の口の手動指定と透過出力です。ほかの入力は、下記の型とサービスの受け口までを用意しています。
 
 ## 状態
 
@@ -72,7 +72,7 @@
 
 物理は、時刻を渡した間だけ進みます。INX・INP は1フレームで進める時間を最大 100 ms に制限します。時刻を省くと進行が止まり、揺れた位置に残ります。nicxlive に物理だけを初期化する関数がないためです。
 
-Iki は `web/model/iki-player.js` と `dist/src/model/` の `iki.js`、`iki-engine.js`、`iki-format.js` を追加すると有効になります。`readIki(bytes)` の mouth と axes、`openIki(bytes, axis)` の `axes`・`drawPose`・`dispose` を使います。ないうちは受付が 501、部品の取得が 404 です。
+Iki は [src/model/iki-integration.md](../src/model/iki-integration.md) の部品で原本を直接再生します。ビルドの最後に、npm の固定版から `iki-engine.js` と `iki-format.js` を用意します。画像の復号は受付でも確かめるため、復号できないモデルは直接送っても 400 です。物理の時刻を省くと、Iki は揺れを初期状態に戻します。
 
 ## HTTP
 

@@ -24,6 +24,6 @@ export interface Player {
 
 /**
  * Resolves once the engine agreed with rig and drew the model at rest. Rejects a model that cannot be decoded,
- * uploaded to this GPU or seen. format 'iki' needs the separate Iki module.
+ * uploaded to this GPU or seen.
  */
 export function openPlayer(bytes: Uint8Array, format: Format, rig: Rig): Promise<Player>

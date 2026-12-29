@@ -7,12 +7,11 @@ import {
   type Format, type Inputs, type Model, type ModelId, type OutputStatus, type Pose, type Snapshot,
   type SpeechEvent, type SpeechPacket, type SpeechState, type Values
 } from './contract.js'
-import { inspectModel, UnsupportedFormat } from './model/inspect.js'
+import { inspectModel } from './model/inspect.js'
 
 const shared = new Map([
   ['/view.js', 'dist/src/view.js'],
   ['/model/player.js', 'web/model/player.js'],
-  // These four files belong to the Iki module and answer 404 until it is installed.
   ['/model/iki-player.js', 'web/model/iki-player.js'],
   ['/model/iki.js', 'dist/src/model/iki.js'],
   ['/model/iki-engine.js', 'dist/src/model/iki-engine.js'],
@@ -320,7 +319,7 @@ export async function start(controlPort = 17615, outputPort = 17616) {
           res.writeHead(204).end()
         } else fail(404)
       } catch (error) {
-        fail(error instanceof Refusal ? error.status : error instanceof UnsupportedFormat ? 501 : 400)
+        fail(error instanceof Refusal ? error.status : 400)
       }
     })
     server.listen(port, '127.0.0.1')
