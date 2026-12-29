@@ -154,6 +154,26 @@ test('割り込み後は古い世代と取り消した発話の遅延出力を�
   assert.equal(conversation.history().length, 6)
 })
 
+test('履歴が上限でも、停止か失敗で外れるのはその返答だけで、前の往復は残る', async () => {
+  for (const leave of ['予約後の停止', '再生中の停止', '合成の失敗']) {
+    const { engines, seen } = scripted('一', '二', '三', '四', '五', '六')
+    const conversation = talk(engines)
+    for (const text of ['1', '2', '3', '4']) speak(conversation, replied(await conversation.hear(text)).reply)
+    const before = conversation.history()
+    assert.equal(before.length, 8)
+    const { reply } = replied(await conversation.hear('5'))
+    assert.deepEqual(conversation.history().map(message => message.content), ['2', '二', '3', '三', '4', '四', '5', '五'])
+    if (leave === '再生中の停止') assert(conversation.onSpeech(event('start', reply), 's1'))
+    if (leave === '合成の失敗') assert(conversation.drop(reply.utteranceId))
+    else conversation.interrupt()
+    assert.deepEqual(conversation.history(), before, leave)
+    // The next request is given the four exchanges, and then the oldest one makes room.
+    speak(conversation, replied(await conversation.hear('6')).reply)
+    assert.deepEqual(seen.at(-1)!.messages.slice(0, -1), before)
+    assert.deepEqual(conversation.history().map(message => message.content), ['2', '二', '3', '三', '4', '四', '6', '六'])
+  }
+})
+
 test('切断中は手動の発話で続け、手動で再開すると履歴付きの会話に戻る', async () => {
   const { engines, seen } = scripted('はじめまして。', () => Promise.reject(new Error('ECONNREFUSED')), 'おかえり。')
   const conversation = talk(engines)

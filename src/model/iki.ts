@@ -75,18 +75,46 @@ export async function checkPixels(textures: readonly { source: string }[]) {
   }
 }
 
+function parse(bytes: Uint8Array) {
+  try {
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+  } catch {
+    throw Error('Iki の内容（JSON）が壊れています。Iki で保存し直したファイルを選んでください。')
+  }
+}
+/** What the format refuses is told by its place in the file, because its own words are English. */
+function parseModel(input: any) {
+  try {
+    return parseIkiModel(input)
+  } catch (error) {
+    console.error('Iki の定義を読めません。', error)
+    const place = String((error as Error).message).match(/^[A-Za-z]\w*(?:[.[\]\w]*[\w\]])?/)?.[0]
+    throw Error(`Iki の定義が正しくありません${place ? `（${place}）` : ''}。Iki で開けることを確かめ、保存し直してください。`)
+  }
+}
+
+const noMouth = '口の動きに割り当てた ParamMouthOpenY が必要です。'
 export function readIki(bytes: Uint8Array) {
-  if (!bytes.length || bytes.length > ikiMaxBytes) throw Error('モデルの上限は 32 MiB です。')
-  const input = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+  if (!bytes.length) throw Error('ファイルが空です。Iki で保存し直したファイルを選んでください。')
+  if (bytes.length > ikiMaxBytes) throw Error('モデルの上限は 32 MiB です。')
+  const input = parse(bytes)
   if (input?.version !== 1) throw Error('Iki v1 を選択してください。')
   if (input.parameters?.length > 4096 || input.parts?.length > 4096 ||
       input.deformers?.length > 4096 || input.textures?.length > 256) {
     throw Error('Iki のリグ、パーツまたは画像の数が上限を超えています。')
   }
-  const model = parseIkiModel(input)
-  checkImage(model.textures?.length && model.parts.some(part => part.texture))
+  // Other parts of the file refer to these, and the format would complain about those places instead.
+  const listed = (list: unknown) => Array.isArray(list) ? list : []
+  if (!listed(input.parameters).some(p => p?.id === 'ParamMouthOpenY')) throw Error(noMouth)
+  const sources = listed(input.textures).map(texture => texture?.source)
+  if (!sources.length) throw Error('画像が入っていません。画像を埋め込んで保存した Iki を選んでください。')
+  if (sources.some(source => typeof source === 'string' && !source.startsWith('data:'))) {
+    throw Error('外部の画像を参照する Iki は開けません。画像を PNG で埋め込んで保存し直してください。')
+  }
+  const model = parseModel(input)
+  if (!model.parts.some(part => part.texture)) throw Error('画像を割り当てたパーツがありません。Iki で画像の割当を確認してください。')
   let pixels = 0, largestTexture = 0
-  for (const texture of model.textures) {
+  for (const texture of model.textures ?? []) {
     const { width, height } = pngSize(texture.source)
     largestTexture = Math.max(largestTexture, width, height)
     pixels += width * height
@@ -105,6 +133,6 @@ export function readIki(bytes: Uint8Array) {
     const bindings = [node.warp2d, ...(node.bindings ?? []), ...(node.warps ?? []), ...(node.warps2d ?? [])]
     return bindings.some(b => b && (b.parameter === name || b.parameterY === name))
   })
-  if (!mouth || !bound) throw Error('口の動きに割り当てた ParamMouthOpenY が必要です。')
+  if (!mouth || !bound) throw Error(noMouth)
   return { model, axes, mouth, largestTexture }
 }

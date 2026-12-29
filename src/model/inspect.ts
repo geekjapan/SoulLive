@@ -15,6 +15,7 @@ function rigOf(mouth: Axis, axisOf: (name: string) => Axis | undefined): Rig {
 }
 
 export async function inspectModel(bytes: Uint8Array, format: Format): Promise<Rig> {
+  if (!bytes.length) throw Error('ファイルが空です。書き出しが終わったファイルを選んでください。')
   if (format !== 'iki') return inspect(bytes)
   // Pages that only open Soul2D files do not load the Iki reader.
   const { checkPixels, readIki } = await import('./iki.js')
@@ -33,7 +34,12 @@ export function inspect(data: Uint8Array): Rig {
   requireModel(data.length >= 24 && data.length <= maxBytes && text(0, 8) === 'TRNSRTS\0')
   let cursor = 12 + view.getUint32(8)
   requireModel(cursor + 12 <= data.length && text(cursor, cursor + 8) === 'TEX_SECT')
-  const doc = JSON.parse(text(12, cursor))
+  let doc: any
+  try {
+    doc = JSON.parse(text(12, cursor))
+  } catch {
+    throw Error('モデルの情報（JSON）が壊れています。Soul2D で保存し直したファイルを選んでください。')
+  }
   requireModel(doc?.nodes && Array.isArray(doc.param) && doc.param.length <= 4096)
   function axisOf(name: string): Axis | undefined {
     const found = doc.param.filter((p: { name: string }) => p?.name === name)

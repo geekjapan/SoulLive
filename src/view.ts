@@ -10,6 +10,13 @@ let player: Player | undefined
 let shown: Shown | undefined
 /** The load that failed, as session and loadRevision, and what to tell the operator about it. */
 let failedLoad: { attempt: string, text: string } | undefined
+/**
+ * A picture that was lost is opened again after these waits. More losses than this within a minute, of the same load, are
+ * left to the operator, because opening a model again and again could keep the GPU from recovering at all.
+ */
+const retryMs = [0, 1000, 4000]
+let retries: { attempt: string, atMs: number[] } = { attempt: '', atMs: [] }
+let lost: Player | undefined
 /** This page's own subscription, and what the service last heard about it. */
 let client: string | undefined
 let outcome: string | undefined
@@ -108,9 +115,38 @@ function fail(error: unknown, state: Shown) {
   return text
 }
 
+const isLost = (target: Player) => !!target.canvas.getContext('webgl2')?.isContextLost()
+
 /** The picture on screen stopped. It may belong to an older model, but the current one is what is not shown. */
 function stopped(error: unknown) {
-  if (hasActor(latest)) fail(error, latest)
+  if (!hasActor(latest)) return
+  fail(error, latest)
+  // The browser tells about the loss, and the next drawing finds it too.
+  if (!player || !isLost(player) || lost === player) return
+  lost = player
+  // A model that failed by itself stays with the operator.
+  if (failedLoad?.attempt !== attemptOf(latest)) retry(latest)
+}
+
+/** Opens the current model again later. Until then no state does, so the waits hold also while the mouth moves. */
+function retry(state: Shown) {
+  const attempt = attemptOf(state)
+  if (retries.attempt !== attempt) retries = { attempt, atMs: [] }
+  const now = performance.now()
+  const atMs = retries.atMs = retries.atMs.filter(at => now - at < 60000)
+  const wait = retryMs[atMs.length]
+  const text = wait === undefined ? '描画が続けて中断したため、自動の描き直しを止めました。このページを再読み込みしてください。'
+    : '描画が中断しました。自動で描き直しています。'
+  const failed = failedLoad = { attempt, text }
+  message(text)
+  if (wait === undefined) return
+  atMs.push(now)
+  setTimeout(() => {
+    // The operator may have chosen or asked for another load by now.
+    if (failedLoad !== failed) return
+    failedLoad = undefined
+    void display()
+  }, wait)
 }
 
 function tick() {
@@ -140,7 +176,8 @@ async function display() {
   const asked = latest
   const { model } = asked.actor
   const attempt = attemptOf(asked)
-  const usable = player && shown?.actor.model.id === model.id && !player.canvas.getContext('webgl2')?.isContextLost()
+  if (player && isLost(player) && lost !== player) stopped(Error('描画が中断しました。'))
+  const usable = player && shown?.actor.model.id === model.id && !isLost(player)
   // A model that failed is read again only after the operator asks for it.
   if (!usable && failedLoad?.attempt === attempt) return message(failedLoad.text)
   loading = true
@@ -155,7 +192,7 @@ async function display() {
       mount.replaceChildren(next.canvas)
       // A still picture has no next frame that would notice this. Disposing an older player also ends here.
       next.canvas.addEventListener('webglcontextlost', ({ target }) => {
-        if (target === player?.canvas) stopped(Error('描画が中断しました。モデルを読み直してください。'))
+        if (target === player?.canvas) stopped(Error('描画が中断しました。'))
       })
       const old = player
       player = next
@@ -174,7 +211,10 @@ async function display() {
     }
   } catch (error) {
     const text = fail(error, asked)
-    if (!usable) failedLoad = { attempt, text }
+    if (usable) stopped(error)
+    // A picture that was there before is worth another try. A model that this page never showed is not.
+    else if (retries.attempt === attempt && attempt === attemptOf(latest)) retry(asked)
+    else failedLoad = { attempt, text }
   } finally {
     release(next)
     loading = false

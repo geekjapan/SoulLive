@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { crc32, deflateSync } from 'node:zlib'
-import { maxBytes } from '../src/contract.js'
+import { maxBytes, type Format } from '../src/contract.js'
 import { ikiMaxBytes } from '../src/model/iki.js'
 import { inspectModel } from '../src/model/inspect.js'
 import { start } from '../src/server.js'
@@ -62,6 +62,41 @@ test('Iki v1 の口・顔を読み、復号できない画像と口のないモ�
     soul2d: Buffer.from('TRNSRTS\0')
   }
   for (const [kind, bytes] of Object.entries(refused)) await assert.rejects(inspectModel(bytes, 'iki'), Error, kind)
+})
+
+test('読めないファイルには、原因に合った日本語の対処を示す', async () => {
+  const model = JSON.parse(iki().toString())
+  const without = (key: string) => iki(undefined, { [key]: undefined })
+  const soul2d = (json: string) => {
+    const bytes = Buffer.concat([Buffer.from('TRNSRTS\0'), Buffer.alloc(4), Buffer.from(json), Buffer.from('TEX_SECT'), Buffer.alloc(4)])
+    bytes.writeUInt32BE(json.length, 8)
+    return bytes
+  }
+  const cases: [string, Buffer, Format, RegExp][] = [
+    ['空の Iki', Buffer.alloc(0), 'iki', /空です/],
+    ['空の INX', Buffer.alloc(0), 'inx', /空です/],
+    ['空の INP', Buffer.alloc(0), 'inp', /空です/],
+    ['途中で切れた Iki', iki().subarray(0, -10), 'iki', /JSON.*壊れています/],
+    ['UTF-8 でない Iki', Buffer.from([0xff, 0xfe, 0x7b]), 'iki', /JSON.*壊れています/],
+    ['壊れた INX', soul2d('{"nodes": {'), 'inx', /JSON.*壊れています/],
+    ['壊れた INP', soul2d('{"nodes": {'), 'inp', /JSON.*壊れています/],
+    ['口の宣言がない Iki', iki(undefined, { parameters: model.parameters.slice(0, 1) }), 'iki', /ParamMouthOpenY/],
+    ['パラメータの宣言がない Iki', without('parameters'), 'iki', /ParamMouthOpenY/],
+    ['画像の宣言がない Iki', without('textures'), 'iki', /画像が(ありません|入っていません)/],
+    ['画像が空の Iki', iki(undefined, { textures: [] }), 'iki', /画像が(ありません|入っていません)/],
+    ['外部画像の Iki', iki(undefined, { textures: [{ source: 'https://example.com/a.png' }] }), 'iki', /外部.*埋め込/],
+    ['相対パスの Iki', iki(undefined, { textures: [{ source: '/outside.png' }] }), 'iki', /外部.*埋め込/],
+    ['JPEG の Iki', iki(undefined, { textures: [{ source: 'data:image/jpeg;base64,/9j/' }] }), 'iki', /PNG/],
+    ['別の誤りがある Iki', iki(undefined, { parts: [{ ...model.parts[0], width: 'wide' }] }), 'iki', /定義が正しくありません/],
+    ['配列だけの Iki', Buffer.from('[]'), 'iki', /Iki v1/],
+    ['大きすぎる Iki', Buffer.alloc(maxBytes + 1, ' '), 'iki', /32 MiB/]
+  ]
+  for (const [name, bytes, format, expected] of cases) {
+    const error = await inspectModel(bytes, format).then(() => assert.fail(name), (error: Error) => error)
+    assert.match(error.message, expected, name)
+    // The path inside the file may follow in brackets. The rest is Japanese.
+    assert.doesNotMatch(error.message.replace(/（[^）]*）/g, ''), /[a-z]{3,} [a-z]{2,}/i, name)
+  }
 })
 
 test('Iki を認証済みの操作側から確定し、描画に使う部品だけを両方の画面へ渡す', async t => {

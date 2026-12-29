@@ -87,6 +87,44 @@ async function ready(session) {
   await until(output, () => document.querySelector('canvas').dataset.revision === '2')
   return { output, desk, before: await read(output), state: session.live.snapshot() }
 }
+/** Takes the WebGL context away, as a crashed or busy GPU would. */
+const lose = page => page.evaluate(() =>
+  document.querySelector('canvas').getContext('webgl2').getExtension('WEBGL_lose_context').loseContext())
+const back = page => until(page, () => document.querySelector('canvas')?.getContext('webgl2').isContextLost() === false, null, 15000)
+/** Adds a second page of each kind that nothing happens to, and notes what the first output reports from now on. */
+async function witnessed(session) {
+  const page = await ready(session)
+  const normal = await session.output({ init: faults })
+  await model(normal, firstId)
+  const normalDesk = await session.desk({ init: faults })
+  await model(normalDesk, firstId)
+  /** Waits until the page shows the current state in exactly the pixels of its undisturbed twin. */
+  const alike = (target, timeout) => drawnLike(target, target === page.desk ? normalDesk : normal, timeout)
+  for (const target of [page.output, page.desk]) await alike(target)
+  const results = []
+  page.output.on('request', request => {
+    const result = request.url().match(/\/report\?.*result=(.*)$/)
+    if (result) results.push(result[1])
+  })
+  await page.desk.evaluate(() => {
+    window.failures = []
+    window.addEventListener('outputs', ({ detail }) => {
+      if (window.failures.at(-1) !== detail.failed) window.failures.push(detail.failed)
+    })
+  })
+  // Reports of the same state follow every drawing, and only a change says something new.
+  return { ...page, normal, alike, heard: () => results.filter((result, i) => result !== results[i - 1]) }
+}
+const failures = desk => desk.evaluate(() => window.failures)
+async function drawnLike(page, normal, timeout = 15000) {
+  const until = performance.now() + timeout
+  for (;;) {
+    const [a, b] = await Promise.all([page, normal].map(async page => await page.locator('canvas').count() ? read(page) : {}))
+    if (a.digest && !a.lost && a.revision === b.revision && a.width === b.width && a.digest === b.digest) return a.digest
+    if (performance.now() > until) assert.fail(`${a.lost ? '透明のまま' : '画素が違う'} ${a.width}/${b.width} ${a.revision}/${b.revision}`)
+    await page.waitForTimeout(100)
+  }
+}
 async function kept({ output, before }) {
   const now = await read(output)
   assert.equal(now.lost, false)
@@ -287,19 +325,19 @@ const cases = {
     await until(page.desk, () => !document.querySelector('fieldset').disabled)
   },
 
-  async 'a lost context is reported at once on a still picture'(session) {
-    const { output, desk } = await ready(session)
-    const { revision } = session.live.snapshot()
-    const lose = page => page.evaluate(() =>
-      document.querySelector('canvas').getContext('webgl2').getExtension('WEBGL_lose_context').loseContext())
-    await lose(output)
-    await outputs(desk, false)
-    await lose(desk)
-    await until(desk, () => /中断/.test(document.querySelector('#status').textContent))
-    assert.equal(session.live.snapshot().revision, revision)
-    await desk.getByText('出力を読み直す').click()
+  async 'a still picture that is lost comes back by itself on both pages'(session) {
+    const page = await witnessed(session)
+    const { output, desk, heard, state } = page
+    await fault(output, '')
+    for (const target of [output, desk]) {
+      await lose(target)
+      await page.alike(target)
+    }
     await outputs(desk, true)
-    for (const page of [output, desk]) assert.equal((await read(page)).lost, false)
+    assert.deepEqual(await failures(desk), [1, 0])
+    assert.deepEqual(heard(), ['failed', 'shown'])
+    // Nobody operated anything, and the load is still the same attempt.
+    assert.equal(session.live.snapshot().revision, state.revision)
     // The current model is still the one to report when the picture that stops belongs to an older one.
     await fault(output, 'upload')
     assert.equal(await choose(desk, second), '')
@@ -531,6 +569,118 @@ const cases = {
     } finally {
       live.close()
     }
+  },
+
+  async 'a picture that is lost while its mouth moves comes back and follows'(session) {
+    const page = await witnessed(session)
+    const { live } = session
+    const { model: { id, rig: { mouth } } } = live.snapshot().actor
+    await session.post('/manual', { modelId: id, part: 'mouth', value: null })
+    let phase = 0
+    const at = share => mouth.min + (mouth.max - mouth.min) * share
+    const timer = setInterval(() => live.perform(id, { ai: { mouth: at(Math.abs(Math.sin(phase++ / 9))) } }), 1000 / 60)
+    try {
+      await page.output.waitForTimeout(500)
+      for (const target of [page.output, page.desk]) {
+        await lose(target)
+        await back(target)
+      }
+      await page.output.waitForTimeout(500)
+    } finally {
+      clearInterval(timer)
+    }
+    live.perform(id, { ai: { mouth: at(0.7) } })
+    for (const target of [page.output, page.desk]) await page.alike(target)
+    assert.deepEqual(page.heard(), ['failed', 'shown'])
+  },
+
+  async 'a picture that is lost while physics runs comes back and moves on'(session) {
+    const page = await witnessed(session)
+    const { live } = session
+    const { model: { id, rig: { yaw } } } = live.snapshot().actor
+    const turn = share => live.perform(id, { tracking: { yaw: yaw.max * share } })
+    assert.equal(await session.post('/physics', { enabled: true }), 204)
+    let share = 1
+    turn(share)
+    for (const target of [page.output, page.desk]) {
+      // A covered window gets hardly any frames, and springs move only with them.
+      await target.bringToFront()
+      await target.waitForTimeout(300)
+      await lose(target)
+      await back(target)
+      turn(share = -share)
+      const digests = new Set()
+      for (let i = 0; i < 5; i++) digests.add((await read(target)).digest)
+      // Only Iki brings springs to this browser so far. Any other model stays still.
+      const swings = first.endsWith('.iki') && JSON.parse(files[0]).physics?.length > 0
+      assert(swings ? digests.size > 2 : digests.size === 1, String(digests.size))
+    }
+    // Two pages never swing in step. Without time they must show the same.
+    assert.equal(await session.post('/physics', { enabled: false }), 204)
+    for (const target of [page.output, page.desk]) await page.alike(target)
+    assert.deepEqual(page.heard(), ['failed', 'shown'])
+  },
+
+  async 'a picture that is lost twice in a row comes back twice'(session) {
+    const page = await witnessed(session)
+    for (const target of [page.output, page.desk]) {
+      for (let i = 0; i < 2; i++) {
+        await lose(target)
+        await back(target)
+      }
+      await page.alike(target)
+    }
+    await outputs(page.desk, true)
+    assert.deepEqual(page.heard(), ['failed', 'shown', 'failed', 'shown'])
+  },
+
+  async 'a picture that cannot come back is tried a few times and then left to the operator'(session) {
+    const page = await witnessed(session)
+    const { output, desk, normal, alike } = page
+    // Another model takes the place of the first one, which becomes the one to return to.
+    assert.equal(await choose(desk, second), '')
+    for (const each of [output, normal]) await model(each, secondId)
+    const before = page.heard().length
+    const reads = []
+    output.on('request', request => { if (request.url().endsWith('/model/' + secondId)) reads.push(performance.now()) })
+    await fault(output, 'limit')
+    await lose(output)
+    await outputs(desk, false)
+    await output.waitForTimeout(8000)
+    const tried = reads.length
+    assert(tried >= 2 && tried <= 4, String(tried))
+    // States that arrive now do not make it try again.
+    for (const text of ['閉じる', '開く']) await desk.getByText(text, { exact: true }).click()
+    await output.waitForTimeout(1500)
+    assert.equal(reads.length, tried)
+    assert(page.heard().slice(before).every(result => result === 'failed'))
+    assert.equal(await alert(desk).isVisible(), true)
+    assert.equal(await desk.locator('#restore').isVisible(), true)
+    // It is possible again, and one click is enough. The model to return to is still the first one.
+    await fault(output, '')
+    await desk.getByText('出力を読み直す').click()
+    await outputs(desk, true)
+    await alike(output)
+    // Now each new picture is lost at once, so drawing works and nothing stays.
+    const attempts = reads.length
+    await output.evaluate(() => {
+      const mount = document.querySelector('#stage')
+      const lose = () => mount.querySelector('canvas')?.getContext('webgl2').getExtension('WEBGL_lose_context').loseContext()
+      window.spoiler = new MutationObserver(lose)
+      window.spoiler.observe(mount, { childList: true })
+      lose()
+    })
+    await output.waitForTimeout(9000)
+    const spoiled = reads.length - attempts
+    assert(spoiled >= 2 && spoiled <= 4, String(spoiled))
+    await output.waitForTimeout(1500)
+    assert.equal(reads.length - attempts, spoiled)
+    assert.equal(await alert(desk).isVisible(), true)
+    await output.evaluate(() => window.spoiler.disconnect())
+    await desk.getByText('前のモデルに戻す').click()
+    for (const each of [output, normal]) await model(each, firstId)
+    await outputs(desk, true)
+    return { waits: reads.slice(1, tried).map((at, i) => Math.round(at - reads[i])), spoiled }
   }
 }
 

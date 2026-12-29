@@ -67,7 +67,7 @@ export class Conversation {
   get link() { return this.#link }
 
   history(): Message[] {
-    return this.#exchanges.flatMap(({ user, assistant }) =>
+    return this.#exchanges.slice(-this.#options.turns).flatMap(({ user, assistant }) =>
       [{ role: 'user' as const, content: user }, { role: 'assistant' as const, content: assistant }])
   }
 
@@ -119,6 +119,9 @@ export class Conversation {
       this.#utterances.delete(event.utteranceId)
       const exchange = this.#exchanges.find(exchange => exchange.utteranceId === event.utteranceId)
       if (exchange) exchange.spoken = true
+      // Older ones make room only now. Until its end this one could still be cancelled, and they would be missing.
+      const spoken = this.#exchanges.filter(exchange => exchange.spoken).slice(-this.#options.turns)
+      this.#exchanges = this.#exchanges.filter(exchange => !exchange.spoken || spoken.includes(exchange))
     }
     return true
   }
@@ -135,7 +138,7 @@ export class Conversation {
   }
 
   async #turn(input: string | Int16Array, epoch: number, startedAtMs: number): Promise<Turn> {
-    const { engines, now, card, allowed, turns } = this.#options
+    const { engines, now, card, allowed } = this.#options
     const stale = { status: 'dropped', reason: 'stale' } as const
     if (epoch !== this.#epoch) return stale
     if (this.#link === 'down') return { status: 'disconnected', reason: 'offline' }
@@ -156,7 +159,7 @@ export class Conversation {
       const { text, performance } = select(answer, allowed)
       if (!text) return { status: 'dropped', reason: 'empty' }
       const reply = this.#emit('ai', text, performance)
-      this.#exchanges = [...this.#exchanges, { utteranceId: reply.utteranceId, user: heard, assistant: text, spoken: false }].slice(-turns)
+      this.#exchanges = [...this.#exchanges, { utteranceId: reply.utteranceId, user: heard, assistant: text, spoken: false }]
       return { status: 'replied', heard, startedAtMs, heardAtMs, reply }
     } catch (error) {
       if (error === cancelled) return stale
