@@ -2,6 +2,8 @@ import type { Chibi } from './chibi.js'
 import type { Engines } from './session.js'
 
 export interface Steady extends Required<Engines> {
+  /** Nobody waits for what was asked so far. It is not asked again if its worker ends. */
+  abandon(): void
   /** Ends the current worker, also when it is busy with an answer nobody waits for. The next request opens another. */
   restart(): void
   close(): void
@@ -42,6 +44,7 @@ export function steady(open: () => Promise<Chibi>): Steady {
   return {
     recognize: samples => use(chibi => chibi.recognize(samples)),
     reply: (card, messages) => use(chibi => chibi.reply(card, messages)),
+    abandon() { latest++ },
     restart,
     close() {
       closed = true

@@ -125,6 +125,12 @@ try {
   }
 
   let one
+  /** Says something long and returns once the page really sounds, however late it begins. The rows tell how late. */
+  async function sounds(page, name, track) {
+    const before = await page.evaluate(() => probe.sounds.length)
+    one = await say(name, track, 9000)
+    await until(page, before => probe.sounds.length > before, before)
+  }
   if (part === 'switch') {
     assert.deepEqual(await desk.locator('#voice-output option').allInnerTexts(),
       ['担当なし（音声を出さない）', ...[1, 2, 3, 4].map(n => `出力 ${n}（Firefox）`)])
@@ -216,7 +222,7 @@ try {
     for (let i = 0; i < 6; i++) {
       await select(1)
       await reaches('ready')
-      one = await say('止まる ' + i, 0, 9000)
+      await sounds(a1, '止まる ' + i, 0)
       await sleep(300 + Math.random() * 200)
       one.cutAt = wall()
       A.signal('SIGSTOP')
@@ -251,7 +257,7 @@ try {
     for (const woken of [true, true, false]) {
       await select(1)
       await reaches('ready')
-      one = await say('起動し直す前', 0, 9000)
+      await sounds(a1, '起動し直す前', 0)
       await sleep(400)
       one.cutAt = wall()
       A.signal('SIGSTOP')

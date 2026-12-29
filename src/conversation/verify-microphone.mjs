@@ -15,8 +15,13 @@ session.live.handle('/hear', 1 << 20, async body => {
 const rate = 16000
 
 /** A control page with an open microphone. */
-async function desk() {
+async function desk(deviceRate) {
   const page = await session.desk({ init: microphone })
+  if (deviceRate) await page.evaluate(first => {
+    window.deviceRate = first
+    const Context = AudioContext
+    window.AudioContext = class extends Context { constructor() { super({ sampleRate: window.deviceRate }) } }
+  }, deviceRate)
   await page.getByText('マイクを開始').dispatchEvent('click')
   await until(page, () => !document.querySelector('#record').disabled)
   const status = () => page.locator('#talk-status').innerText()
@@ -77,6 +82,21 @@ const sending = {
       await press('#record')
       await says('聞き取れる言葉がありませんでした')
       assert.deepEqual(await controls(), ['マイクで話す', false, false])
+      assert.deepEqual(heard.splice(0), [20 * rate])
+    }
+  },
+  async '録音の後で別のレートのマイクに替えて送る'() {
+    const { page, press, says, unplug } = await desk(24000)
+    await press('#record')
+    await says('20 秒に達した')
+    await unplug()
+    await page.evaluate(() => { window.deviceRate = 48000 })
+    await page.getByText('マイクを再試行').dispatchEvent('click')
+    await until(page, () => document.querySelector('#operator').shadowRoot.querySelector('#microphone').textContent.includes('入力中'))
+    return async () => {
+      await press('#record')
+      await says('聞き取れる言葉がありませんでした')
+      // Read at the new rate it would be half as long.
       assert.deepEqual(heard.splice(0), [20 * rate])
     }
   },
