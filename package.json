@@ -1,0 +1,24 @@
+{
+  "name": "soullive",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "22.24.0",
+    "npm": "10.9.9"
+  },
+  "packageManager": "npm@10.9.9",
+  "scripts": {
+    "runtime": "node tools/runtime.mjs",
+    "build": "tsc",
+    "start": "node tools/runtime.mjs --check && node dist/src/main.js",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "fixture": "node tools/fixture.mjs",
+    "verify": "node tools/runtime.mjs --check && node tools/verify.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.18.6",
+    "playwright": "1.61.0",
+    "typescript": "5.9.3"
+  }
+}

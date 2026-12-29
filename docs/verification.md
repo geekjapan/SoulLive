@@ -1,0 +1,61 @@
+# 手動パイロットの確認
+
+[起動手順](../README.md) の依存取得後に `npm test` を実行します。型検査、部位ごとの優先判定、取消世代、モデルの範囲、HTTP の操作権限と状態通知を確認します。単体試験の簡易ヘッダーは描画の証拠には使いません。
+
+## モデルを用意する
+
+[Soul2D のコマンド](https://github.com/geekjapan/Soul2D/blob/d6bf6d776b64fc74d7f4f607c15bdc9d64f0726e/doc/commands.md) が使える環境で、`soul2d-core` を PATH に追加します。確認に使った Linux x86-64 版は 0.9.1、ビルド元パッケージ d6bf6d7、実行ファイルの SHA-256 は `62ca78247b57fe65a505abfadb9b049f53f6bd78b9a3edeb08b712f104700bca` です。
+
+### Stella を変換する
+
+[利用条件](sources.md) を確認してから実行します。以下は Linux の例です。再試行時も作業用ディレクトリを新しく作ります。
+
+```sh
+mkdir -p .pilot
+work=$(mktemp -d .pilot/stella-XXXXXX)
+base=https://raw.githubusercontent.com/zeikar/iki/d7483319c8c7b318a41a46842418a880bf3b32b9
+curl -fsSL "$base/LICENSE" -o "$work/LICENSE"
+curl -fsSL "$base/examples/playground/public/stella.iki" -o "$work/stella.iki"
+echo "89769ffab847b86c6eeef1418980d465bc465976b95d65bb0466e9abc0edb917  $work/stella.iki" | sha256sum -c -
+soul2d-core convert "$work/stella.iki" "$work/stella.inx" --report
+soul2d-core convert "$work/stella.inx" "$work/stella.inp"
+soul2d-core validate "$work/stella.inp"
+sha256sum "$work"/stella.in?
+```
+
+照合が失敗したファイルは使用しないでください。試験時の変換はいずれも警告なし。INX は `f2f367bf51b96dc28acff6985fb65d67229dea348def0618474f6747f57e1494`、INP は `71b021b3ddf1b93abe7ee8d62aa156266ed4a331f258fa8b8ca5d2aaee77d511` でした。両方とも 41 パーツ、47 パラメータ、画像は INX が3枚、INP が1枚です。口は UUID 65、範囲 0～1、初期値 0 です。Iki の物理やモーションの再現性はこの変換結果から判断できません。
+
+### 外部モデルを使わずに試す
+
+```sh
+npx playwright install chromium --only-shell
+npm run fixture -- "$(command -v soul2d-core)"
+```
+
+最終行の `orbit.inp` または隣の `orbit.inx` を開きます。これは独自作画から Soul2D 本体を通す別試験です。
+
+## Chromium で測る
+
+```sh
+npx playwright install chromium --only-shell
+npm run verify -- "$work/stella.inx" "$work/check-inx" 300,270,350,300
+npm run verify -- "$work/stella.inp" "$work/check-inp" 300,270,350,300
+```
+
+GPU が使えない隔離試験環境では、信頼できる入力に限り `SWIFTSHADER=1 npm run verify -- ...` で Chromium のソフトウェア描画を明示できます。通常のブラウザや OBS の設定は変更しません。独自作画の場合はモデルのパスを変更し、口の範囲に `248,295,392,400` を使います。
+
+試験ごとに空きポートを使い、操作画面と出力を別のブラウザコンテキストで開きます。出力解像度は 640×640、DPR は 1。末尾の4値は左上原点の x 最小、y 最小、x 最大、y 最大で、両端を含みます。WebGL 2 の `readPixels` で RGBA のどれかが違う画素を閉口時と比較します。実効値は WASM の `njgGetParameters` から読み戻します。
+
+- `result.json` の version と renderer、alpha、四隅の α=0、透明・不透明画素の両方、GL エラー 0 を確認します。
+- 半開と全開で口領域に差があり、2枚が異なること、全開で再接続しても同じ画像に戻ることを確認します。初期値 0 への復帰後は全画素差 0 が条件です。
+- 壊れた入力を選択した後も前の表示を保つことを確認します。PNG は出力先のみに保存し、実データはコミットしません。
+
+## OBS で別に測る
+
+1. 専用プロファイルと空のシーンを用意します。マイク、デスクトップ音声、モニタリング、配信を使いません。画像の録画先も分離します。
+2. 1920×1080、30 fps の画面に 960×1080 の色ソースを2つ並べます。左を RGB (16,24,32)、右を (240,232,224) にします。上に 1920×1080 のブラウザソースを置き、出力 URL を指定します。
+3. Stella の INP を選び、H.264 の MKV で閉口、全開、初期値への復帰を数秒ずつ録画します。録画停止要求時刻と録画完了時刻を別々に残し、完了後に OBS を終了します。
+4. 録画を復号し、左右の上下端が元の色に近いことを確認します。圧縮を考慮し各色差は 8 以内を目安とします。左上原点で 920 ≤ x < 1015、452 ≤ y < 511 を口の範囲とし、閉口からの RGB 最大成分差が 40 を超える画素数を開口・復帰で比べます。
+5. `ffprobe -v error -select_streams v -show_entries frame=pts_time -of csv=p=0 recording.mkv` で時刻差を調べます。録画開始ログとの差から停止要求を PTS に対応させる方法には時計の誤差があります。定常、停止直前、停止後を区別し、停止後にフレームがなければ未観測とします。
+
+Linux の一時プロファイルでは OBS 32.2.2、obs-browser 2.26.9、CEF 127.0.6533.120 を使いました。長い一時ディレクトリ名で CEF が中断し、短縮後もブラウザのハードウェアアクセラレーションが有効な場合は GPU プロセスが終了しました。短い一時パスと専用プロファイルのブラウザアクセラレーション無効で録画できました。これは短時間の手動映像試験です。実音声・字幕の開始差、消音後の残音、連続運転、実カメラとマイクの検証は含みません。
