@@ -1,0 +1,204 @@
+import type { OutputStatus, Part, Snapshot } from './contract.js'
+import { openPlayer, type Player } from './model/player.js'
+
+type Shown = Snapshot & { actor: NonNullable<Snapshot['actor']> }
+const mount = document.querySelector<HTMLElement>('#stage')!
+const status = document.querySelector('#status')
+let latest: Snapshot | undefined
+let player: Player | undefined
+/** What the player last drew. It stays on screen while a newer model is loading or has failed. */
+let shown: Shown | undefined
+/** The load that failed, as session and loadRevision, and what to tell the operator about it. */
+let failedLoad: { attempt: string, text: string } | undefined
+/** This page's own subscription, and what the service last heard about it. */
+let client: string | undefined
+let outcome: string | undefined
+let reported: string | undefined
+let reporting = false
+let loading = false
+let ticking = false
+let waiting = false
+let offline = false
+let notice = ''
+
+function release(old: Player | undefined) {
+  try {
+    old?.dispose()
+  } catch (error) {
+    // The picture on screen belongs to another player by now.
+    console.error('以前のモデルを解放できません。', error)
+  }
+}
+
+function connect() {
+  const events = new EventSource('/events')
+  events.addEventListener('client', event => {
+    client = JSON.parse(event.data).id
+    reported = undefined
+    void report()
+  })
+  events.onmessage = event => {
+    latest = JSON.parse(event.data)
+    window.dispatchEvent(new CustomEvent('snapshot', { detail: latest }))
+    soon()
+  }
+  for (const type of ['open', 'error']) events.addEventListener(type, () => {
+    offline = type === 'error'
+    message(notice)
+  })
+  events.addEventListener('outputs', event => {
+    window.dispatchEvent(new CustomEvent<OutputStatus>('outputs', { detail: JSON.parse(event.data) }))
+  })
+}
+
+/** Says how the drawing went. While the service is away that comes first, however often the page draws meanwhile. */
+function message(text: string) {
+  notice = text
+  if (status) status.textContent = offline ? '切断しました。サービスへの再接続を待っています。' : text
+}
+
+function settle({ sessionId, actor }: Shown, result: 'shown' | 'failed') {
+  outcome = `session=${sessionId}&model=${actor.model.id}&attempt=${actor.loadRevision}&result=${result}`
+  void report()
+}
+
+/**
+ * An output has no place for text and no right to write, so it says beside its subscription whether the load it was
+ * given is on screen. The subscription stays open, because speech reaches the page only there.
+ */
+async function report() {
+  if (status || reporting) return
+  reporting = true
+  // One request at a time, so that the last one to arrive is the newest.
+  while (client && reported !== outcome) {
+    reported = outcome
+    try {
+      await fetch(`/report?client=${client}&${reported}`)
+    } catch (error) {
+      // The next subscription reports again.
+      console.error('表示の結果を伝えられません。', error)
+    }
+  }
+  reporting = false
+}
+
+function paint(target: Player, state: Shown) {
+  const { scene, physics, actor } = state
+  const { style, dataset } = target.canvas
+  const pose = Object.entries(actor.pose).map(([part, { value }]) =>
+    ({ uuid: actor.model.rig[part as Part]!.uuid, value }))
+  target.drawPose(pose, Math.max(1, Math.round(mount.clientWidth * scene.scale)),
+    Math.max(1, Math.round(mount.clientHeight * scene.scale)), physics ? performance.now() : undefined)
+  style.width = style.height = scene.scale * 100 + '%'
+  style.left = (0.5 + scene.x - scene.scale / 2) * 100 + '%'
+  style.top = (0.5 + scene.y - scene.scale / 2) * 100 + '%'
+  dataset.model = actor.model.id
+  dataset.revision = String(state.revision)
+}
+
+const attemptOf = (state: Snapshot | undefined) => state?.sessionId + ':' + state?.actor?.loadRevision
+const hasActor = (state: Snapshot | undefined): state is Shown => !!state?.actor
+
+function fail(error: unknown, state: Shown) {
+  const text = error instanceof Error ? error.message : '描画できません。'
+  message(text)
+  console.error(error)
+  settle(state, 'failed')
+  return text
+}
+
+/** The picture on screen stopped. It may belong to an older model, but the current one is what is not shown. */
+function stopped(error: unknown) {
+  if (hasActor(latest)) fail(error, latest)
+}
+
+function tick() {
+  if (!latest?.physics || !player || !shown) {
+    ticking = false
+    return
+  }
+  try {
+    paint(player, shown)
+    requestAnimationFrame(tick)
+  } catch (error) {
+    ticking = false
+    stopped(error)
+  }
+}
+
+async function display() {
+  if (loading || !latest) return
+  if (!hasActor(latest)) {
+    release(player)
+    player = shown = failedLoad = undefined
+    mount.querySelector('canvas')?.remove()
+    window.dispatchEvent(new CustomEvent('pose', { detail: latest }))
+    message('モデルを選択してください。')
+    return
+  }
+  const asked = latest
+  const { model } = asked.actor
+  const attempt = attemptOf(asked)
+  const usable = player && shown?.actor.model.id === model.id && !player.canvas.getContext('webgl2')?.isContextLost()
+  // A model that failed is read again only after the operator asks for it.
+  if (!usable && failedLoad?.attempt === attempt) return message(failedLoad.text)
+  loading = true
+  let next: Player | undefined
+  try {
+    if (!usable) {
+      const response = await fetch('/model/' + model.id)
+      if (!response.ok) throw Error('モデルを取得できません。再読み込みしてください。')
+      next = await openPlayer(new Uint8Array(await response.arrayBuffer()), model.format, model.rig)
+      if (latest.actor?.model.id !== model.id) return
+      shown = drawLatest(next)
+      mount.replaceChildren(next.canvas)
+      // A still picture has no next frame that would notice this. Disposing an older player also ends here.
+      next.canvas.addEventListener('webglcontextlost', ({ target }) => {
+        if (target === player?.canvas) stopped(Error('描画が中断しました。モデルを読み直してください。'))
+      })
+      const old = player
+      player = next
+      next = undefined
+      failedLoad = undefined
+      release(old)
+    } else {
+      shown = drawLatest(player!)
+    }
+    window.dispatchEvent(new CustomEvent('pose', { detail: shown }))
+    message('')
+    settle(shown, 'shown')
+    if (shown.physics && !ticking) {
+      ticking = true
+      requestAnimationFrame(tick)
+    }
+  } catch (error) {
+    const text = fail(error, asked)
+    if (!usable) failedLoad = { attempt, text }
+  } finally {
+    release(next)
+    loading = false
+    if (attemptOf(latest) !== attempt) void display()
+  }
+}
+
+/**
+ * States can arrive faster than a page draws. Drawing each one would leave a queue that keeps clicks and loads waiting,
+ * so whatever has arrived by the next turn is drawn once. A timer also runs in a covered window, unlike a frame.
+ */
+function soon() {
+  if (waiting) return
+  waiting = true
+  setTimeout(() => {
+    waiting = false
+    void display()
+  })
+}
+
+function drawLatest(target: Player) {
+  const state = latest as Shown
+  paint(target, state)
+  return state
+}
+
+connect()
+new ResizeObserver(() => void display()).observe(mount)

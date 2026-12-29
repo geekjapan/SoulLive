@@ -1,0 +1,12 @@
+/.pilot/
+/node_modules/
+/dist/
+/.runtime/
+*.inx
+*.inp
+*.iki
+*.mkv
+*.webm
+*.mp4
+*.wav
+.env*

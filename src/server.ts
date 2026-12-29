@@ -1,0 +1,373 @@
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { once } from 'node:events'
+import {
+  acceptsSpeech, defaultScene, maxBytes, parts, receiveSpeech, resolvePart, sceneLimits, syncSpeech,
+  type Format, type Inputs, type Model, type ModelId, type OutputStatus, type Pose, type Snapshot,
+  type SpeechEvent, type SpeechPacket, type SpeechState, type Values
+} from './contract.js'
+import { inspectModel } from './model/inspect.js'
+
+const shared = new Map([
+  ['/view.js', 'dist/src/view.js'],
+  ['/model/player.js', 'web/model/player.js'],
+  ['/model/iki-player.js', 'web/model/iki-player.js'],
+  ['/model/iki.js', 'dist/src/model/iki.js'],
+  ['/model/iki-engine.js', 'dist/src/model/iki-engine.js'],
+  ['/model/iki-format.js', 'dist/src/model/iki-format.js'],
+  ['/runtime/nicxlive.js', '.runtime/nicxlive.js'],
+  ['/runtime/nicxlive.wasm', '.runtime/nicxlive.wasm'],
+  ['/runtime/webgl_backend.js', '.runtime/webgl_backend.js'],
+  ['/runtime/LICENSE', '.runtime/LICENSE'],
+  ['/style.css', 'web/style.css']
+])
+const contentTypes: Record<string, string> = {
+  html: 'text/html', js: 'text/javascript', css: 'text/css', wasm: 'application/wasm'
+}
+const uploads: Record<string, Format> = { '/model/inx': 'inx', '/model/inp': 'inp', '/model/iki': 'iki' }
+
+/** What an output says about one load: the model and its loadRevision, and whether it is on that screen. */
+interface Report { modelId: string, attempt: number, shown: boolean }
+const reportUrl =
+  /^\/report\?client=([0-9a-f-]{36})&session=([0-9a-f-]{36})&model=(sha256:[0-9a-f]{64})&attempt=(\d{1,15})&result=(shown|failed)$/
+
+class Refusal extends Error {
+  constructor(readonly status: number) { super() }
+}
+
+async function body(req: IncomingMessage, limit: number) {
+  const length = Number(req.headers['content-length'])
+  if (!Number.isInteger(length) || length <= 0) throw new Refusal(400)
+  if (length > limit) throw new Refusal(413)
+  const chunks: Buffer[] = []
+  for await (const chunk of req) chunks.push(chunk)
+  return Buffer.concat(chunks)
+}
+
+export async function start(controlPort = 17615, outputPort = 17616) {
+  const key = randomBytes(32).toString('hex')
+  const started = performance.now()
+  const now = () => performance.now() - started
+  const state: Omit<Snapshot, 'sentAtMs'> = {
+    version: 2, sessionId: randomUUID(), revision: 0, atMs: 0,
+    scene: defaultScene, physics: false, speech: { epoch: 0, seq: 0 }, actor: null
+  }
+  let bytes: Buffer | undefined
+  // The last model that the outputs proved to show, apart from the current one. Only another proven model replaces it.
+  let previous: { model: Model, bytes: Buffer } | undefined
+  // Whether the outputs proved to show the current model. Only their reports change this, see hear().
+  let proven = false
+  // An uploaded model waits here until the control page confirms that it could draw it.
+  let candidate: { model: Model, bytes: Buffer } | undefined
+  let inputs: Omit<Inputs, 'manual'> = {}
+  let speech: SpeechState = syncSpeech(undefined, { ...state, sentAtMs: 0 })
+  let speechMouth: number | undefined
+  const utterances = new Set<string>()
+  // Every open subscription. An output also has the last result it reported.
+  const clients = new Map<ServerResponse, { control: boolean, id: string, last?: Report }>()
+
+  function send(client: ServerResponse, data: object, event?: string) {
+    const name = event ? 'event: ' + event + '\n' : ''
+    if (!client.write(name + 'data: ' + JSON.stringify(data) + '\n\n')) client.destroy()
+  }
+  const snapshot = (): Snapshot => ({ ...state, sentAtMs: now() })
+  const connectedOutputs = () => [...clients.values()].filter(client => !client.control)
+  function outputStatus(): OutputStatus {
+    const outputs = connectedOutputs()
+    const id = state.actor?.model.id
+    return {
+      connected: outputs.length,
+      // While an output tries the same model again, its failure stands until it reports the new result.
+      failed: outputs.filter(({ last }) => last && !last.shown && last.modelId === id).length,
+      restorable: !!previous && previous.model.id !== id
+    }
+  }
+  /**
+   * Takes an output's result for one load. A success proves the model only when every output connected now has shown
+   * this same load, so the order in which they report does not matter. Later failures do not undo the proof: the model
+   * was on screen, and giving it up could leave nothing to return to.
+   */
+  function hear(id: string, sessionId: string, report: Report) {
+    const outputs = connectedOutputs()
+    const client = outputs.find(output => output.id === id)
+    if (!client) return 404
+    const { actor } = state
+    if (sessionId !== state.sessionId || report.modelId !== actor?.model.id || report.attempt !== actor.loadRevision) return 409
+    client.last = report
+    if (outputs.every(({ last }) => last?.shown && last.attempt === report.attempt)) proven = true
+    reportOutputs()
+    return 204
+  }
+  function reportOutputs() {
+    for (const [client, { control }] of clients) if (control) send(client, outputStatus(), 'outputs')
+  }
+
+  function commit() {
+    state.revision++
+    state.atMs = now()
+    for (const client of clients.keys()) send(client, snapshot())
+  }
+  function resolvePose() {
+    const { actor } = state
+    if (!actor) return
+    const pose: Pose = {}
+    for (const part of parts) {
+      const value = resolvePart(part, { ...inputs, manual: actor.manual }, speechMouth)
+      if (actor.model.rig[part] && value) pose[part] = value
+    }
+    actor.pose = pose
+  }
+
+  /**
+   * One tick from tracking, AI and idle. Values are in model axis units and replace the previous tick.
+   * mouth applies only while its utterance is active. Returns false for a model that is no longer current.
+   */
+  function perform(modelId: ModelId, next: Omit<Inputs, 'manual'>,
+    mouth?: { utteranceId: string, epoch: number, value: number }) {
+    const { actor } = state
+    if (actor?.model.id !== modelId) return false
+    const { rig } = actor.model
+    function clean(values: Values = {}) {
+      const result: Values = {}
+      for (const part of parts) {
+        const axis = rig[part], value = values[part]
+        if (axis && Number.isFinite(value)) result[part] = Math.max(axis.min, Math.min(axis.max, value!))
+      }
+      return result
+    }
+    inputs = { tracking: clean(next.tracking), ai: clean(next.ai), idle: clean(next.idle) }
+    const speaking = mouth && mouth.epoch === speech.epoch && mouth.utteranceId === speech.active?.utteranceId
+    speechMouth = speaking ? clean({ mouth: mouth.value }).mouth : undefined
+    const before = JSON.stringify(actor.pose)
+    resolvePose()
+    if (JSON.stringify(actor.pose) !== before) commit()
+    return true
+  }
+
+  type Listener = (packet: SpeechPacket) => unknown
+  const listeners = new Set<Listener>()
+  const outbox: { packet: SpeechPacket, to: Listener[] }[] = []
+  let telling = false
+  // A listener may publish. Everyone gets the packet at hand before anyone gets the next one.
+  function tell(packets: SpeechPacket[]) {
+    outbox.push(...packets.map(packet => ({ packet, to: [...listeners] })))
+    if (telling) return
+    telling = true
+    for (let next = outbox.shift(); next; next = outbox.shift()) {
+      for (const listener of next.to) {
+        if (!listeners.has(listener)) continue
+        // The event is already issued, so a throw or a rejection must not reach the publisher or the other listeners.
+        void (async () => listener(next.packet))().catch(error => console.error('発話の通知先で失敗しました。', error))
+      }
+    }
+    telling = false
+  }
+  function issue(event: SpeechEvent) {
+    const packet: SpeechPacket = { ...event, sessionId: state.sessionId, seq: speech.seq + 1 }
+    speech = receiveSpeech(speech, packet)
+    return packet
+  }
+  /**
+   * The only place that orders speech. Returns null for another session, an old epoch, a repeated utterance or an
+   * end without its start. Every start is closed by one end or cancelAll, also when the next start comes first.
+   */
+  function publishSpeech(sessionId: string, event: SpeechEvent): SpeechPacket | null {
+    if (sessionId !== state.sessionId || !Number.isSafeInteger(event.epoch) || !Number.isFinite(event.atMs) ||
+        !acceptsSpeech(speech.epoch, event)) return null
+    const { active } = speech
+    if (event.kind === 'start' && utterances.has(event.utteranceId)) return null
+    if (event.kind === 'end' && event.utteranceId !== active?.utteranceId) return null
+    const packets: SpeechPacket[] = []
+    if (event.kind === 'start') {
+      if (active) {
+        packets.push(issue({ kind: 'end', utteranceId: active.utteranceId, epoch: active.epoch, atMs: event.atMs }))
+      }
+      utterances.add(event.utteranceId)
+    }
+    if (event.kind === 'cancelAll') utterances.clear()
+    const packet = issue(event)
+    packets.push(packet)
+    state.speech = { epoch: speech.epoch, seq: speech.seq }
+    speechMouth = undefined
+    resolvePose()
+    // Receivers take the events before the Snapshot that already counts them.
+    for (const client of clients.keys()) for (const item of packets) send(client, item, 'speech')
+    commit()
+    tell(packets)
+    return packet
+  }
+  /**
+   * For modules in this process. They see the same packets as the pages, in the same order. Nobody waits for the
+   * promise of a listener. What it throws or rejects with is logged. Returns the function that stops it.
+   */
+  function onSpeech(listener: Listener) {
+    listeners.add(listener)
+    return () => { listeners.delete(listener) }
+  }
+
+  function show(next: { model: Model, bytes: Buffer }) {
+    const { actor } = state
+    if (actor?.model.id !== next.model.id) {
+      if (actor && proven) previous = { model: actor.model, bytes: bytes! }
+      proven = false
+    }
+    state.actor = { model: next.model, loadRevision: state.revision + 1, manual: {}, pose: {} }
+    bytes = next.bytes
+    inputs = {}
+    speechMouth = undefined
+  }
+  async function change(url: string, req: IncomingMessage) {
+    const { modelId, part, value, x, y, scale, enabled } = JSON.parse((await body(req, 256)).toString())
+    const { actor } = state
+    if (url === '/model/commit') {
+      if (!candidate || modelId !== candidate.model.id) throw new Refusal(409)
+      show(candidate)
+      candidate = undefined
+    } else if (url === '/model/restore') {
+      // modelId is the model to leave, so a repeated or late request cannot undo anything newer.
+      if (!previous || modelId !== actor?.model.id || modelId === previous.model.id) throw new Refusal(409)
+      show(previous)
+    } else if (url === '/scene') {
+      const { offset, minScale, maxScale } = sceneLimits
+      if (![x, y, scale].every(Number.isFinite) || Math.max(Math.abs(x), Math.abs(y)) > offset ||
+          scale < minScale || scale > maxScale) throw new Refusal(400)
+      state.scene = { ...state.scene, x, y, scale }
+    } else if (url === '/physics') {
+      if (typeof enabled !== 'boolean') throw new Refusal(400)
+      state.physics = enabled
+    } else {
+      if (!actor || modelId !== actor.model.id) throw new Refusal(409)
+      if (url === '/output/reload') {
+        actor.loadRevision = state.revision + 1
+      } else {
+        const name = parts.find(known => known === part)
+        const axis = name && actor.model.rig[name]
+        if (!axis) throw new Refusal(400)
+        if (value === null) delete actor.manual[name]
+        else if (Number.isFinite(value) && value >= axis.min && value <= axis.max) actor.manual[name] = value
+        else throw new Refusal(400)
+      }
+    }
+    resolvePose()
+    commit()
+    if (url.startsWith('/model/')) reportOutputs()
+  }
+  const changes = ['/model/commit', '/model/restore', '/manual', '/scene', '/physics', '/output/reload']
+
+  async function listen(port: number, control: boolean) {
+    const routes = new Map(shared)
+    routes.set('/', control ? 'web/control.html' : 'web/output.html')
+    if (control) {
+      routes.set('/control.js', 'dist/src/control.js')
+      routes.set('/control.css', 'web/control.css')
+      routes.set('/contract.js', 'dist/src/contract.js')
+      routes.set('/model/inspect.js', 'dist/src/model/inspect.js')
+    }
+    const server = createServer(async (req, res) => {
+      const url = req.url ?? ''
+      const fail = (status: number) => {
+        // A browser reads the answer only after sending the whole body, so what was refused is read and thrown away.
+        let left = 2 * maxBytes
+        if (!req.complete) req.on('data', chunk => { if ((left -= chunk.length) < 0) req.destroy() })
+        res.writeHead(status).end()
+      }
+      res.setHeader('Cache-Control', 'no-store')
+      res.setHeader('X-Content-Type-Options', 'nosniff')
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
+      res.setHeader('Referrer-Policy', 'no-referrer')
+      res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'")
+      if (req.headers.host !== host) return fail(403)
+      if (req.method === 'GET') {
+        if (control && url === '/output-url') {
+          res.writeHead(200, { 'Content-Type': 'text/plain' }).end(output.url)
+          return
+        }
+        // An output says under the id of its own subscription whether it shows the load it was given. This never
+        // changes the Snapshot, and it is refused when another page's script sends it.
+        const report = control ? null : url.match(reportUrl)
+        if (report) {
+          const site = req.headers['sec-fetch-site']
+          if (site && site !== 'same-origin') return fail(403)
+          const [, id, session, modelId, attempt, result] = report
+          res.writeHead(hear(id!, session!, { modelId: modelId!, attempt: Number(attempt), shown: result === 'shown' })).end()
+          return
+        }
+        if (url === '/events') {
+          const id = randomUUID()
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+          clients.set(res, { control, id })
+          if (!control) send(res, { id }, 'client')
+          send(res, snapshot())
+          reportOutputs()
+          res.on('close', () => {
+            clients.delete(res)
+            if (!control) reportOutputs()
+          })
+          return
+        }
+        if (bytes && state.actor && url === '/model/' + state.actor.model.id) {
+          res.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end(bytes)
+          return
+        }
+        const file = routes.get(url)
+        if (!file) return fail(404)
+        try {
+          const data = await readFile(file)
+          const mime = contentTypes[file.split('.').pop()!] ?? 'text/plain'
+          res.writeHead(200, { 'Content-Type': mime }).end(data)
+        } catch (error) {
+          fail((error as NodeJS.ErrnoException).code === 'ENOENT' ? 404 : 500)
+        }
+        return
+      }
+      if (!control || req.method !== 'POST') return fail(405)
+      if (req.headers.origin !== 'http://' + host || req.headers['x-control-key'] !== key) return fail(403)
+      try {
+        const format = Object.hasOwn(uploads, url) ? uploads[url] : undefined
+        if (format) {
+          const data = await body(req, maxBytes)
+          const rig = await inspectModel(data, format)
+          const id: ModelId = `sha256:${createHash('sha256').update(data).digest('hex')}`
+          candidate = { model: { id, format, rig }, bytes: data }
+          res.writeHead(202, { 'Content-Type': 'application/json' }).end(JSON.stringify({ modelId: id }))
+        } else if (changes.includes(url)) {
+          await change(url, req)
+          res.writeHead(204).end()
+        } else fail(404)
+      } catch (error) {
+        fail(error instanceof Refusal ? error.status : 400)
+      }
+    })
+    server.listen(port, '127.0.0.1')
+    await once(server, 'listening')
+    const address = server.address()
+    if (!address || typeof address === 'string') throw Error('起動できません。')
+    const host = '127.0.0.1:' + address.port
+    return { server, url: 'http://' + host + '/' }
+  }
+
+  const output = await listen(outputPort, false)
+  try {
+    const control = await listen(controlPort, true)
+    return {
+      control: control.url + '#' + key,
+      output: output.url,
+      sessionId: state.sessionId,
+      now,
+      snapshot: () => structuredClone(snapshot()),
+      perform,
+      publishSpeech,
+      onSpeech,
+      close() {
+        for (const { server } of [control, output]) {
+          server.close()
+          server.closeAllConnections()
+        }
+      }
+    }
+  } catch (error) {
+    output.server.close()
+    throw error
+  }
+}

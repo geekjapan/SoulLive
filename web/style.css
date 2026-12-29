@@ -1,0 +1,4 @@
+body { margin: 0; background: transparent; }
+#stage { width: 100vw; height: 100vh; overflow: hidden; position: relative; }
+/* view.ts places the canvas for the current scene. */
+canvas { display: block; position: absolute; }

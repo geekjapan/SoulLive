@@ -1,0 +1,119 @@
+export type ModelId = `sha256:${string}`
+export type Format = 'inx' | 'inp' | 'iki'
+export interface Axis {
+  uuid: number
+  name: string
+  min: number
+  max: number
+  rest: number
+}
+export const parts = ['mouth', 'leftEye', 'rightEye', 'yaw', 'pitch', 'roll'] as const
+export type Part = typeof parts[number]
+/** Model axes by part. A part the model does not have is absent, so callers can tell it apart from rest. */
+export type Rig = { mouth: Axis } & Partial<Record<Part, Axis>>
+export interface Model {
+  id: ModelId
+  format: Format
+  rig: Rig
+}
+export interface Scene {
+  id: string
+  x: number
+  y: number
+  scale: number
+}
+export const defaultScene: Readonly<Scene> = { id: 'default', x: 0, y: 0, scale: 1 }
+export const sceneLimits = { offset: 1, minScale: 0.1, maxScale: 4 } as const
+
+export type Source = 'manual' | 'tracking' | 'ai' | 'idle'
+export type Values = Partial<Record<Part, number>>
+export type Inputs = Partial<Record<Source, Values>>
+
+export function resolvePart(part: Part, inputs: Inputs, speechMouth?: number) {
+  if (part === 'mouth' && speechMouth !== undefined) {
+    return { source: 'speech' as const, value: speechMouth }
+  }
+  for (const source of ['manual', 'tracking', 'ai', 'idle'] as const) {
+    const value = inputs[source]?.[part]
+    if (value !== undefined) return { source, value }
+  }
+  return null
+}
+/** Parts without an entry return to the model's rest value. */
+export type Pose = Partial<Record<Part, { source: Source | 'speech', value: number }>>
+
+export type SpeechEvent =
+  // caption is the text to show. audioId is an opaque reference owned by the speech side, never a path or URL.
+  | { kind: 'start', utteranceId: string, epoch: number, atMs: number, caption?: string, audioId?: string }
+  | { kind: 'end', utteranceId: string, epoch: number, atMs: number }
+  | { kind: 'cancelAll', epoch: number, atMs: number }
+/** What the service delivers. seq increases by one per event within a session. */
+export type SpeechPacket = SpeechEvent & { sessionId: string, seq: number }
+
+export function acceptsSpeech(epoch: number, event: SpeechEvent) {
+  return event.kind === 'cancelAll' ? event.epoch > epoch : event.epoch === epoch
+}
+
+/** One receiver's view of speech. active is what may sound and be captioned now. */
+export interface SpeechState {
+  sessionId: string
+  epoch: number
+  seq: number
+  active: null | Extract<SpeechPacket, { kind: 'start' }>
+}
+
+/** Call for every Snapshot. A missed event or another session drops the active utterance and never restores one. */
+export function syncSpeech(state: SpeechState | undefined, { sessionId, speech }: Snapshot): SpeechState {
+  if (state?.sessionId === sessionId && state.seq >= speech.seq) return state
+  return { sessionId, epoch: speech.epoch, seq: speech.seq, active: null }
+}
+
+/** Returns the same object when the packet is ignored: another session, replayed, reordered or cancelled. */
+export function receiveSpeech(state: SpeechState, packet: SpeechPacket): SpeechState {
+  const { sessionId, epoch, seq } = packet
+  if (sessionId !== state.sessionId || seq <= state.seq || epoch < state.epoch) return state
+  // A newer epoch proves a cancellation, even if its cancelAll arrives late.
+  let active = epoch > state.epoch ? null : state.active
+  if (packet.kind === 'start') active = packet
+  if (packet.kind === 'end' && active?.utteranceId === packet.utteranceId) active = null
+  return { sessionId, epoch, seq, active }
+}
+
+export interface Snapshot {
+  version: 2
+  sessionId: string
+  revision: number
+  /** When the state last changed. */
+  atMs: number
+  /** When this copy was sent. Subtract it from the receiver's clock to place event times. */
+  sentAtMs: number
+  scene: Scene
+  /** Whether players advance physics with time. */
+  physics: boolean
+  /** The current cancellation epoch and the last event issued. Past utterances are never included. */
+  speech: { epoch: number, seq: number }
+  actor: null | {
+    model: Model
+    /** Changes when the operator confirms a model or asks the outputs to read it again. */
+    loadRevision: number
+    manual: Values
+    pose: Pose
+  }
+}
+
+export interface ManualCommand {
+  modelId: ModelId
+  part: Part
+  /** null releases the manual hold and returns the part to the next source. */
+  value: number | null
+}
+
+/** Output pages connected now, and how many of them could not show the current model. Only the control side gets this. */
+export interface OutputStatus {
+  connected: number
+  failed: number
+  /** Whether POST /model/restore has another model to return to, one that the outputs proved to show. */
+  restorable: boolean
+}
+
+export const maxBytes = 32 * 1024 * 1024

@@ -1,0 +1,93 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { crc32, deflateSync } from 'node:zlib'
+import { maxBytes } from '../src/contract.js'
+import { ikiMaxBytes } from '../src/model/iki.js'
+import { inspectModel } from '../src/model/inspect.js'
+import { start } from '../src/server.js'
+
+function chunk(type: string, data: Buffer) {
+  const out = Buffer.alloc(data.length + 12)
+  out.writeUInt32BE(data.length)
+  out.write(type, 4)
+  data.copy(out, 8)
+  out.writeUInt32BE(crc32(out.subarray(4, -4)), data.length + 8)
+  return out
+}
+/** An 8 bit RGBA picture. pixels is what the image data inflates to, filter bytes included. */
+function png(width: number, height: number, pixels = deflateSync(Buffer.alloc((width * 4 + 1) * height)), interlace = 0) {
+  const size = Buffer.alloc(13)
+  size.writeUInt32BE(width)
+  size.writeUInt32BE(height, 4)
+  size.set([8, 6, 0, 0, interlace], 8)
+  return Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), chunk('IHDR', size), chunk('IDAT', pixels), chunk('IEND', Buffer.alloc(0))])
+}
+function iki(image: Buffer = png(2, 2), changes: object = {}) {
+  return Buffer.from(JSON.stringify({
+    version: 1, name: 'test', canvas: { width: 100, height: 100 },
+    parameters: [
+      { id: 'ParamAngleX', min: -30, max: 30, default: 0 },
+      { id: 'ParamMouthOpenY', min: 0, max: 1, default: 0 }
+    ],
+    textures: [{ source: 'data:image/png;base64,' + image.toString('base64') }],
+    parts: [{
+      id: 'mouth', color: [1, 1, 1, 1], width: 10, height: 10, transform: { x: 0, y: 0 }, order: 0,
+      texture: { index: 0, uv: { x: 0, y: 0, width: 1, height: 1 } },
+      bindings: [{ parameter: 'ParamMouthOpenY', channel: 'scaleY', from: 0, to: 1 }]
+    }],
+    ...changes
+  }))
+}
+
+test('Iki v1 の口・顔を読み、復号できない画像と口のないモデルを確定前に断る', async () => {
+  assert.equal(ikiMaxBytes, maxBytes)
+  const { mouth, yaw, ...others } = await inspectModel(iki(), 'iki')
+  assert.deepEqual([mouth, yaw, others], [
+    { uuid: 2, name: 'ParamMouthOpenY', min: 0, max: 1, rest: 0 }, { uuid: 1, name: 'ParamAngleX', min: -30, max: 30, rest: 0 }, {}
+  ])
+  await inspectModel(iki(png(3, 3, deflateSync(Buffer.alloc(50)), 1)), 'iki')
+  const badCrc = png(2, 2)
+  badCrc[45]! ^= 1
+  const refused = {
+    crc: iki(badCrc),
+    // The checksums of the next three files are right. Only their pixels are not.
+    garbage: iki(png(2, 2, Buffer.from('not a zlib stream'))),
+    short: iki(png(2, 2, deflateSync(Buffer.alloc(17)))),
+    long: iki(png(2, 2, deflateSync(Buffer.alloc(1 << 20)))),
+    dimensions: iki(png(8193, 1)),
+    unbound: iki(undefined, { parts: [{ ...JSON.parse(iki().toString()).parts[0], bindings: [] }] }),
+    version: iki(undefined, { version: 2 }),
+    external: iki(undefined, { textures: [{ source: '/outside.png' }] }),
+    truncated: iki().subarray(0, -10),
+    soul2d: Buffer.from('TRNSRTS\0')
+  }
+  for (const [kind, bytes] of Object.entries(refused)) await assert.rejects(inspectModel(bytes, 'iki'), Error, kind)
+})
+
+test('Iki を認証済みの操作側から確定し、描画に使う部品だけを両方の画面へ渡す', async t => {
+  const live = await start(0, 0)
+  t.after(live.close)
+  const { origin, hash } = new URL(live.control)
+  const post = (path: string, body: BodyInit) =>
+    fetch(origin + path, { method: 'POST', headers: { Origin: origin, 'X-Control-Key': hash.slice(1) }, body })
+  const bytes = iki()
+  assert.equal((await post('/model/iki', iki(png(2, 2, Buffer.from('broken'))) as BodyInit)).status, 400)
+  const uploaded = await post('/model/iki', bytes as BodyInit)
+  assert.equal(uploaded.status, 202)
+  assert.equal(live.snapshot().actor, null)
+  assert.equal((await post('/model/commit', JSON.stringify(await uploaded.json()))).status, 204)
+  const { model } = live.snapshot().actor!
+  assert.equal(model.format, 'iki')
+  assert.deepEqual(Buffer.from(await (await fetch(live.output + 'model/' + model.id)).arrayBuffer()), bytes)
+  for (const base of [origin + '/', live.output]) {
+    for (const name of ['iki-player.js', 'iki.js', 'iki-engine.js', 'iki-format.js']) {
+      const response = await fetch(base + 'model/' + name)
+      assert.deepEqual([response.status, response.headers.get('content-type')], [200, 'text/javascript'], name)
+      const code = await response.text()
+      // The pages have no import map, and their policy blocks data: requests.
+      assert.doesNotMatch(code, /from "@ikijs|fetch\(source\)/)
+      if (/engine|format/.test(name)) assert.match(code, /^\/\*\nMIT License[\s\S]*Copyright \(c\) 2026 Zeikar/)
+    }
+    assert.equal((await fetch(base + 'model/iki-format.d.ts')).status, 404)
+  }
+})

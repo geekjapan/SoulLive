@@ -1,0 +1,511 @@
+import assert from 'node:assert/strict'
+import test, { type TestContext } from 'node:test'
+import { createHash } from 'node:crypto'
+import { request } from 'node:http'
+import { connect } from 'node:net'
+import { start } from '../src/server.js'
+import { maxBytes, receiveSpeech, syncSpeech, type OutputStatus, type Snapshot, type SpeechPacket } from '../src/contract.js'
+import { eye, header, yaw } from './header.js'
+
+const idOf = (bytes: Buffer) => `sha256:${createHash('sha256').update(bytes).digest('hex')}` as const
+
+async function open(t: TestContext) {
+  const live = await start(0, 0)
+  t.after(live.close)
+  const { origin, hash } = new URL(live.control)
+  const key = hash.slice(1)
+  const headers = { Origin: origin, 'X-Control-Key': key }
+  const post = async (path: string, body: BodyInit | object, auth: Record<string, string> = headers) => {
+    const raw = body instanceof Uint8Array || typeof body === 'string' ? body as BodyInit : JSON.stringify(body)
+    return (await fetch(new URL(path, origin), { method: 'POST', headers: auth, body: raw })).status
+  }
+  const load = async (bytes: Buffer) => {
+    assert.equal(await post('/model/inx', bytes), 202)
+    assert.equal(await post('/model/commit', { modelId: idOf(bytes) }), 204)
+  }
+  async function listen(url: string) {
+    const abort = new AbortController()
+    t.after(() => abort.abort())
+    const reader = (await fetch(url, { signal: abort.signal })).body!.pipeThrough(new TextDecoderStream()).getReader()
+    let text = ''
+    async function next() {
+      while (!text.includes('\n\n')) {
+        const { value, done } = await reader.read()
+        assert(!done)
+        text += value
+      }
+      const end = text.indexOf('\n\n')
+      const packet = text.slice(0, end)
+      text = text.slice(end + 2)
+      assert(!packet.includes(key))
+      return { event: packet.match(/^event: (.*)$/m)?.[1] ?? 'message', data: JSON.parse(packet.replace(/^(event: .*\n)?data: /, '')) }
+    }
+    async function until<T>(event: string): Promise<T> {
+      for (;;) {
+        const packet = await next()
+        if (packet.event === event) return packet.data
+      }
+    }
+    return { next, state: () => until<Snapshot>('message'), until, close: () => abort.abort() }
+  }
+  return { live, origin, key, headers, post, load, listen }
+}
+
+test('配信用のポートには操作画面・変更経路・操作キーを渡さない', async t => {
+  const { live, origin, key, headers, post, load, listen } = await open(t)
+  const input = header()
+  const html = await (await fetch(live.output)).text()
+  assert.doesNotMatch(html, /control|button|input|fieldset|<a /)
+  assert(!html.includes(key))
+  for (const path of ['control.js', 'control.css', 'contract.js', 'model/inspect.js', 'output-url', '.env', 'server.js', 'model']) {
+    assert.equal((await fetch(live.output + path)).status, 404)
+  }
+  for (const path of ['model/inx', 'model/commit', 'manual', 'scene', 'physics', 'output/reload', 'events']) {
+    assert.equal(await post(live.output + path, input), 405)
+  }
+  assert.equal(await post('/model/inx', input, { ...headers, Origin: new URL(live.output).origin }), 403)
+  assert.equal(await post('/model/inx', input, { ...headers, 'X-Control-Key': '' }), 403)
+  await load(input)
+  const output = await listen(live.output + 'events')
+  const initial = await output.state()
+  const modelId = idOf(input)
+  assert.equal(initial.actor?.model.id, modelId)
+  assert.deepEqual(initial.actor?.pose, {})
+  const change = (id: string, value: unknown) => post('/manual', { modelId: id, part: 'mouth', value })
+  assert.equal(await change('stale', 1), 409)
+  for (const value of ['1', undefined, -2, 3]) assert.equal(await change(modelId, value), 400)
+  assert.equal(await post('/model/inx', 'broken'), 400)
+  assert.equal(await change(modelId, -1), 204)
+  const updated = await output.state()
+  assert.deepEqual(updated.actor?.pose.mouth, { source: 'manual', value: -1 })
+  assert.equal(updated.revision, initial.revision + 1)
+  assert(updated.atMs >= initial.atMs)
+  assert.deepEqual(Buffer.from(await (await fetch(live.output + 'model/' + modelId)).arrayBuffer()), input)
+})
+
+test('Host 不一致・大きすぎる入力・形式の取り違えを拒否し、状態を変えない', async t => {
+  const { live, origin, headers, post, load, listen } = await open(t)
+  await load(header())
+  const send = (base: string, options: object, write?: Uint8Array) => new Promise<number>((resolve, reject) => {
+    const req = request(base, options, res => resolve(res.resume().statusCode!))
+    req.on('error', reject)
+    if (write) req.write(write)
+    else req.end()
+  })
+  for (const base of [origin, live.output]) {
+    assert.equal(await send(base, { headers: { Host: 'localhost:' + new URL(base).port } }), 403)
+    assert.equal(await send(base, { headers: { Host: 'example.com' } }), 403)
+  }
+  const upload = (length: number) => send(origin + '/model/inx',
+    { method: 'POST', headers: { ...headers, 'Content-Length': length } }, Buffer.alloc(16))
+  assert.equal(await upload(maxBytes + 1), 413)
+  assert.equal(await post('/manual', 'x'.repeat(257)), 413)
+  assert.equal(await send(origin + '/model/inx',
+    { method: 'POST', headers: { ...headers, 'Transfer-Encoding': 'chunked' } }), 400)
+  // The address names the reader. A Soul2D file must not fall through from one to another.
+  assert.equal(await post('/model/iki', header()), 400)
+  assert.equal((await (await listen(live.output + 'events')).state()).revision, 1)
+})
+
+test('大きな本文を拒否しても、送り終えてから読む相手に理由の番号が毎回届く', async t => {
+  const { live, origin, headers, load } = await open(t)
+  await load(header())
+  const before = live.snapshot().revision
+  const { host, port } = new URL(origin)
+  // Browsers look at the answer only after the last byte went out. A connection closed before that hides the answer.
+  const send = async (size: number, key: string) => {
+    const socket = connect(Number(port), '127.0.0.1')
+    const done = new Promise(resolve => socket.on('close', resolve))
+    let answer = ''
+    let error: Error | undefined
+    socket.on('error', reason => { error = reason })
+    socket.on('data', data => { answer += data })
+    const write = (data: Buffer | string) => new Promise(resolve => socket.write(data, resolve))
+    await write(`POST /model/inx HTTP/1.1\r\nHost: ${host}\r\nOrigin: ${origin}\r\nX-Control-Key: ${key}\r\nContent-Length: ${size}\r\n\r\n`)
+    for (let left = size; left > 0; left -= 1 << 20) {
+      await write(Buffer.alloc(Math.min(left, 1 << 20)))
+      await new Promise(resolve => setTimeout(resolve, 1))
+    }
+    // The same connection still answers, so the refused body was read to its end.
+    await write(`GET /output-url HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`)
+    await done
+    assert.equal(error, undefined)
+    return [...answer.matchAll(/^HTTP\/1\.1 (\d+)/gm)].map(match => Number(match[1]))
+  }
+  const key = headers['X-Control-Key']
+  for (const [size, auth, code] of [[8 << 20, '0'.repeat(64), 403], [maxBytes + 1, key, 413]] as const) {
+    for (const answers of await Promise.all(Array.from({ length: 6 }, () => send(size, auth)))) assert.deepEqual(answers, [code, 200])
+  }
+  assert.equal(live.snapshot().revision, before)
+})
+
+test('描画の確認前は現在のモデルを保ち、同時投入では最後の候補だけを確定できる', async t => {
+  const { live, post, load, listen } = await open(t)
+  const [first, second, third] = [header(2), header(3), header(4)]
+  await load(first)
+  assert.equal(await post('/model/inx', second), 202)
+  assert.equal((await fetch(live.output + 'model/' + idOf(second))).status, 404)
+  assert.deepEqual(await Promise.all([post('/model/inx', 'broken'), post('/model/inx', third)]), [400, 202])
+  assert.equal(await post('/model/commit', { modelId: idOf(second) }), 409)
+  const before = await (await listen(live.output + 'events')).state()
+  assert.equal(before.actor?.model.id, idOf(first))
+  assert.equal(before.revision, 1)
+  const both = await Promise.all([0, 1].map(() => post('/model/commit', { modelId: idOf(third) })))
+  assert.deepEqual(both.sort(), [204, 409])
+  assert.equal((await (await listen(live.output + 'events')).state()).actor?.model.id, idOf(third))
+})
+
+test('手動固定を部位ごとに解除すると追跡・AI・待機の順に戻る', async t => {
+  const { live, post, load, listen } = await open(t)
+  const bytes = header(2, 16, [eye, yaw])
+  const modelId = idOf(bytes)
+  await load(bytes)
+  const output = await listen(live.output + 'events')
+  await output.state()
+  const manual = (part: string, value: number | null) => post('/manual', { modelId, part, value })
+  assert.equal(await manual('mouth', 0), 204)
+  await output.state()
+  assert(live.perform(modelId, { tracking: { mouth: 1, leftEye: 0.5, yaw: 90, roll: 5 }, ai: { yaw: 3 }, idle: { yaw: Number.NaN } }))
+  assert.deepEqual((await output.state()).actor?.pose, {
+    mouth: { source: 'manual', value: 0 }, leftEye: { source: 'tracking', value: 0.5 }, yaw: { source: 'tracking', value: 30 }
+  })
+  assert.equal(await manual('mouth', null), 204)
+  const released = await output.state()
+  assert.deepEqual(released.actor?.pose.mouth, { source: 'tracking', value: 1 })
+  assert.deepEqual(released.actor?.manual, {})
+  live.perform(modelId, { ai: { yaw: 3 } })
+  assert.deepEqual((await output.state()).actor?.pose, { yaw: { source: 'ai', value: 3 } })
+  for (const part of ['roll', '__proto__', 'nose']) assert.equal(await manual(part, 0), 400)
+  assert.equal(live.perform(idOf(header()), {}), false)
+  assert.equal(await post('/scene', { x: 0.25, y: -0.5, scale: 2 }), 204)
+  assert.deepEqual((await output.state()).scene, { id: 'default', x: 0.25, y: -0.5, scale: 2 })
+  for (const scene of [{ x: 2, y: 0, scale: 1 }, { x: 0, y: 0, scale: 0 }, { x: 0, y: null, scale: 1 }]) {
+    assert.equal(await post('/scene', scene), 400)
+  }
+  assert.equal(await post('/physics', { enabled: true }), 204)
+  assert.equal((await output.state()).physics, true)
+  assert.equal(await post('/physics', { enabled: 1 }), 400)
+})
+
+test('再接続した出力は取消世代と現在時刻を受け取り、次の発話だけを受理する', async t => {
+  const { live, load, listen } = await open(t)
+  const bytes = header()
+  const modelId = idOf(bytes)
+  await load(bytes)
+  const { sessionId } = live
+  const at = (utteranceId: string, epoch: number) => ({ utteranceId, epoch, atMs: live.now() })
+  assert(live.publishSpeech(sessionId, { kind: 'start', ...at('u1', 0), caption: 'こんにちは', audioId: 'a1' }))
+  const first = await listen(live.output + 'events')
+  let state = syncSpeech(undefined, await first.state())
+  assert.equal(state.active, null)
+  live.perform(modelId, {}, { utteranceId: 'u1', epoch: 0, value: 1 })
+  assert.deepEqual((await first.state()).actor?.pose.mouth, { source: 'speech', value: 1 })
+
+  assert(live.publishSpeech(sessionId, { kind: 'cancelAll', epoch: 1, atMs: live.now() }))
+  state = receiveSpeech(state, await first.until<SpeechPacket>('speech'))
+  const cancelled = await first.state()
+  assert.equal(syncSpeech(state, cancelled), state)
+  assert.deepEqual(cancelled.actor?.pose, {})
+  first.close()
+
+  // Late work from before the cancellation, another session and a repeated cancellation stay out.
+  assert.equal(live.publishSpeech(sessionId, { kind: 'start', ...at('u1', 0) }), null)
+  assert.equal(live.publishSpeech(sessionId, { kind: 'end', ...at('u1', 0) }), null)
+  assert.equal(live.publishSpeech('other', { kind: 'start', ...at('u2', 1) }), null)
+  assert.equal(live.publishSpeech(sessionId, { kind: 'cancelAll', epoch: 1, atMs: live.now() }), null)
+  live.perform(modelId, {}, { utteranceId: 'u1', epoch: 0, value: 1 })
+
+  await new Promise(resolve => setTimeout(resolve, 30))
+  const again = await listen(live.output + 'events')
+  const joined = await again.state()
+  assert.deepEqual(joined.speech, { epoch: 1, seq: 2 })
+  assert.deepEqual(joined.actor?.pose, {})
+  assert(joined.sentAtMs >= joined.atMs + 25 && joined.sentAtMs <= live.now())
+  state = syncSpeech(undefined, joined)
+  assert(live.publishSpeech(sessionId, { kind: 'start', ...at('u2', 1), caption: '次です' }))
+  state = receiveSpeech(state, await again.until<SpeechPacket>('speech'))
+  assert.equal(state.active?.caption, '次です')
+  assert.equal(syncSpeech(state, await again.state()), state)
+  assert(live.publishSpeech(sessionId, { kind: 'end', ...at('u2', 1) }))
+  assert.equal(receiveSpeech(state, await again.until<SpeechPacket>('speech')).active, null)
+  assert.equal(live.publishSpeech(sessionId, { kind: 'start', ...at('u2', 1) }), null)
+})
+
+test('同じプロセスの会話側へ、発話ごとの終了か取消を必ず届ける', async t => {
+  const { live } = await open(t)
+  const seen: string[] = []
+  const stop = live.onSpeech(p => seen.push(p.kind + ':' + (p.kind === 'cancelAll' ? p.epoch : p.utteranceId)))
+  const say = (utteranceId: string, epoch: number) =>
+    live.publishSpeech(live.sessionId, { kind: 'start', utteranceId, epoch, atMs: live.now() })
+  say('u1', 0)
+  // The speech side never closed u1. The next utterance of the same epoch still passes.
+  assert.equal(say('u2', 0)?.seq, 3)
+  live.publishSpeech(live.sessionId, { kind: 'cancelAll', epoch: live.snapshot().speech.epoch + 1, atMs: live.now() })
+  assert.equal(say('u3', 0), null)
+  assert.equal(say('u3', 1)?.epoch, 1)
+  assert.deepEqual(seen, ['start:u1', 'end:u1', 'start:u2', 'cancelAll:1', 'start:u3'])
+  stop()
+  live.publishSpeech(live.sessionId, { kind: 'end', utteranceId: 'u3', epoch: 1, atMs: live.now() })
+  assert.equal(seen.length, 5)
+})
+
+test('通知先が次の発話を登録しても順序を保ち、例外で他の通知先を止めない', async t => {
+  const { live } = await open(t)
+  const logged = t.mock.method(console, 'error', () => {})
+  const say = (utteranceId: string) =>
+    live.publishSpeech(live.sessionId, { kind: 'start', utteranceId, epoch: 0, atMs: live.now() })
+  const first: number[] = [], last: number[] = [], late: number[] = []
+  live.onSpeech(({ seq }) => {
+    first.push(seq)
+    if (seq === 1) {
+      assert(say('u2'))
+      live.onSpeech(packet => late.push(packet.seq))
+    }
+    if (seq === 2) throw Error('injected')
+  })
+  const stop = live.onSpeech(() => { throw Error('every time') })
+  live.onSpeech(({ seq }) => last.push(seq))
+  assert.equal(say('u1')?.seq, 1)
+  assert.deepEqual(first, [1, 2, 3])
+  assert.deepEqual(last, [1, 2, 3])
+  // Someone who starts to listen gets only what is issued afterwards.
+  assert.deepEqual(late, [])
+  await new Promise(setImmediate)
+  assert.equal(logged.mock.callCount(), 4)
+  stop()
+  assert(say('u3'))
+  assert.deepEqual(last, [1, 2, 3, 4, 5])
+  assert.deepEqual(late, [4, 5])
+  assert.equal(logged.mock.callCount(), 4)
+})
+
+test('非同期の通知先が拒否・取消・解除しても、順序と他の通知先と発行元を保つ', async t => {
+  const { live } = await open(t)
+  const logged = t.mock.method(console, 'error', () => {})
+  const unhandled: unknown[] = []
+  const caught = (error: unknown) => unhandled.push(error)
+  process.on('unhandledRejection', caught)
+  t.after(() => process.off('unhandledRejection', caught))
+  const say = (utteranceId: string, epoch: number) =>
+    live.publishSpeech(live.sessionId, { kind: 'start', utteranceId, epoch, atMs: live.now() })
+  const first: string[] = [], last: string[] = []
+  const stopFirst = live.onSpeech(async ({ kind, seq }) => {
+    first.push(kind + seq)
+    // Cancels while the others still wait for this very start, and stops listening right after.
+    if (seq === 1) {
+      live.publishSpeech(live.sessionId, { kind: 'cancelAll', epoch: 1, atMs: live.now() })
+      stopFirst()
+    }
+    await null
+    throw Error('injected')
+  })
+  live.onSpeech(() => Promise.reject(Error('every time')))
+  live.onSpeech(({ kind, seq }) => { last.push(kind + seq) })
+  assert.equal(say('u1', 0)?.seq, 1)
+  assert.equal(say('u2', 0), null)
+  assert.equal(say('u2', 1)?.seq, 3)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(first, ['start1'])
+  assert.deepEqual(last, ['start1', 'cancelAll2', 'start3'])
+  assert.deepEqual(unhandled, [])
+  assert.equal(logged.mock.callCount(), 4)
+})
+
+type Desk = Awaited<ReturnType<typeof open>>
+/** An output as the service sees it: one subscription and what it reports about the loads it was given. */
+async function screen({ live, listen }: Desk) {
+  const page = await listen(live.output + 'events')
+  const { id } = await page.until<{ id: string }>('client')
+  const load = () => {
+    const { sessionId, actor } = live.snapshot()
+    return { client: id, session: sessionId, model: actor!.model.id as string, attempt: String(actor!.loadRevision) }
+  }
+  const send = async (fields: object, headers = {}) =>
+    (await fetch(live.output + 'report?' + new URLSearchParams({ ...fields }).toString().replace('%3A', ':'), { headers })).status
+  return { ...page, id, load, send, says: (result: 'shown' | 'failed', fields: object = load()) => send({ ...fields, result }) }
+}
+
+test('出力の報告は購読を切らずに操作側だけへ件数で伝わり、現在の接続・セッション・試行だけを受理する', async t => {
+  const desk = await open(t)
+  const { live, origin, post, load, listen } = desk
+  const bytes = header()
+  await load(bytes)
+  const control = await listen(origin + '/events')
+  const status = () => control.until<OutputStatus>('outputs')
+  assert.deepEqual(await status(), { connected: 0, failed: 0, restorable: false })
+  const output = await screen(desk)
+  const before = await output.state()
+  assert.equal(before.revision, 1)
+  assert.deepEqual(await status(), { connected: 1, failed: 0, restorable: false })
+  const fields = { ...output.load(), result: 'failed' }
+  assert.equal(await output.send(fields, { 'Sec-Fetch-Site': 'cross-site' }), 403)
+  for (const [change, code] of [
+    [{ client: crypto.randomUUID() }, 404], [{ client: 'anything' }, 404], [{ result: 'fine' }, 404], [{ attempt: '-1' }, 404],
+    [{ session: crypto.randomUUID() }, 409], [{ model: idOf(header(3)) }, 409], [{ attempt: '2' }, 409], [{ attempt: '0' }, 409]
+  ] as const) assert.equal(await output.send({ ...fields, ...change }), code, JSON.stringify(change))
+  const path = 'report?' + new URLSearchParams(fields).toString().replace('%3A', ':')
+  assert.equal((await fetch(origin + '/' + path)).status, 404)
+  assert.equal(await post(live.output + path, {}), 405)
+  assert.equal(await output.send(fields), 204)
+  // None of the refused ones was counted, so this is the first news.
+  assert.deepEqual(await status(), { connected: 1, failed: 1, restorable: false })
+  assert.equal(live.snapshot().revision, 1)
+  // The same subscription goes on: no second Snapshot, and speech issued now arrives next.
+  live.publishSpeech(live.sessionId, { kind: 'start', utteranceId: 'u1', epoch: 0, atMs: live.now() })
+  assert.equal((await output.next()).event, 'speech')
+  await output.state()
+  assert.equal(await post('/output/reload', { modelId: idOf(header(3)) }), 409)
+  assert.equal(await post('/output/reload', { modelId: idOf(bytes) }), 204)
+  const next = await output.next()
+  assert.equal(next.event, 'message')
+  assert.equal(next.data.actor.loadRevision, before.actor!.loadRevision + 2)
+  assert.equal(await output.send({ ...fields, result: 'shown' }), 409)
+  assert.equal(await output.says('shown'), 204)
+  assert.deepEqual(await status(), { connected: 1, failed: 0, restorable: false })
+  output.close()
+  assert.deepEqual(await status(), { connected: 0, failed: 0, restorable: false })
+})
+
+test('出力で確認できたモデルを1件だけ残し、操作側の1回の要求で戻す', async t => {
+  const desk = await open(t)
+  const { live, origin, key, post, load, listen } = desk
+  const [good, bad, worse] = [header(2), header(3), header(4)]
+  const restore = (bytes: Buffer, path = '/model/restore') => post(path, { modelId: idOf(bytes) })
+  const current = () => live.snapshot().actor?.model.id
+  assert.equal(await restore(good), 409)
+  await load(good)
+  assert.equal(await restore(good), 409)
+  assert.equal(await post('/manual', { modelId: idOf(good), part: 'mouth', value: 1 }), 204)
+  assert.equal(await post('/scene', { x: 0.5, y: 0, scale: 1 }), 204)
+  const output = await screen(desk)
+  assert.equal(await output.says('shown'), 204)
+  const control = await listen(origin + '/events')
+  const status = async () => (await control.until<OutputStatus>('outputs'))
+  await status()
+  await load(bad)
+  assert.deepEqual(await status(), { connected: 1, failed: 0, restorable: true })
+  // Neither another try nor the same file again nor the next failure takes the place of the good one.
+  for (const again of [() => {}, () => post('/output/reload', { modelId: idOf(bad) }), () => load(bad), () => load(worse)]) {
+    await again()
+    assert.equal(await output.says('failed'), 204)
+  }
+  assert.equal(await restore(worse, live.output + 'model/restore'), 405)
+  assert.equal(await post('/model/restore', { modelId: idOf(worse) }, { Origin: origin, 'X-Control-Key': key + '0' }), 403)
+  assert.equal(await restore(bad), 409)
+  assert.equal(current(), idOf(worse))
+  assert.deepEqual((await Promise.all([restore(worse), restore(worse)])).sort(), [204, 409])
+  const { actor, scene } = live.snapshot()
+  assert.equal(actor?.model.id, idOf(good))
+  assert.deepEqual([actor?.manual, actor?.pose, scene.x], [{}, {}, 0.5])
+  assert.deepEqual(Buffer.from(await (await fetch(live.output + 'model/' + idOf(good))).arrayBuffer()), good)
+  assert.equal((await fetch(live.output + 'model/' + idOf(worse))).status, 404)
+  assert.equal(await restore(good), 409)
+  assert.equal(await post('/manual', { modelId: idOf(good), part: 'mouth', value: 1 }), 204)
+  // It stays the one to return to, although nothing has shown it since.
+  await load(bad)
+  assert.equal(await restore(bad), 204)
+  assert.equal(current(), idOf(good))
+})
+
+// Every case starts with A on both screens and ends on D, which nobody shows. a and b are the screens.
+type Screens = Record<'a' | 'b', Awaited<ReturnType<typeof screen>>>
+const [A, B, C, D] = [header(2), header(3), header(4), header(5)]
+/** Closes a subscription and waits until the service has noticed. A wrong session is refused without any effect. */
+async function closed(page: Screens['a']) {
+  page.close()
+  const probe = { ...page.load(), session: crypto.randomUUID(), result: 'shown' }
+  while (await page.send(probe) !== 404) await new Promise(resolve => setTimeout(resolve, 5))
+}
+const histories: Record<string, [Buffer, (desk: Desk, screens: Screens) => Promise<unknown>]> = {
+  '報告がないまま確定を重ねる': [A, async ({ load }) => { await load(B); await load(C) }],
+  '出力を閉じて確定を重ねる': [A, async (desk, { a, b }) => {
+    await Promise.all([closed(a), closed(b)])
+    await desk.load(B)
+    await desk.load(C)
+  }],
+  '全出力の成功': [B, async ({ load }, { a, b }) => { await load(B); await a.says('shown'); await b.says('shown') }],
+  '成功の後に失敗': [A, async ({ load }, { a, b }) => { await load(B); await a.says('shown'); await b.says('failed') }],
+  '失敗の後に成功': [A, async ({ load }, { a, b }) => { await load(B); await b.says('failed'); await a.says('shown') }],
+  '片方が未着': [A, async ({ load }, { a }) => { await load(B); await a.says('shown') }],
+  '未着の出力が切断': [A, async (desk, { a, b }) => { await desk.load(B); await a.says('shown'); await closed(b) }],
+  '失敗した出力が切断': [A, async (desk, { a, b }) => {
+    await desk.load(B)
+    await b.says('failed')
+    await a.says('shown')
+    await closed(b)
+  }],
+  '失敗した出力が再接続して再び失敗': [A, async (desk, { a, b }) => {
+    await desk.load(B)
+    await b.says('failed')
+    await closed(b)
+    const again = await screen(desk)
+    await a.says('shown')
+    await again.says('failed')
+  }],
+  '失敗した出力が再接続して成功': [B, async (desk, { a, b }) => {
+    await desk.load(B)
+    await b.says('failed')
+    await a.says('shown')
+    await closed(b)
+    await (await screen(desk)).says('shown')
+  }],
+  '切断した出力からの成功': [A, async (desk, { a, b }) => {
+    await desk.load(B)
+    await b.says('shown')
+    await closed(a)
+    await closed(b)
+    assert.equal(await a.says('shown'), 404)
+  }],
+  '前の試行への遅れた成功と失敗': [A, async ({ load, post }, { a, b }) => {
+    await load(B)
+    const old = a.load()
+    await load(C)
+    for (const result of ['shown', 'failed'] as const) assert.equal(await a.says(result, old), 409)
+    await load(B)
+    // The same model again is another try.
+    assert.equal(await a.says('shown', old), 409)
+    await b.says('shown')
+    await post('/output/reload', { modelId: idOf(B) })
+    await a.says('shown')
+  }],
+  '読み直しで全出力が成功': [B, async ({ load, post }, { a, b }) => {
+    await load(B)
+    await a.says('failed')
+    await b.says('shown')
+    await post('/output/reload', { modelId: idOf(B) })
+    await b.says('shown')
+    await a.says('shown')
+  }],
+  '確認済みの後の読み直し・遅い参加・失敗': [B, async (desk, { a, b }) => {
+    await desk.load(B)
+    await b.says('shown')
+    await a.says('shown')
+    await desk.post('/output/reload', { modelId: idOf(B) })
+    await (await screen(desk)).says('failed')
+  }]
+}
+for (const [name, [expected, run]] of Object.entries(histories)) {
+  test('復元先: ' + name, async t => {
+    const desk = await open(t)
+    const { live, post, load } = desk
+    const screens = { a: await screen(desk), b: await screen(desk) }
+    await load(A)
+    for (const page of Object.values(screens)) assert.equal(await page.says('shown'), 204)
+    await run(desk, screens)
+    await load(D)
+    assert.equal(await post('/model/restore', { modelId: idOf(D) }), 204)
+    assert.equal(live.snapshot().actor?.model.id, idOf(expected))
+  })
+}
+
+test('出力で一度も確認できていないモデルには戻さない', async t => {
+  const desk = await open(t)
+  const { live, post, load } = desk
+  const output = await screen(desk)
+  for (const bytes of [A, B, C]) {
+    await load(bytes)
+    await output.says('failed')
+    assert.equal(await post('/model/restore', { modelId: idOf(bytes) }), 409)
+    assert.equal(live.snapshot().actor?.model.id, idOf(bytes))
+  }
+})
