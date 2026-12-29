@@ -119,12 +119,25 @@ export interface Reserved {
   audioId: string
 }
 
+/**
+ * none: nobody is selected. waiting: it was not shown yet that the last output is silent. ready: it sounds from the next utterance on.
+ * blocked: its browser does not let it sound. hidden: it is not on air. lost: it does not answer.
+ */
+export type VoiceState = 'none' | 'waiting' | 'ready' | 'blocked' | 'hidden' | 'lost'
+
 /** Output pages connected now, and how many of them could not show the current model. Only the control side gets this. */
 export interface OutputStatus {
   connected: number
   failed: number
   /** Whether POST /model/restore has another model to return to, one that the outputs proved to show. */
   restorable: boolean
+  /** The output pages by number, in the order they were opened. The selected one stays listed while it is away. */
+  pages: { number: number, name: string, connected: boolean }[]
+  /**
+   * The only output that may sound, or null. state tells whether it does. holder is another output that may still sound,
+   * and everyone waits for it. ended tells that it closed its connection, so the operator may confirm that it is gone.
+   */
+  voice: { output: number | null, state: VoiceState, holder: number | null, ended: boolean }
 }
 
 export const maxBytes = 32 * 1024 * 1024

@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { request } from 'node:http'
 import { connect } from 'node:net'
 import { start } from '../src/server.js'
 import { maxBytes, receiveSpeech, syncSpeech, type OutputStatus, type Snapshot, type SpeechPacket } from '../src/contract.js'
+import { guardMs, leaseMs } from '../src/obs/turn.js'
 import { eye, header, yaw } from './header.js'
 
 const idOf = (bytes: Buffer) => `sha256:${createHash('sha256').update(bytes).digest('hex')}` as const
+
+const pick = ({ connected, failed, restorable }: OutputStatus) => ({ connected, failed, restorable })
 
 async function open(t: TestContext) {
   const live = await start(0, 0)
@@ -23,10 +26,10 @@ async function open(t: TestContext) {
     assert.equal(await post('/model/inx', bytes), 202)
     assert.equal(await post('/model/commit', { modelId: idOf(bytes) }), 204)
   }
-  async function listen(url: string) {
+  async function listen(url: string, before?: string) {
     const abort = new AbortController()
     t.after(() => abort.abort())
-    const reader = (await fetch(url, { signal: abort.signal })).body!.pipeThrough(new TextDecoderStream()).getReader()
+    const reader = (await fetch(url, { signal: abort.signal, ...before && { headers: { 'Last-Event-ID': before } } })).body!.pipeThrough(new TextDecoderStream()).getReader()
     let text = ''
     async function next() {
       while (!text.includes('\n\n')) {
@@ -38,7 +41,7 @@ async function open(t: TestContext) {
       const packet = text.slice(0, end)
       text = text.slice(end + 2)
       assert(!packet.includes(key))
-      return { event: packet.match(/^event: (.*)$/m)?.[1] ?? 'message', data: JSON.parse(packet.replace(/^(event: .*\n)?data: /, '')) }
+      return { event: packet.match(/^event: (.*)$/m)?.[1] ?? 'message', data: JSON.parse(packet.replace(/^(event: .*\n)?(id: .*\n)?data: /, '')) }
     }
     async function until<T>(event: string): Promise<T> {
       for (;;) {
@@ -331,7 +334,7 @@ test('出力の報告は購読を切らずに操作側だけへ件数で伝わ�
   const bytes = header()
   await load(bytes)
   const control = await listen(origin + '/events')
-  const status = () => control.until<OutputStatus>('outputs')
+  const status = async () => pick(await control.until<OutputStatus>('outputs'))
   assert.deepEqual(await status(), { connected: 0, failed: 0, restorable: false })
   const output = await screen(desk)
   const before = await output.state()
@@ -380,7 +383,7 @@ test('出力で確認できたモデルを1件だけ残し、操作側の1回の
   const output = await screen(desk)
   assert.equal(await output.says('shown'), 204)
   const control = await listen(origin + '/events')
-  const status = async () => (await control.until<OutputStatus>('outputs'))
+  const status = async () => pick(await control.until<OutputStatus>('outputs'))
   await status()
   await load(bad)
   assert.deepEqual(await status(), { connected: 1, failed: 0, restorable: true })
@@ -508,4 +511,142 @@ test('出力で一度も確認できていないモデルには戻さない', as
     assert.equal(await post('/model/restore', { modelId: idOf(bytes) }), 409)
     assert.equal(live.snapshot().actor?.model.id, idOf(bytes))
   }
+})
+
+test('音声の担当は操作側だけが選び、再接続した画面は同じ出力のまま、開き直した画面は別の出力になる', async t => {
+  const { live, origin, post, listen } = await open(t)
+  const control = await listen(origin + '/events')
+  const status = () => control.until<OutputStatus>('outputs')
+  assert.deepEqual((await status()).voice, { output: null, state: 'none', holder: null, ended: false })
+  const first = await listen(live.output + 'events')
+  const { id } = await first.until<{ id: string }>('client')
+  assert.deepEqual((await status()).pages, [{ number: 1, name: 'ブラウザー', connected: true }])
+
+  const ask = (client: string, count: number, headers = {}, session = live.sessionId) =>
+    fetch(`${live.output}voice?client=${client}&session=${session}&count=${count}&sound=off&state=ready`, { headers })
+  assert.deepEqual(await (await ask(id, 1)).json(), {})
+  assert.equal((await ask(id, 2, { 'Sec-Fetch-Site': 'cross-site' })).status, 403)
+  assert.equal((await ask(randomUUID(), 1)).status, 404)
+  assert.equal((await ask(id, 2, {}, randomUUID())).status, 409)
+
+  // The outputs have no way to choose, and the operator only chooses what is there.
+  assert.equal((await fetch(live.output + 'voice', { method: 'POST', body: '{"output":1}' })).status, 405)
+  assert.equal(await post('/voice', { output: 1 }, { Origin: origin }), 403)
+  for (const output of [2, '1', undefined]) assert.equal(await post('/voice', { output }), 409)
+  const { revision } = live.snapshot()
+  assert.equal(await post('/voice', { output: 1 }), 204)
+  assert.equal(live.snapshot().revision, revision)
+  assert.deepEqual((await status()).voice, { output: 1, state: 'waiting', holder: null, ended: false })
+  await first.until('voice')
+
+  // Another page that opens later changes nothing. The selected one is still listed while it is away.
+  const second = await listen(live.output + 'events')
+  assert.notEqual((await second.until<{ id: string }>('client')).id, id)
+  assert.equal((await status()).voice.output, 1)
+  first.close()
+  assert.deepEqual((await status()).pages.map(page => page.connected), [false, true])
+  const again = await listen(live.output + 'events', id)
+  assert.equal((await again.until<{ id: string }>('client')).id, id)
+  const back = await status()
+  assert.deepEqual(back.pages.map(page => page.connected), [true, true])
+  assert.equal(back.voice.output, 1)
+  const stranger = await listen(live.output + 'events', randomUUID())
+  await stranger.until('client')
+  assert.equal((await status()).pages.length, 3)
+
+  assert.equal(await post('/voice', { output: null }), 204)
+  assert.deepEqual((await status()).voice, { output: null, state: 'none', holder: null, ended: false })
+  assert.equal(await post('/voice/ended', { output: 1 }), 409)
+})
+
+test('応答しない担当は待ち続け、相手が接続を閉じた後の確認だけで次の画面へ渡す', async t => {
+  const { live, origin, post, listen } = await open(t)
+  const control = await listen(origin + '/events')
+  const voice = async (wanted: (voice: OutputStatus['voice']) => boolean) => {
+    for (;;) {
+      const { voice } = await control.until<OutputStatus>('outputs')
+      if (wanted(voice)) return voice
+    }
+  }
+  const page = async () => {
+    const events = await listen(live.output + 'events')
+    const { id } = await events.until<{ id: string }>('client')
+    let count = 0
+    const ask = async (sound: 'on' | 'off') => (await fetch(
+      `${live.output}voice?client=${id}&session=${live.sessionId}&count=${++count}&sound=${sound}&state=ready`)).json()
+    return { events, ask }
+  }
+  const [first, second] = [await page(), await page()]
+  assert.equal(await post('/voice', { output: 1 }), 204)
+  assert('sinceMs' in await first.ask('off'))
+  assert.equal(await post('/voice', { output: 2 }), 204)
+  assert.deepEqual(await second.ask('off'), {})
+  assert.deepEqual(await voice(({ holder }) => holder === 1), { output: 2, state: 'waiting', holder: 1, ended: false })
+  // It is silent for long, but its connection is still there.
+  await new Promise(resolve => setTimeout(resolve, leaseMs + guardMs + 50))
+  assert.deepEqual(await second.ask('off'), {})
+  assert.equal(await post('/voice/ended', { output: 1 }), 409)
+  first.events.close()
+  await voice(({ ended }) => ended)
+  assert.deepEqual(await second.ask('off'), {})
+  assert.equal(await post('/voice/ended', { output: 1 }, { Origin: origin }), 403)
+  assert.equal(await post('/voice/ended', { output: 2 }), 409)
+  assert.equal(await post('/voice/ended', { output: 1 }), 204)
+  await second.events.until('voice')
+  assert('sinceMs' in await second.ask('off'))
+  await voice(({ state }) => state === 'ready')
+})
+
+test('サービスが起動し直しても、前の担当の停止か終了を確認するまで次の画面へ渡さない', async t => {
+  let saved: string | undefined
+  const memory = { load: () => saved, save: (id: string | undefined) => { saved = id } }
+  async function run() {
+    const live = await start(0, 0, memory)
+    t.after(live.close)
+    const { origin, hash } = new URL(live.control)
+    const post = async (path: string, output: number | null) => (await fetch(origin + path,
+      { method: 'POST', headers: { Origin: origin, 'X-Control-Key': hash.slice(1) }, body: JSON.stringify({ output }) })).status
+    /** Subscribes like a browser that remembers its last id, and returns that id. */
+    const join = async (before?: string) => {
+      const abort = new AbortController()
+      t.after(() => abort.abort())
+      const { body } = await fetch(live.output + 'events', { signal: abort.signal, ...before && { headers: { 'Last-Event-ID': before } } })
+      const { value } = await body!.getReader().read()
+      return new TextDecoder().decode(value).match(/^id: (.*)$/m)![1]!
+    }
+    let count = 0
+    const ask = async (id: string) => 'sinceMs' in await (await fetch(
+      `${live.output}voice?client=${id}&session=${live.sessionId}&count=${++count}&sound=off&state=ready`)).json()
+    return { live, post, join, ask }
+  }
+  const before = await run()
+  const old = await before.join()
+  assert.equal(await before.post('/voice', 1), 204)
+  assert.equal(saved, undefined)
+  assert.equal(await before.ask(old), true)
+  assert.equal(saved, old)
+  before.live.close()
+
+  const after = await run()
+  const next = await after.join()
+  assert.equal(await after.post('/voice', 2), 204)
+  assert.equal(await after.ask(next), false)
+  assert.equal(await after.post('/voice/ended', 1), 409)
+  // The old page still runs. It comes back as itself and says that it is silent.
+  assert.equal(await after.join(old), old)
+  assert.equal(await after.ask(old), false)
+  assert.equal(saved, undefined)
+  assert.equal(await after.ask(next), true)
+  assert.equal(saved, next)
+  after.live.close()
+
+  // This time it does not come back, and the operator confirms that it has ended.
+  const last = await run()
+  const page = await last.join()
+  assert.equal(await last.post('/voice', 2), 204)
+  await new Promise(resolve => setTimeout(resolve, leaseMs + guardMs + 50))
+  assert.equal(await last.ask(page), false)
+  assert.equal(await last.post('/voice/ended', 1), 204)
+  assert.equal(saved, undefined)
+  assert.equal(await last.ask(page), true)
 })

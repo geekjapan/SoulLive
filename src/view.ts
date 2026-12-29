@@ -1,4 +1,4 @@
-import type { OutputStatus, Part, Snapshot } from './contract.js'
+import type { Part, Snapshot } from './contract.js'
 import { openPlayer, type Player } from './model/player.js'
 
 type Shown = Snapshot & { actor: NonNullable<Snapshot['actor']> }
@@ -39,10 +39,9 @@ function release(old: Player | undefined) {
 
 function connect() {
   const events = new EventSource('/events')
-  events.addEventListener('client', event => {
-    client = JSON.parse(event.data).id
-    reported = undefined
-    void report()
+  // The output page has more to do with these. See output.ts.
+  for (const name of ['client', 'outputs', 'speech', 'reserve', 'voice']) events.addEventListener(name, event => {
+    window.dispatchEvent(new CustomEvent(name, { detail: JSON.parse(event.data) }))
   })
   events.onmessage = event => {
     latest = JSON.parse(event.data)
@@ -53,9 +52,6 @@ function connect() {
     offline = type === 'error'
     message(notice)
     if (offline) window.dispatchEvent(new CustomEvent('disconnect', { detail: events.readyState }))
-  })
-  events.addEventListener('outputs', event => {
-    window.dispatchEvent(new CustomEvent<OutputStatus>('outputs', { detail: JSON.parse(event.data) }))
   })
 }
 
@@ -241,5 +237,10 @@ function drawLatest(target: Player) {
   return state
 }
 
+window.addEventListener('client', event => {
+  client = (event as CustomEvent<{ id: string }>).detail.id
+  reported = undefined
+  void report()
+})
 connect()
 new ResizeObserver(() => void display()).observe(mount)
