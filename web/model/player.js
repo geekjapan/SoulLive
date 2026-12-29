@@ -53,7 +53,10 @@ function showsSomething(canvas) {
   return pixels.some((value, i) => i % 4 === 3 && value > 0)
 }
 
-/** Returns a player only after its engine agreed with the inspected rig and drew a first picture at rest. */
+/**
+ * Returns a player only after its engine agreed with the inspected rig and drew a first picture at rest. An error that
+ * comes from a lost context, and not from the model, carries lost.
+ */
 export async function openPlayer(bytes, format, rig) {
   const player = format === 'iki'
     ? await (await import('./iki-player.js')).openIki(bytes, rig.mouth)
@@ -69,6 +72,7 @@ export async function openPlayer(bytes, format, rig) {
     if (!showsSomething(player.canvas)) throw Error('初期の姿勢で何も表示されません。画像の割当を確認してください。')
     return player
   } catch (error) {
+    noteLoss(error, player.canvas)
     try {
       player.dispose()
     } catch (failure) {
@@ -85,9 +89,11 @@ export async function openPlayer(bytes, format, rig) {
 function rememberAttachments(gl) {
   let known = new WeakMap()
   const ask = gl.getFramebufferAttachmentParameter.bind(gl)
+  // What is attached changes only below. Sizes and encodings also change with the image, so those are always asked.
+  const kept = [gl.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME]
   gl.getFramebufferAttachmentParameter = (target, attachment, name) => {
     const framebuffer = gl.getParameter(target === gl.READ_FRAMEBUFFER ? gl.READ_FRAMEBUFFER_BINDING : gl.DRAW_FRAMEBUFFER_BINDING)
-    if (!framebuffer) return ask(target, attachment, name)
+    if (!framebuffer || !kept.includes(name)) return ask(target, attachment, name)
     const answers = known.get(framebuffer) ?? new Map()
     known.set(framebuffer, answers)
     const key = attachment + ':' + name
@@ -104,6 +110,11 @@ function rememberAttachments(gl) {
       change(...args)
     }
   }
+}
+
+/** Disposing loses the context as well, so this comes first. */
+function noteLoss(error, canvas) {
+  if (canvas.getContext('webgl2').isContextLost()) error.lost = true
 }
 
 async function openNicx(bytes, format, axis) {
@@ -292,6 +303,7 @@ async function openNicx(bytes, format, axis) {
     }
     return { canvas, axes, draw, drawPose, dispose }
   } catch (error) {
+    noteLoss(error, canvas)
     dispose()
     throw error
   }
