@@ -10,11 +10,15 @@ export interface Steady extends Required<Engines> {
 /**
  * Engines that outlive their worker. One that has ended is opened again and gets the same request once more, so the
  * conversation keeps its session and its history. When opening fails the request fails, and the next one tries again.
+ * The conversation waits for one request at a time, so nobody waits for a request once there is a newer one.
  */
 export function steady(open: () => Promise<Chibi>): Steady {
   let current: Promise<Chibi> | undefined
   let closed = false
-  async function use(work: (chibi: Chibi) => Promise<string>, again = true): Promise<string> {
+  let latest = 0
+  /** Workers that restart ended on purpose, together with what they were busy with. */
+  const ended = new WeakSet<Promise<Chibi>>()
+  async function use(work: (chibi: Chibi) => Promise<string>, id = ++latest, again = true): Promise<string> {
     if (closed) throw new Error('chibi を終了しました。')
     const opened = current ??= open()
     let chibi: Chibi | undefined
@@ -22,14 +26,16 @@ export function steady(open: () => Promise<Chibi>): Steady {
       chibi = await opened
       return await work(chibi)
     } catch (error) {
-      // After a restart nobody waits for this request any more.
-      if (chibi?.alive() || current !== opened) throw error
-      current = undefined
+      if (chibi?.alive() || ended.has(opened)) throw error
+      // Another request on the same worker may have replaced it already.
+      if (current === opened) current = undefined
+      if (id !== latest) throw error
       if (!chibi || !again) throw error
     }
-    return use(work, false)
+    return use(work, id, false)
   }
   function restart() {
+    if (current) ended.add(current)
     void current?.then(chibi => chibi.close(), () => {})
     current = undefined
   }

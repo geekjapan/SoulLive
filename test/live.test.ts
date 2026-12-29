@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
+import type { Worker } from 'node:worker_threads'
 import type { SpeechPacket } from '../src/contract.js'
 import { connect } from '../src/live.js'
 import { start } from '../src/server.js'
@@ -21,8 +22,9 @@ export const load = async () => ({
     }
     if (content === '必ず落ちる') process.exit(1)
     while (content === '戻らない') {}
-    const end = Date.now() + (content === '遅い' ? 300 : 0)
+    const end = Date.now() + (content.startsWith('遅') ? 300 : 0)
     while (Date.now() < end) {}
+    if (content === '遅れて落ちる') process.exit(1)
     return messages.length + '件目'
   }
 })`
@@ -150,6 +152,27 @@ test('停止で返答待ちを捨て、次の世代だけを通す', async t => 
   assert.deepEqual([next.reply.epoch, next.reply.text], [1, '3件目'])
   await ended(2)
   assert.deepEqual(speech.map(({ kind, epoch }) => kind + epoch), ['start0', 'end0', 'cancelAll1', 'start1', 'end1'])
+})
+
+test('停止した依頼の worker が後から落ちても、次の依頼を作り直した worker で続ける', async t => {
+  const { live, conversation, post, talk, ended } = await open(t)
+  const workers: Worker[] = []
+  const count = (worker: Worker & { threadName?: string }) => { if (worker.threadName === 'talk') workers.push(worker) }
+  process.on('worker', count)
+  t.after(() => process.off('worker', count))
+  await talk('こんにちは')
+  await ended(1)
+  const { sessionId } = live.snapshot()
+  const stopped = talk('遅れて落ちる')
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal((await post('/stop', {})).status, 204)
+  assert.deepEqual(await stopped, { status: 'dropped', reason: 'stale' })
+  const next = await talk('続き')
+  assert.deepEqual([next.status, next.reply?.text, next.reply?.epoch], ['replied', '3件目', 1])
+  assert.equal(live.snapshot().sessionId, sessionId)
+  assert.deepEqual(conversation.history().map(({ content }) => content), ['こんにちは', '1件目', '続き', '3件目'])
+  // The stopped request, which would end its worker again, is not repeated.
+  assert.equal(workers.length, 2)
 })
 
 /** What an output page is told, as it arrives. */

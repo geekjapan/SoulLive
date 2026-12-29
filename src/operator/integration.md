@@ -6,7 +6,8 @@
 
 - 部品と `/operator/` の3経路は操作側だけにあります。`src/control.ts` が `web/control.html` の `#operator` に置きます。Shadow DOM を使うため、要素名による既存の検索や CSS と干渉しません。
 - `src/view.ts` の購読を共有します。`snapshot` と `disconnect` イベントを `operator.snapshot` と `operator.link` に渡します。描画後の `pose` は遅れたり届かなかったりするため、反映の確認には使いません。
-- 接続済みは `outputUrl` と `applyScene` です。残りは「未接続」と表示します。モードは、部位別の優先順（手動固定、追跡、AI、待機）が共通契約で決まっているため接続していません。
+- 接続済みは `outputUrl`、`applyScene`、`stop`（`POST /stop`）、`devices.microphone`（`src/talk.ts`）です。
+- 未接続は `setMode` と `devices.camera` で、画面には「未接続」と出ます。モードは、部位別の優先順（手動固定、追跡、AI、待機）が共通契約で決まっているため接続していません。カメラは追跡と一緒に接続します。
 - 操作用 URL のキーだけが変わったときは、`src/control.ts` がページを読み直します。
 
 ## 接続する関数
@@ -35,4 +36,4 @@
 npm run verify:operator -- DIRECTORY MODEL.inx
 ```
 
-実際の操作画面と出力で、反映、保存、復元、キーの不混入を確認します。出力は 640×640 で、キャンバスの配置と画素も調べます。ブラウザの指定は[ブラウザの確認](../../docs/verification.md)と同じです。コピー先のクリップボードは試験用の関数です。モード、停止、カメラ、マイクは画面から確認しません。
+実際の操作画面と出力で、反映、保存、復元、キーの不混入を確認します。出力は 640×640 で、キャンバスの配置と画素も調べます。ブラウザの指定は[ブラウザの確認](../../docs/verification.md)と同じです。コピー先のクリップボードは試験用の関数です。停止とマイクは `npm run verify:talk` と `npm run verify:microphone` で、画面から確認します。マイクはページ内の試験用の音声で、実機ではありません。モードとカメラは未接続のため確認しません。
