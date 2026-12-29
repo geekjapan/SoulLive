@@ -55,6 +55,16 @@
       <p id="talk-status" role="status"></p>
       <ol id="talk-log" aria-live="polite"></ol>
     </section>
+    <section id="face" aria-labelledby="face-title">
+      <h2 id="face-title">顔の追跡</h2>
+      <p>下の「カメラを開始」を押すと、顔に合わせて向き、目、口が動きます。映像はこの画面の中だけで使い、送信も保存もしません。</p>
+      <p id="face-status" role="status">停止中です。</p>
+      <div>
+        <button id="neutral" disabled>今の顔を正面にする</button>
+        <button id="camera-stop" hidden>カメラを停止</button>
+      </div>
+      <p id="neutral-status" role="status"></p>
+    </section>
     <section id="operator"></section>
     <p>「配信画面」の URL を OBS の URL 欄に貼り付けます。操作用 URL は共有しないでください。</p>
   </section>

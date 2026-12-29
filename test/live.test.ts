@@ -7,7 +7,7 @@ import type { Worker } from 'node:worker_threads'
 import type { SpeechPacket } from '../src/contract.js'
 import { connect } from '../src/live.js'
 import { start } from '../src/server.js'
-import { header } from './header.js'
+import { header, yaw } from './header.js'
 
 /** A stand-in for chibi-runtime. The words it hears choose how its worker behaves. */
 const llm = `
@@ -300,4 +300,67 @@ test('口は鳴っている発話の間だけ声に合わせて動き、終了�
   assert.equal(live.snapshot().actor!.pose.mouth, undefined)
   await new Promise(resolve => setTimeout(resolve, 60))
   assert.equal(live.snapshot().actor!.pose.mouth, undefined)
+})
+
+test('顔の値は部位別に反映し、手動固定と発話中の口を優先し、途切れたら元へ戻す', async t => {
+  const { live, post, talk } = await open(t)
+  const { modelId } = await (await post('/model/inx', header(2, 16, [yaw]))).json()
+  await post('/model/commit', { modelId })
+  let channels: object | undefined
+  const camera = setInterval(() => { if (channels) void post('/track', { channels, ageMs: 5 }) }, 20)
+  t.after(() => clearInterval(camera))
+  const pose = () => live.snapshot().actor!.pose
+  const until = async (test: () => boolean) => {
+    const end = performance.now() + 5000
+    while (!test()) {
+      assert(performance.now() < end, JSON.stringify(pose()))
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+  }
+  const tracked = (part: 'yaw' | 'mouth', value: number) =>
+    until(() => pose()[part]?.source === 'tracking' && Math.abs(pose()[part]!.value - value) < 1e-9)
+
+  channels = { yaw: 15, jawOpen: 0.7 }
+  await tracked('yaw', 15)
+  await tracked('mouth', 2)
+  const hold = (part: string, value: number | null) => post('/manual', { modelId, part, value })
+  await hold('mouth', 0)
+  assert.deepEqual([pose().mouth, pose().yaw!.source], [{ source: 'manual', value: 0 }, 'tracking'])
+  // The voice takes the mouth from both, and only the mouth.
+  await talk('こんにちは')
+  await until(() => pose().mouth?.source === 'speech')
+  assert.equal(pose().yaw!.source, 'tracking')
+  await until(() => pose().mouth?.source === 'manual')
+  await hold('mouth', null)
+  await tracked('mouth', 2)
+  // The operator looks a little to the side of the camera.
+  assert.equal((await post('/track/neutral', { channels: { yaw: 15 } })).status, 204)
+  await tracked('yaw', 0)
+
+  // The face leaves while the voice goes on, and nothing of it stays.
+  channels = undefined
+  await until(() => !pose().yaw && !pose().mouth)
+  assert.equal(live.snapshot().actor!.model.id, modelId)
+  channels = { yaw: -15 }
+  await tracked('yaw', -30)
+})
+
+test('顔の値は操作側だけから、正しい形のときだけ受け付ける', async t => {
+  const { live, origin, post } = await open(t)
+  const { modelId } = await (await post('/model/inx', header(2, 16, [yaw]))).json()
+  await post('/model/commit', { modelId })
+  const { revision } = live.snapshot()
+  for (const body of [{ channels: { yaw: 500 }, ageMs: 0 }, { channels: { other: 1 }, ageMs: 0 }, { channels: null, ageMs: 0 },
+    { channels: { yaw: 5 } }, { channels: { yaw: 5 }, ageMs: -1 }]) assert.equal((await post('/track', body)).status, 400)
+  assert.equal((await post('/track/neutral', { channels: { yaw: '1' } })).status, 400)
+  const good = { channels: { yaw: 5 }, ageMs: 0 }
+  assert.equal((await post('/track', good, { Origin: origin })).status, 403)
+  assert.equal((await fetch(live.output + 'track', { method: 'POST', body: JSON.stringify(good) })).status, 405)
+  // The outputs never load the detector.
+  for (const path of ['camera.js', 'mediapipe/vision_bundle.mjs']) {
+    assert.equal((await fetch(live.output + path)).status, 404)
+    assert.deepEqual([(await fetch(origin + '/' + path)).status, (await fetch(origin + '/' + path)).headers.get('content-type')], [200, 'text/javascript'])
+  }
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(live.snapshot().revision, revision)
 })

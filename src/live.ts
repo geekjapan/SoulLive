@@ -5,6 +5,8 @@ import { steady } from './conversation/steady.js'
 import { Refusal, type Live } from './server.js'
 import { chibiVoice, type Voice } from './speech/chibi.js'
 import { onAxis, wav } from './speech/clip.js'
+import { faceBindings, readChannels } from './tracking/face.js'
+import { createTracker, type Channels, type Frame } from './tracking/tracker.js'
 import { Speech, type Failed, type Refusal as Refused, type Synthesize } from './speech/queue.js'
 
 /** What became of the voice of a reply: its audio is ready, it could not be made, or it was not taken. */
@@ -73,13 +75,30 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
     if (refused) drop(reply.utteranceId, refused)
   })
 
+  const tracker = createTracker()
+  let neutral: Channels = {}
+  /** The model that the tracker is bound to, and the last sample that it has not seen. */
+  let bound: string | undefined
+  let sample: Frame | undefined
   // The mouth follows the voice frame by frame. The epoch and the utterance keep a late frame from another line.
   const frames = setInterval(() => {
     const frame = speech.update()
     const model = live.snapshot().actor?.model
     if (!model) return
-    live.perform(model.id, {}, frame ? { ...frame, value: onAxis(model.rig.mouth, frame.mouth) } : undefined)
+    if (bound !== model.id) {
+      tracker.bind(faceBindings(model.rig, neutral))
+      bound = model.id
+    }
+    // Also without a sample: only time tells that a face is gone.
+    const tracking = tracker.update(now(), sample)
+    sample = undefined
+    live.perform(model.id, { tracking }, frame ? { ...frame, value: onAxis(model.rig.mouth, frame.mouth) } : undefined)
   }, frameMs)
+  const channelsIn = (channels: unknown) => {
+    const known = readChannels(channels)
+    if (!known) throw new Refusal(400)
+    return known
+  }
 
   async function hear(input: string | Int16Array): Promise<Turn & { voice?: Voiced }> {
     // Asking again is how the operator goes on after a failure. The history is still there.
@@ -104,6 +123,17 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
     const reply = conversation.say(textOf(body))
     if (!reply) throw new Refusal(400)
     return { ...reply, voice: await speak(reply) }
+  })
+  live.handle('/track', 512, async body => {
+    const { channels, ageMs } = JSON.parse(body.toString())
+    if (!(ageMs >= 0 && ageMs < 60000)) throw new Refusal(400)
+    // Requests can overtake each other, and an older face must not replace a newer one.
+    const next = { atMs: now() - ageMs, channels: channelsIn(channels) }
+    if (!sample || next.atMs > sample.atMs) sample = next
+  })
+  live.handle('/track/neutral', 512, async body => {
+    neutral = channelsIn(JSON.parse(body.toString()).channels)
+    bound = undefined
   })
   live.handle('/stop', 256, async () => {
     speech.cancelAll()
