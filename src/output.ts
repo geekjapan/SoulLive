@@ -1,0 +1,36 @@
+import type { Reserved, Snapshot, SpeechPacket } from './contract.js'
+import { openOutput } from './obs/page.js'
+
+// Only the output page loads this. view.ts has the one subscription and passes on what arrives.
+let client = ''
+let sessionId = ''
+const { receiver, askVoice } = openOutput({
+  parent: document.body,
+  async load(audioId, signal) {
+    const response = await fetch('/audio/' + encodeURIComponent(audioId), { signal })
+    if (!response.ok) throw Error('音声を読めません。')
+    return response.arrayBuffer()
+  },
+  async ask({ count, sound, ability }, signal) {
+    if (!sessionId) return {}
+    const response = await fetch(`/voice?client=${client}&session=${sessionId}&count=${count}&sound=${sound}&state=${ability}`, { signal })
+    // The service does not know this subscription, so it has given no permission either.
+    return response.ok ? response.json() : {}
+  },
+  notify(notice) {
+    if (notice.kind === 'silent' && notice.reason !== 'elsewhere') console.warn('この発話の音声を出せませんでした。', notice.reason)
+  }
+})
+const on = <T>(name: string, run: (detail: T) => void) =>
+  window.addEventListener(name, event => run((event as CustomEvent<T>).detail))
+on<{ id: string }>('client', ({ id }) => { client = id })
+on<Snapshot>('snapshot', snapshot => {
+  receiver.sync(snapshot)
+  if (sessionId === snapshot.sessionId) return
+  sessionId = snapshot.sessionId
+  void askVoice()
+})
+on<SpeechPacket>('speech', packet => receiver.receive(packet))
+on<Reserved>('reserve', reserved => receiver.reserve(reserved))
+on('voice', () => void askVoice())
+on('disconnect', () => receiver.disconnect())

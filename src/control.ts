@@ -1,4 +1,4 @@
-import { maxBytes, type ManualCommand, type OutputStatus, type Snapshot } from './contract.js'
+import { maxBytes, type ManualCommand, type OutputStatus, type Snapshot, type VoiceState } from './contract.js'
 import { inspectModel } from './model/inspect.js'
 import { openPlayer } from './model/player.js'
 import { mountOperator } from './operator/panel.js'
@@ -119,6 +119,38 @@ for (const [id, path] of [['#reload', '/output/reload'], ['#restore', '/model/re
   }
 }
 
+const voiceOutput = document.querySelector<HTMLSelectElement>('#voice-output')!
+const voiceStates: Record<VoiceState, string> = {
+  none: '音声を出す配信画面がありません。映像と字幕は全画面に出ます。',
+  waiting: '切り替え中です。前の出力先の音声が止まるまで待っています。',
+  ready: '音声を出せます。選んだ後に始まる発話から鳴ります。',
+  blocked: 'ブラウザーが音声の再生を止めています。その配信画面を一度クリックしてください。',
+  hidden: '配信画面が表示されていないため、音声を出しません。',
+  lost: '出力先と通信できません。その画面を確認するか、別の出力先を選んでください。'
+}
+voiceOutput.onchange = async () => {
+  try {
+    await post('/voice', JSON.stringify({ output: voiceOutput.value ? Number(voiceOutput.value) : null }))
+    statusText.textContent = ''
+  } catch (error) {
+    showVoice()
+    report(error)
+  }
+}
+let outputs: OutputStatus | undefined
+function showVoice() {
+  if (!outputs) return
+  const { pages, voice } = outputs
+  const options = [new Option('担当なし（音声を出さない）', ''), ...pages.map(({ number, name, connected }) =>
+    new Option(`出力 ${number}（${name}）${connected ? '' : ' 切断中'}`, String(number)))]
+  const text = (list: Iterable<HTMLOptionElement>) => [...list].map(option => option.text).join('\n')
+  // An open list closes when it is replaced.
+  if (text(options) !== text(voiceOutput.options)) voiceOutput.replaceChildren(...options)
+  voiceOutput.value = String(voice.output ?? '')
+  voiceOutput.disabled = !key
+  document.querySelector('#voice-status')!.textContent = voiceStates[voice.state]
+}
+
 function showMouth() {
   if (!actor) return
   const value = actor.pose.mouth?.value ?? actor.model.rig.mouth.rest
@@ -167,7 +199,9 @@ window.addEventListener('pose', event => {
     `${actor.model.format.toUpperCase()} · ${actor.model.id.slice(7, 15)}　範囲 ${min} ～ ${max}　初期値 ${rest}`
 })
 window.addEventListener('outputs', event => {
-  const { connected, failed, restorable } = (event as CustomEvent<OutputStatus>).detail
+  outputs = (event as CustomEvent<OutputStatus>).detail
+  showVoice()
+  const { connected, failed, restorable } = outputs
   outputAlert.hidden = !failed
   outputAlert.querySelector<HTMLButtonElement>('#restore')!.hidden = !restorable
   outputAlert.querySelector('p')!.textContent =

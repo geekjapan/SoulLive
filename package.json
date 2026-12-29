@@ -19,6 +19,8 @@
     "verify:failures": "node tools/runtime.mjs --check && node tools/verify-failures.mjs",
     "verify:iki": "node tools/runtime.mjs --check && node src/model/verify-iki.mjs",
     "verify:operator": "node tools/runtime.mjs --check && node src/operator/verify.mjs",
+    "verify:obs": "node tools/runtime.mjs --check && node src/obs/verify.mjs",
+    "verify:voice": "node tools/runtime.mjs --check && node src/obs/verify-voice.mjs",
     "verify:talk": "node tools/runtime.mjs --check && node src/conversation/verify.mjs"
   },
   "dependencies": {

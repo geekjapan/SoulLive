@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { request } from 'node:http'
 import { connect } from 'node:net'
 import { start } from '../src/server.js'
@@ -8,6 +8,8 @@ import { maxBytes, receiveSpeech, syncSpeech, type OutputStatus, type Snapshot, 
 import { eye, header, yaw } from './header.js'
 
 const idOf = (bytes: Buffer) => `sha256:${createHash('sha256').update(bytes).digest('hex')}` as const
+
+const pick = ({ connected, failed, restorable }: OutputStatus) => ({ connected, failed, restorable })
 
 async function open(t: TestContext) {
   const live = await start(0, 0)
@@ -23,10 +25,10 @@ async function open(t: TestContext) {
     assert.equal(await post('/model/inx', bytes), 202)
     assert.equal(await post('/model/commit', { modelId: idOf(bytes) }), 204)
   }
-  async function listen(url: string) {
+  async function listen(url: string, before?: string) {
     const abort = new AbortController()
     t.after(() => abort.abort())
-    const reader = (await fetch(url, { signal: abort.signal })).body!.pipeThrough(new TextDecoderStream()).getReader()
+    const reader = (await fetch(url, { signal: abort.signal, ...before && { headers: { 'Last-Event-ID': before } } })).body!.pipeThrough(new TextDecoderStream()).getReader()
     let text = ''
     async function next() {
       while (!text.includes('\n\n')) {
@@ -38,7 +40,7 @@ async function open(t: TestContext) {
       const packet = text.slice(0, end)
       text = text.slice(end + 2)
       assert(!packet.includes(key))
-      return { event: packet.match(/^event: (.*)$/m)?.[1] ?? 'message', data: JSON.parse(packet.replace(/^(event: .*\n)?data: /, '')) }
+      return { event: packet.match(/^event: (.*)$/m)?.[1] ?? 'message', data: JSON.parse(packet.replace(/^(event: .*\n)?(id: .*\n)?data: /, '')) }
     }
     async function until<T>(event: string): Promise<T> {
       for (;;) {
@@ -331,7 +333,7 @@ test('出力の報告は購読を切らずに操作側だけへ件数で伝わ�
   const bytes = header()
   await load(bytes)
   const control = await listen(origin + '/events')
-  const status = () => control.until<OutputStatus>('outputs')
+  const status = async () => pick(await control.until<OutputStatus>('outputs'))
   assert.deepEqual(await status(), { connected: 0, failed: 0, restorable: false })
   const output = await screen(desk)
   const before = await output.state()
@@ -380,7 +382,7 @@ test('出力で確認できたモデルを1件だけ残し、操作側の1回の
   const output = await screen(desk)
   assert.equal(await output.says('shown'), 204)
   const control = await listen(origin + '/events')
-  const status = async () => (await control.until<OutputStatus>('outputs'))
+  const status = async () => pick(await control.until<OutputStatus>('outputs'))
   await status()
   await load(bad)
   assert.deepEqual(await status(), { connected: 1, failed: 0, restorable: true })
@@ -508,4 +510,49 @@ test('出力で一度も確認できていないモデルには戻さない', as
     assert.equal(await post('/model/restore', { modelId: idOf(bytes) }), 409)
     assert.equal(live.snapshot().actor?.model.id, idOf(bytes))
   }
+})
+
+test('音声の担当は操作側だけが選び、再接続した画面は同じ出力のまま、開き直した画面は別の出力になる', async t => {
+  const { live, origin, post, listen } = await open(t)
+  const control = await listen(origin + '/events')
+  const status = () => control.until<OutputStatus>('outputs')
+  assert.deepEqual((await status()).voice, { output: null, state: 'none' })
+  const first = await listen(live.output + 'events')
+  const { id } = await first.until<{ id: string }>('client')
+  assert.deepEqual((await status()).pages, [{ number: 1, name: 'ブラウザー', connected: true }])
+
+  const ask = (client: string, count: number, headers = {}, session = live.sessionId) =>
+    fetch(`${live.output}voice?client=${client}&session=${session}&count=${count}&sound=off&state=ready`, { headers })
+  assert.deepEqual(await (await ask(id, 1)).json(), {})
+  assert.equal((await ask(id, 2, { 'Sec-Fetch-Site': 'cross-site' })).status, 403)
+  assert.equal((await ask(randomUUID(), 1)).status, 404)
+  assert.equal((await ask(id, 2, {}, randomUUID())).status, 409)
+
+  // The outputs have no way to choose, and the operator only chooses what is there.
+  assert.equal((await fetch(live.output + 'voice', { method: 'POST', body: '{"output":1}' })).status, 405)
+  assert.equal(await post('/voice', { output: 1 }, { Origin: origin }), 403)
+  for (const output of [2, '1', undefined]) assert.equal(await post('/voice', { output }), 409)
+  const { revision } = live.snapshot()
+  assert.equal(await post('/voice', { output: 1 }), 204)
+  assert.equal(live.snapshot().revision, revision)
+  assert.deepEqual((await status()).voice, { output: 1, state: 'waiting' })
+  await first.until('voice')
+
+  // Another page that opens later changes nothing. The selected one is still listed while it is away.
+  const second = await listen(live.output + 'events')
+  assert.notEqual((await second.until<{ id: string }>('client')).id, id)
+  assert.equal((await status()).voice.output, 1)
+  first.close()
+  assert.deepEqual((await status()).pages.map(page => page.connected), [false, true])
+  const again = await listen(live.output + 'events', id)
+  assert.equal((await again.until<{ id: string }>('client')).id, id)
+  const back = await status()
+  assert.deepEqual(back.pages.map(page => page.connected), [true, true])
+  assert.equal(back.voice.output, 1)
+  const stranger = await listen(live.output + 'events', randomUUID())
+  await stranger.until('client')
+  assert.equal((await status()).pages.length, 3)
+
+  assert.equal(await post('/voice', { output: null }), 204)
+  assert.deepEqual((await status()).voice, { output: null, state: 'none' })
 })

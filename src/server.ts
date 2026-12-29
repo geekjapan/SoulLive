@@ -8,6 +8,7 @@ import {
   type SpeechEvent, type SpeechPacket, type SpeechState, type Values
 } from './contract.js'
 import { inspectModel } from './model/inspect.js'
+import { Turn, type Ability } from './obs/turn.js'
 
 const shared = new Map([
   ['/view.js', 'dist/src/view.js'],
@@ -31,6 +32,12 @@ const uploads: Record<string, Format> = { '/model/inx': 'inx', '/model/inp': 'in
 interface Report { modelId: string, attempt: number, shown: boolean }
 const reportUrl =
   /^\/report\?client=([0-9a-f-]{36})&session=([0-9a-f-]{36})&model=(sha256:[0-9a-f]{64})&attempt=(\d{1,15})&result=(shown|failed)$/
+const voiceUrl =
+  /^\/voice\?client=([0-9a-f-]{36})&session=([0-9a-f-]{36})&count=(\d{1,15})&sound=(on|off)&state=(ready|blocked|hidden)$/
+/** What the operator reads in a list of outputs. */
+function browserName(agent = '') {
+  return agent.match(/\b(OBS|Firefox|Edg|Chrome|Safari)\//)?.[1]?.replace('Edg', 'Edge') ?? 'ブラウザー'
+}
 
 export class Refusal extends Error {
   constructor(readonly status: number) { super() }
@@ -66,9 +73,12 @@ export async function start(controlPort = 17615, outputPort = 17616) {
   const utterances = new Set<string>()
   // Every open subscription. An output also has the last result it reported.
   const clients = new Map<ServerResponse, { control: boolean, id: string, last?: Report }>()
+  // Every output page of this session by the id of its subscription, which it keeps when it connects again.
+  const pages = new Map<string, { number: number, name: string }>()
+  const turn = new Turn(now)
 
-  function send(client: ServerResponse, data: object, event?: string) {
-    const name = event ? 'event: ' + event + '\n' : ''
+  function send(client: ServerResponse, data: object, event?: string, id?: string) {
+    const name = (event ? 'event: ' + event + '\n' : '') + (id ? 'id: ' + id + '\n' : '')
     if (!client.write(name + 'data: ' + JSON.stringify(data) + '\n\n')) client.destroy()
   }
   const snapshot = (): Snapshot => ({ ...state, sentAtMs: now() })
@@ -76,11 +86,15 @@ export async function start(controlPort = 17615, outputPort = 17616) {
   function outputStatus(): OutputStatus {
     const outputs = connectedOutputs()
     const id = state.actor?.model.id
+    const online = new Set(outputs.map(output => output.id))
     return {
       connected: outputs.length,
       // While an output tries the same model again, its failure stands until it reports the new result.
       failed: outputs.filter(({ last }) => last && !last.shown && last.modelId === id).length,
-      restorable: !!previous && previous.model.id !== id
+      restorable: !!previous && previous.model.id !== id,
+      pages: [...pages].filter(([page]) => online.has(page) || page === turn.selected)
+        .map(([page, about]) => ({ ...about, connected: online.has(page) })),
+      voice: { output: turn.selected ? pages.get(turn.selected)!.number : null, state: turn.state }
     }
   }
   /**
@@ -99,8 +113,27 @@ export async function start(controlPort = 17615, outputPort = 17616) {
     reportOutputs()
     return 204
   }
+  let told = ''
   function reportOutputs() {
-    for (const [client, { control }] of clients) if (control) send(client, outputStatus(), 'outputs')
+    const status = outputStatus()
+    told = JSON.stringify(status)
+    for (const [client, { control }] of clients) if (control) send(client, status, 'outputs')
+  }
+  // The state of the voice also changes when nothing arrives any more.
+  const watch = setInterval(() => { if (JSON.stringify(outputStatus()) !== told) reportOutputs() }, 250)
+  watch.unref()
+
+  /** The operator selects the only output that may sound, by its number. null silences all. */
+  function selectVoice(number: unknown) {
+    const page = outputStatus().pages.find(known => known.number === number)
+    if (number !== null && !page) throw new Refusal(409)
+    turn.select([...pages].find(([, about]) => about.number === page?.number)?.[0])
+    askAll()
+    reportOutputs()
+  }
+  /** Makes the outputs ask for the voice now instead of at their next turn. */
+  function askAll() {
+    for (const [client, { control }] of clients) if (!control) send(client, {}, 'voice')
   }
 
   function commit() {
@@ -225,8 +258,10 @@ export async function start(controlPort = 17615, outputPort = 17616) {
     speechMouth = undefined
   }
   async function change(url: string, req: IncomingMessage) {
-    const { modelId, part, value, x, y, scale, enabled } = JSON.parse((await body(req, 256)).toString())
+    const { modelId, part, value, x, y, scale, enabled, output } = JSON.parse((await body(req, 256)).toString())
     const { actor } = state
+    // This is about the pages and not about the picture, so the Snapshot stays as it is.
+    if (url === '/voice') return selectVoice(output)
     if (url === '/model/commit') {
       if (!candidate || modelId !== candidate.model.id) throw new Refusal(409)
       show(candidate)
@@ -260,7 +295,7 @@ export async function start(controlPort = 17615, outputPort = 17616) {
     commit()
     if (url.startsWith('/model/')) reportOutputs()
   }
-  const changes = ['/model/commit', '/model/restore', '/manual', '/scene', '/physics', '/output/reload']
+  const changes = ['/model/commit', '/model/restore', '/manual', '/scene', '/physics', '/output/reload', '/voice']
 
   /** Requests that other modules in this process answer, with the same checks as the changes above. */
   const actions = new Map<string, { limit: number, run: (body: Buffer) => Promise<object | void> }>()
@@ -279,6 +314,12 @@ export async function start(controlPort = 17615, outputPort = 17616) {
       routes.set('/capture.js', 'web/capture.js')
       routes.set('/conversation/audio.js', 'dist/src/conversation/audio.js')
       routes.set('/model/inspect.js', 'dist/src/model/inspect.js')
+    } else {
+      for (const name of ['output', 'obs/page', 'obs/receiver', 'obs/turn', 'obs/voice']) {
+        routes.set(`/${name}.js`, `dist/src/${name}.js`)
+      }
+      routes.set('/obs/gate.js', 'web/obs/gate.js')
+      routes.set('/obs/caption.css', 'web/obs/caption.css')
     }
     const server = createServer(async (req, res) => {
       const url = req.url ?? ''
@@ -299,12 +340,24 @@ export async function start(controlPort = 17615, outputPort = 17616) {
           res.writeHead(200, { 'Content-Type': 'text/plain' }).end(output.url)
           return
         }
-        // An output says under the id of its own subscription whether it shows the load it was given. This never
-        // changes the Snapshot, and it is refused when another page's script sends it.
+        // An output says under the id of its own subscription whether it shows the load it was given, and asks whether
+        // it may sound. This never changes the Snapshot, and it is refused when another page's script sends it.
         const report = control ? null : url.match(reportUrl)
+        const asked = control ? null : url.match(voiceUrl)
+        const site = req.headers['sec-fetch-site']
+        if ((report || asked) && site && site !== 'same-origin') return fail(403)
+        if (asked) {
+          const [, id, session, count, sound, ability] = asked
+          if (!connectedOutputs().some(client => client.id === id)) return fail(404)
+          if (session !== state.sessionId) return fail(409)
+          const { holder } = turn
+          const granted = turn.ask(id!, Number(count), sound === 'on', ability as Ability)
+          // The page that waits for this one need not wait for its own next request.
+          if (holder === id && turn.holder !== id) askAll()
+          res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(granted ?? {}))
+          return
+        }
         if (report) {
-          const site = req.headers['sec-fetch-site']
-          if (site && site !== 'same-origin') return fail(403)
           const [, id, session, modelId, attempt, result] = report
           res.writeHead(hear(id!, session!, { modelId: modelId!, attempt: Number(attempt), shown: result === 'shown' })).end()
           return
@@ -315,10 +368,19 @@ export async function start(controlPort = 17615, outputPort = 17616) {
           return
         }
         if (url === '/events') {
-          const id = randomUUID()
+          // A page that lost its connection comes back as itself. One that was opened again is another page.
+          const before = control ? undefined : req.headers['last-event-id']
+          const id = typeof before === 'string' && pages.has(before) ? before : randomUUID()
+          for (const [other, client] of clients) if (client.id === id) {
+            clients.delete(other)
+            other.destroy()
+          }
           res.writeHead(200, { 'Content-Type': 'text/event-stream' })
           clients.set(res, { control, id })
-          if (!control) send(res, { id }, 'client')
+          if (!control) {
+            if (!pages.has(id)) pages.set(id, { number: pages.size + 1, name: browserName(req.headers['user-agent']) })
+            send(res, { id }, 'client', id)
+          }
           send(res, snapshot())
           reportOutputs()
           res.on('close', () => {
@@ -394,6 +456,7 @@ export async function start(controlPort = 17615, outputPort = 17616) {
        */
       handle: (path: string, limit: number, run: (body: Buffer) => Promise<object | void>) => { actions.set(path, { limit, run }) },
       close() {
+        clearInterval(watch)
         for (const { server } of [control, output]) {
           server.close()
           server.closeAllConnections()
