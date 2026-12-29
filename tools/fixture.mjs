@@ -9,7 +9,7 @@ const core = process.argv[2]
 if (!core) throw Error('npm run fixture -- /path/to/soul2d-core')
 await mkdir('.pilot', { recursive: true })
 const dir = await mkdtemp(resolve('.pilot/orbit-'))
-const browser = await chromium.launch()
+const browser = await chromium.launch({ chromiumSandbox: true })
 const page = await browser.newPage()
 const layers = await page.evaluate(() => {
   const parts = []
