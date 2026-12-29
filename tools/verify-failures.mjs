@@ -33,6 +33,10 @@ function faults() {
     return name === this.MAX_TEXTURE_SIZE && window.fault === 'limit' ? 64 : getParameter.call(this, name)
   }
   gl.texImage2D = function (...args) {
+    if (window.fault === 'gone' && args.length === 9 && args[8]?.length > 4096) {
+      window.fault = ''
+      this.getExtension('WEBGL_lose_context').loseContext()
+    }
     // A negative width makes the driver itself report INVALID_VALUE for the image upload.
     if (window.fault === 'upload' && args.length === 9 && args[8]?.length > 4096) args[3] = -1
     return texImage2D.apply(this, args)
@@ -116,6 +120,7 @@ async function witnessed(session) {
   return { ...page, normal, alike, heard: () => results.filter((result, i) => result !== results[i - 1]) }
 }
 const failures = desk => desk.evaluate(() => window.failures)
+const sleepFor = ms => new Promise(resolve => setTimeout(resolve, ms))
 async function drawnLike(page, normal, timeout = 15000) {
   const until = performance.now() + timeout
   for (;;) {
@@ -632,6 +637,55 @@ const cases = {
     }
     await outputs(page.desk, true)
     assert.deepEqual(page.heard(), ['failed', 'shown', 'failed', 'shown'])
+  },
+
+  async 'a picture that is lost while another model loads leaves that model on screen, in either order'(session) {
+    const page = await witnessed(session)
+    const { output, desk, normal } = page
+    const shows = async id => {
+      for (const each of [output, normal]) await model(each, id)
+      await page.alike(output)
+      await outputs(desk, true)
+    }
+    // The new model fails first, and only then the page hears that the old picture is gone.
+    await fault(output, 'upload')
+    assert.equal(await choose(desk, second), '')
+    await outputs(desk, false)
+    await fault(output, '')
+    await lose(output)
+    await shows(secondId)
+
+    // The old picture goes first, while the new model is still on its way, and then the new one fails once too.
+    let held
+    const arrived = new Promise(resolve => { held = resolve })
+    await output.route('**/model/' + firstId, async route => {
+      held()
+      await sleepFor(500)
+      await route.continue()
+    }, { times: 1 })
+    assert.equal(await choose(desk, first), '')
+    await arrived
+    await fault(output, 'upload')
+    await lose(output)
+    await output.waitForTimeout(700)
+    await fault(output, '')
+    await shows(firstId)
+
+    // The context of the new model itself goes while it opens.
+    await fault(output, 'gone')
+    assert.equal(await choose(desk, second), '')
+    await shows(secondId)
+
+    // Another model is chosen while the next try is waiting.
+    await fault(output, 'limit')
+    await lose(output)
+    await outputs(desk, false)
+    await output.waitForTimeout(300)
+    await fault(output, '')
+    assert.equal(await choose(desk, first), '')
+    await shows(firstId)
+    await output.waitForTimeout(5000)
+    await shows(firstId)
   },
 
   async 'a picture that cannot come back is tried a few times and then left to the operator'(session) {

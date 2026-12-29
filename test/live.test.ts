@@ -175,6 +175,28 @@ test('停止した依頼の worker が後から落ちても、次の依頼を作
   assert.equal(workers.length, 2)
 })
 
+test('停止した依頼は、次の依頼が来る前に worker が落ちても推論し直さない', async t => {
+  const { conversation, post, talk, ended } = await open(t)
+  const workers: Worker[] = []
+  const count = (worker: Worker & { threadName?: string }) => { if (worker.threadName === 'talk') workers.push(worker) }
+  process.on('worker', count)
+  t.after(() => process.off('worker', count))
+  await talk('こんにちは')
+  await ended(1)
+  const stopped = talk('遅れて落ちる')
+  await new Promise(resolve => setTimeout(resolve, 100))
+  const gone = new Promise(resolve => workers[0]!.once('exit', resolve))
+  await post('/stop', {})
+  assert.deepEqual(await stopped, { status: 'dropped', reason: 'stale' })
+  await gone
+  await new Promise(resolve => setTimeout(resolve, 300))
+  assert.equal(workers.length, 1)
+  const next = await talk('続き')
+  assert.deepEqual([next.status, next.reply?.text], ['replied', '3件目'])
+  assert.deepEqual(conversation.history().map(({ content }) => content), ['こんにちは', '1件目', '続き', '3件目'])
+  assert.equal(workers.length, 2)
+})
+
 /** What an output page is told, as it arrives. */
 async function listen(t: TestContext, url: string) {
   const abort = new AbortController()
