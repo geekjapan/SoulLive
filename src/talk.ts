@@ -1,0 +1,117 @@
+import { maxSamples, asrRate, toPcm16k } from './conversation/audio.js'
+import type { Reply, Turn } from './conversation/session.js'
+
+/** Sends an authenticated request. Throws what the operator should read. */
+export type Ask = (path: string, body: BodyInit) => Promise<Response>
+
+const kept = 20
+const lost = {
+  empty: '聞き取れる言葉がありませんでした。',
+  'too-long': '20 秒以内に区切って話してください。',
+  stale: '停止したため、この返答は使いません。'
+}
+
+/** The conversation part of the control page. microphone opens the input from a click, and ended tells that it is gone. */
+export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
+  const find = <T extends HTMLElement>(selector: string) => host.querySelector<T>(selector)!
+  const line = find<HTMLInputElement>('#line')
+  const record = find<HTMLButtonElement>('#record')
+  const status = find('#talk-status')
+  const log = find('#talk-log')
+  let waiting = 0
+
+  function note(who: string, text: string) {
+    const item = document.createElement('li')
+    item.textContent = who + '：' + text
+    log.append(item)
+    if (log.childElementCount > kept) log.firstElementChild!.remove()
+  }
+  /** Shows the wait and what went wrong. Several requests may be on their way. */
+  async function request<T>(path: string, body: BodyInit, done: (result: T) => string) {
+    waiting++
+    status.textContent = '返答を待っています…'
+    let text: string
+    try {
+      text = done(await (await ask(path, body)).json())
+    } catch (error) {
+      text = error instanceof Error ? error.message : '送れませんでした。'
+    }
+    status.textContent = --waiting && !text ? '返答を待っています…' : text
+  }
+  function answered(turn: Turn) {
+    if (turn.status === 'dropped') return lost[turn.reason]
+    if (turn.status === 'disconnected') {
+      return 'AI を使えません。「そのまま話す」と手動操作は続けられます。もう一度送ると接続し直します。'
+    }
+    note('相手', turn.heard)
+    note('AI', turn.reply.text)
+    return ''
+  }
+
+  find<HTMLFormElement>('form').onsubmit = event => {
+    event.preventDefault()
+    if (!line.value.trim()) return
+    void request<Turn>('/talk', JSON.stringify({ text: line.value }), answered)
+    line.value = ''
+  }
+  find('#say').onclick = () => {
+    if (!line.value.trim()) return
+    void request<Reply>('/say', JSON.stringify({ text: line.value }), reply => {
+      note('手動', reply.text)
+      return ''
+    })
+    line.value = ''
+  }
+
+  // The microphone. Nothing leaves this page until the operator has pressed the button twice.
+  let rate = asrRate
+  let chunks: Float32Array[] | undefined
+  function finish() {
+    if (!chunks) return
+    const samples = new Float32Array(chunks.reduce((sum, { length }) => sum + length, 0))
+    let at = 0
+    for (const chunk of chunks) {
+      samples.set(chunk, at)
+      at += chunk.length
+    }
+    chunks = undefined
+    record.textContent = 'マイクで話す'
+    const pcm = toPcm16k(samples, rate).slice(0, maxSamples)
+    if (pcm.length) void request<Turn>('/hear', pcm, answered)
+  }
+  record.onclick = () => {
+    if (chunks) return finish()
+    chunks = []
+    record.textContent = '話し終えて送る'
+  }
+  async function microphone() {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    const context = new AudioContext()
+    try {
+      await context.audioWorklet.addModule('/capture.js')
+      const node = new AudioWorkletNode(context, 'capture', { numberOfOutputs: 0 })
+      rate = context.sampleRate
+      await new Promise<void>(resolve => {
+        node.port.onmessage = ({ data }: MessageEvent<Float32Array>) => {
+          resolve()
+          if (!chunks) return
+          chunks.push(data)
+          if (chunks.length * data.length >= rate * maxSamples / asrRate) finish()
+        }
+        context.createMediaStreamSource(stream).connect(node)
+      })
+    } catch (error) {
+      for (const track of stream.getTracks()) track.stop()
+      void context.close()
+      throw error
+    }
+    record.disabled = false
+    stream.getAudioTracks()[0]!.onended = () => {
+      record.disabled = true
+      finish()
+      void context.close()
+      ended()
+    }
+  }
+  return { microphone }
+}

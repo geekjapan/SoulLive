@@ -32,7 +32,7 @@ interface Report { modelId: string, attempt: number, shown: boolean }
 const reportUrl =
   /^\/report\?client=([0-9a-f-]{36})&session=([0-9a-f-]{36})&model=(sha256:[0-9a-f]{64})&attempt=(\d{1,15})&result=(shown|failed)$/
 
-class Refusal extends Error {
+export class Refusal extends Error {
   constructor(readonly status: number) { super() }
 }
 
@@ -255,6 +255,9 @@ export async function start(controlPort = 17615, outputPort = 17616) {
   }
   const changes = ['/model/commit', '/model/restore', '/manual', '/scene', '/physics', '/output/reload']
 
+  /** Requests that other modules in this process answer, with the same checks as the changes above. */
+  const actions = new Map<string, { limit: number, run: (body: Buffer) => Promise<object | void> }>()
+
   async function listen(port: number, control: boolean) {
     const routes = new Map(shared)
     routes.set('/', control ? 'web/control.html' : 'web/output.html')
@@ -265,6 +268,9 @@ export async function start(controlPort = 17615, outputPort = 17616) {
       routes.set('/operator/panel.js', 'dist/src/operator/panel.js')
       routes.set('/operator/logic.js', 'dist/src/operator/logic.js')
       routes.set('/operator/operator.css', 'web/operator/operator.css')
+      routes.set('/talk.js', 'dist/src/talk.js')
+      routes.set('/capture.js', 'web/capture.js')
+      routes.set('/conversation/audio.js', 'dist/src/conversation/audio.js')
       routes.set('/model/inspect.js', 'dist/src/model/inspect.js')
     }
     const server = createServer(async (req, res) => {
@@ -337,6 +343,11 @@ export async function start(controlPort = 17615, outputPort = 17616) {
         } else if (changes.includes(url)) {
           await change(url, req)
           res.writeHead(204).end()
+        } else if (actions.has(url)) {
+          const { limit, run } = actions.get(url)!
+          const result = await run(await body(req, limit))
+          if (result) res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result))
+          else res.writeHead(204).end()
         } else fail(404)
       } catch (error) {
         fail(error instanceof Refusal ? error.status : 400)
@@ -362,6 +373,11 @@ export async function start(controlPort = 17615, outputPort = 17616) {
       perform,
       publishSpeech,
       onSpeech,
+      /**
+       * Answers POST on the control side only. limit is the size of the body in bytes. What run returns is sent as
+       * JSON to the page that asked and to nobody else. It may throw a Refusal.
+       */
+      handle: (path: string, limit: number, run: (body: Buffer) => Promise<object | void>) => { actions.set(path, { limit, run }) },
       close() {
         for (const { server } of [control, output]) {
           server.close()
@@ -374,3 +390,5 @@ export async function start(controlPort = 17615, outputPort = 17616) {
     throw error
   }
 }
+
+export type Live = Awaited<ReturnType<typeof start>>

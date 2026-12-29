@@ -102,11 +102,23 @@ Iki は [src/model/iki-integration.md](../src/model/iki-integration.md) の部�
 | POST /manual | `{modelId,part,value}`。value が null なら固定を解除 | 405 |
 | POST /scene | `{x,y,scale}` | 405 |
 | POST /physics | `{enabled}` | 405 |
+| POST /talk | `{text}`。会話に渡し、結果（Turn）を JSON で返す。200 文字まで | 405 |
+| POST /hear | 16 kHz モノラル 16 ビットの PCM（リトルエンディアン、20 秒まで）。認識してから /talk と同じ | 405 |
+| POST /say | `{text}`。AI を通さず発話にし、Reply を返す | 405 |
+| POST /stop | `{}`。すべての発話と返答待ちを取り消す | 405 |
 | POST /output/reload | `{modelId}`。失敗した画面に読み直させる | 405 |
 
 変更の成功は 204、範囲外や不正な形式は 400、古い ID は 409、サイズ超過は 413 です。拒否した本文は 64 MiB まで読み捨てるため、送り終えてから応答を読むブラウザにも番号が届きます。それを超える本文は接続を切ります。/physics に対応する操作画面はまだありません。
 
 出力は専用の許可リストから HTML、描画スクリプト、CSS、ランタイムを取得します。操作用スクリプト、操作キー、ファイルのローカルパスは送信しません。`syncSpeech` などを出力で使うときは、必要なスクリプトを許可リストに加えてください。
+
+## 会話
+
+[src/live.ts](../src/live.ts) が会話とサービスをつなぎます。会話の経路は `handle(path, limit, run)` で登録し、操作側と同じ検査を通します。結果は要求した画面への応答だけで返し、`/events` には流しません。相手の言葉は出力側に渡りません。発話になった文章は `speech` イベントの caption として両方に届きます。
+
+- 発話の順序を決めるのは `publishSpeech` だけです。会話は `onSpeech` で結果を受け取り、世代と履歴を合わせます。停止は epoch を 1 増やした cancelAll です。
+- 推論は別スレッドです。`steady` が worker の終了を検出し、作り直して同じ依頼を一度だけやり直します。sessionId と履歴は会話側に残ります。
+- 作り直せない場合と、20 秒で返答がない場合は `disconnected` を返します。`/say`、手動固定、シーンの操作には影響しません。次の `/talk` か `/hear` で再び作り直します。
 
 ## 次の統合単位
 

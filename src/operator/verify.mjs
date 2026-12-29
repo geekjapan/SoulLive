@@ -46,8 +46,7 @@ try {
   const tab = await session.desk()
   const clean = watch(tab)
   await says(tab.locator('#link'), 'サービスに接続中')
-  await says(tab.locator('#missing'), '未接続：発話の停止、モード切替、カメラ、マイク')
-  assert.equal(await tab.getByText('発話を停止').count(), 0)
+  await says(tab.locator('#missing'), '未接続：モード切替、カメラ')
   await tab.getByText('URL をコピー').waitFor()
   assert.equal(await tab.locator('#url').inputValue(), live.output)
   for (const path of ['operator/panel.js', 'operator/logic.js', 'operator/operator.css']) {
