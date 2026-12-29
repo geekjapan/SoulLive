@@ -17,6 +17,19 @@
 | 依存 | 用途 | 利用と再配布の条件 |
 | --- | --- | --- |
 | [@ikijs/engine 0.17.2](https://www.npmjs.com/package/@ikijs/engine/v/0.17.2)、[@ikijs/format 0.18.0](https://www.npmjs.com/package/@ikijs/format/v/0.18.0) | Iki v1 の検査と WebGL 2 描画 | MIT、Copyright (c) 2026 Zeikar。複製・配布時に著作権表示と本文を残します。ビルドで作る2ファイルの先頭に全文を入れています。LICENSE の SHA-256 は `37aa85d1101b357d8140be03cccc00db752bb5e07f4f651194d30bae2ca423f0` |
+| [chibi-runtime 0.6.0](https://www.npmjs.com/package/chibi-runtime/v/0.6.0) | 音声認識、会話、音声合成の実行 | Apache-2.0。配布時に LICENSE を添え、変更した場合はその旨を示します。LICENSE の SHA-256 は `36dbd4235ba07efde1f88e70f553403b04a0d964892d21afbcdb28f41bcd3bd8` で、上流の v0.6.0 と同じです |
+
+### 会話と音声のモデル
+
+`npm run models` が Hugging Face の [simulacra-inc](https://huggingface.co/simulacra-inc) から取得し、`.runtime/chibi/` に置きます。版、大きさ、SHA-256 は chibi-runtime の catalog で固定され、取得時と読込時の両方で照合します。手元のファイルを使う場合は `npm run models -- フォルダー` でコピーします。各モデルカードの表示は Apache-2.0 です。リポジトリには含めません。
+
+| ファイル | 版 | SHA-256 |
+| --- | --- | --- |
+| chibi-asr int4 | `bee9f64dd4298ae1edae0ddcab22ff058512387f` | `1d64ede8a7e205bdfc69b4dc04fdbd890b17923ac7dbd490b4057d20a16abb05` |
+| chibi-llm int4 | `24b42ce1025c08974bf3689560afd748e1009015` | `5730963c97b7448e2505051c3c75bed2f5f8b15f4cb02eafaa01571d5c45ac31` |
+| chibi-tts int4 | `f1d97065f3bd87586e2af41aef24e9acc8569c95` | `1679d028b8a70e3fe5838b1b96be94ec3f97dd375dfd7122b038b9cdd1004fe2` |
+| chibi-yomi int4 | `d76d99c3c193db5bdd3086cb1723e80fb70749fd` | `a3257c28c7c8666c9918bcd59e9865098d94382af58bb515198816bade85a873` |
+| chibi-yomi words.tsv | 同上 | `81fe65501b38d1428b8b23b721163d4cd80a2add9789f30fa1b66f799c0e5c3e` |
 
 ## 素材
 

@@ -30,6 +30,20 @@
       <button id="reload">出力を読み直す</button>
       <button id="restore">前のモデルに戻す</button>
     </div>
+    <section id="talk" aria-labelledby="talk-title">
+      <h2 id="talk-title">会話</h2>
+      <form>
+        <label for="line">相手の言葉、または話す文章（200 文字まで）</label>
+        <input id="line" maxlength="200" autocomplete="off">
+        <div>
+          <button>AI に返答させる</button>
+          <button type="button" id="say">そのまま話す</button>
+        </div>
+      </form>
+      <button id="record" disabled>マイクで話す</button>
+      <p id="talk-status" role="status"></p>
+      <ol id="talk-log" aria-live="polite"></ol>
+    </section>
     <section id="operator"></section>
     <p>「配信画面」の URL を OBS の URL 欄に貼り付けます。操作用 URL は共有しないでください。</p>
   </section>

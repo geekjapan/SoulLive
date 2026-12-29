@@ -10,6 +10,7 @@
   "packageManager": "npm@10.9.9",
   "scripts": {
     "runtime": "node tools/runtime.mjs",
+    "models": "node tools/models.mjs",
     "build": "tsc && node src/model/prepare-iki.mjs",
     "start": "node tools/runtime.mjs --check && node dist/src/main.js",
     "test": "npm run build && node --test dist/test/*.test.js",
@@ -17,11 +18,13 @@
     "verify": "node tools/runtime.mjs --check && node tools/verify.mjs",
     "verify:failures": "node tools/runtime.mjs --check && node tools/verify-failures.mjs",
     "verify:iki": "node tools/runtime.mjs --check && node src/model/verify-iki.mjs",
-    "verify:operator": "node tools/runtime.mjs --check && node src/operator/verify.mjs"
+    "verify:operator": "node tools/runtime.mjs --check && node src/operator/verify.mjs",
+    "verify:talk": "node tools/runtime.mjs --check && node src/conversation/verify.mjs"
   },
   "dependencies": {
     "@ikijs/engine": "0.17.2",
-    "@ikijs/format": "0.18.0"
+    "@ikijs/format": "0.18.0",
+    "chibi-runtime": "0.6.0"
   },
   "devDependencies": {
     "@types/node": "22.18.6",

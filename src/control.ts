@@ -2,6 +2,7 @@ import { maxBytes, type ManualCommand, type OutputStatus, type Snapshot } from '
 import { inspectModel } from './model/inspect.js'
 import { openPlayer } from './model/player.js'
 import { mountOperator } from './operator/panel.js'
+import { mountTalk } from './talk.js'
 
 const key = location.hash.slice(1)
 const input = document.querySelector<HTMLInputElement>('#file')!
@@ -24,11 +25,15 @@ if (!key) {
 
 const tooLarge = 'ファイルの上限は 32 MiB です。'
 const unreachable = 'サービスに接続できません。SoulLive が起動しているか確認し、もう一度操作してください。'
-async function post(path: string, body: BodyInit) {
+async function send(path: string, body: BodyInit) {
   const response = await fetch(path, { method: 'POST', headers: { 'X-Control-Key': key }, body })
     .catch(() => { throw Error(unreachable) })
   if (response.status === 403) throw Error('起動時の新しい操作用 URL を開いてください。')
   if (response.status === 413) throw Error(tooLarge)
+  return response
+}
+async function post(path: string, body: BodyInit) {
+  const response = await send(path, body)
   if (!response.ok) throw Error('変更できません。現在のモデルを確認してください。')
   return response
 }
@@ -120,13 +125,20 @@ function showMouth() {
   if (!pending) slider.value = String(value)
   result.value = value.toFixed(2)
 }
+const outcome = ({ ok, status }: Pick<Response, 'ok' | 'status'>) => ok ? 'ok' : status === 403 ? 'forbidden' : 'failed'
+const talk = mountTalk(document.querySelector<HTMLElement>('#talk')!, async (path, body) => {
+  const response = await send(path, body)
+  if (!response.ok) throw Error('送れませんでした。もう一度お試しください。')
+  return response
+}, () => operator.device('microphone', 'ended'))
 const operator = mountOperator(document.querySelector<HTMLElement>('#operator')!, {
   outputUrl: async () => (await fetch('/output-url')).text(),
   async applyScene(placement) {
-    const { ok, status } = await fetch('/scene',
-      { method: 'POST', headers: { 'X-Control-Key': key }, body: JSON.stringify(placement) })
-    return ok ? 'ok' : status === 403 ? 'forbidden' : 'failed'
-  }
+    return outcome(await fetch('/scene',
+      { method: 'POST', headers: { 'X-Control-Key': key }, body: JSON.stringify(placement) }))
+  },
+  stop: async () => outcome(await fetch('/stop', { method: 'POST', headers: { 'X-Control-Key': key }, body: '{}' })),
+  devices: { microphone: talk.microphone }
 })
 window.addEventListener('snapshot', event => {
   const { detail } = event as CustomEvent<Snapshot>
