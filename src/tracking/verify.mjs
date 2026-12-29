@@ -1,0 +1,174 @@
+// npm run verify:tracking -- MODEL FACE.webm RESULT_DIR
+// The real detector in the control page and the real picture on the output. The camera is a stream that the page draws
+// from a recording, one pose at a time, so no device is opened. docs/verification.md describes the recording.
+import assert from 'node:assert/strict'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { connect } from '../../dist/src/live.js'
+import { choose, open, read, until } from '../../tools/browser.mjs'
+
+const [model, recording, folder] = process.argv.slice(2)
+if (!folder) throw Error('npm run verify:tracking -- MODEL FACE.webm RESULT_DIR')
+await mkdir(folder, { recursive: true })
+/** The middle of each pose in the recording, in seconds. */
+const poses = {
+  neutral: 0.4, yawA: 1.2, yawB: 1.8, pitchA: 2.4, pitchB: 3, roll: 3.6, left: 4.2, right: 4.8, mouth: 5.4, absent: 6.3, reacquired: 7.1
+}
+
+/** Runs in the control page before anything else. */
+function camera() {
+  navigator.mediaDevices.getUserMedia = async constraints => {
+    if (constraints.audio) throw Error('Only the camera may be opened.')
+    const canvas = Object.assign(document.createElement('canvas'), { width: 480, height: 480 })
+    const context = canvas.getContext('2d')
+    // A camera sends pictures all the time, also while nothing moves.
+    setInterval(() => { if (window.picture) context.drawImage(window.picture, 0, 0) }, 33)
+    const stream = canvas.captureStream(30)
+    window.unplug = () => stream.getVideoTracks()[0].dispatchEvent(new Event('ended'))
+    return stream
+  }
+}
+/** Runs in the page that plays the recording. */
+function recorder() {
+  window.load = async base64 => {
+    const video = document.createElement('video')
+    video.src = URL.createObjectURL(new Blob([Uint8Array.from(atob(base64), c => c.charCodeAt(0))], { type: 'video/webm' }))
+    await new Promise((resolve, reject) => { video.onloadeddata = resolve; video.onerror = () => reject(video.error) })
+    window.show = async at => {
+      video.currentTime = at
+      await new Promise(resolve => { video.onseeked = resolve })
+      window.picture = await createImageBitmap(video)
+    }
+  }
+}
+
+const session = await open()
+const { live, post } = session
+const joined = connect(live, { runtime: '.', models: '.' })
+const result = { passed: false, poses: {} }
+try {
+  const output = await session.output()
+  const desk = await session.desk({ init: camera })
+  assert.equal(await choose(desk, model), '')
+  await until(output, () => document.querySelector('canvas'))
+  const { id, rig } = live.snapshot().actor.model
+  assert.deepEqual(Object.keys(rig).sort(), ['leftEye', 'mouth', 'pitch', 'rightEye', 'roll', 'yaw'])
+  const pose = () => live.snapshot().actor.pose
+  const shown = async () => {
+    const { revision } = live.snapshot()
+    await until(output, revision => Number(document.querySelector('canvas').dataset.revision) >= revision, revision)
+    return read(output)
+  }
+  const still = await shown()
+
+  // The page's policy allows a video from nowhere, so the recording is played in a page of its own.
+  const player = await session.page('about:blank')
+  const recorded = (await readFile(recording)).toString('base64')
+  await player.evaluate(recorder)
+  await player.evaluate(base64 => window.load(base64), recorded)
+  const pictures = {}
+  for (const [name, at] of Object.entries(poses)) {
+    pictures[name] = await player.evaluate(async at => {
+      await window.show(at)
+      const canvas = new OffscreenCanvas(window.picture.width, window.picture.height)
+      canvas.getContext('2d').drawImage(window.picture, 0, 0)
+      const bytes = new Uint8Array(await (await canvas.convertToBlob()).arrayBuffer())
+      let binary = ''
+      for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768))
+      return btoa(binary)
+    }, at)
+  }
+  await player.context().close()
+  const show = name => desk.evaluate(async base64 => {
+    window.picture = await createImageBitmap(new Blob([Uint8Array.from(atob(base64), c => c.charCodeAt(0))]))
+  }, pictures[name])
+  const says = text => until(desk, text => document.querySelector('#face-status').textContent.includes(text), text, 30000)
+  const panel = desk.locator('#camera')
+
+  const seen = []
+  desk.on('request', request => { if (request.method() === 'POST') seen.push([new URL(request.url()).pathname, request.postData()?.length ?? 0]) })
+  await show('neutral')
+  await desk.getByRole('button', { name: 'カメラを開始' }).dispatchEvent('click')
+  await says('顔を追跡しています')
+  assert.match(await panel.innerText(), /入力中/)
+  await sleep(1000)
+  await desk.locator('#neutral').dispatchEvent('click')
+  await until(desk, () => document.querySelector('#neutral-status').textContent.includes('登録しました'))
+
+  /** Shows one pose until all of it has arrived, and keeps what the service and the output made of it. */
+  async function reach(name, test) {
+    await show(name)
+    const from = performance.now()
+    while (!test(pose())) {
+      assert(performance.now() - from < 10000, name + JSON.stringify(pose()))
+      await sleep(20)
+    }
+    const reachedMs = performance.now() - from
+    await sleep(500)
+    const values = pose()
+    assert(test(values), name + JSON.stringify(values))
+    const picture = await shown()
+    await output.screenshot({ path: `${folder}/${name}.png` })
+    let changed = 0
+    for (let i = 0; i < still.pixels.length; i += 4) if (still.pixels.compare(picture.pixels, i, i + 4, i, i + 4)) changed++
+    result.poses[name] = { reachedMs: Math.round(reachedMs), changed,
+      values: Object.fromEntries(Object.entries(values).map(([part, { source, value }]) => [part, [source, Number(value.toFixed(3))]])) }
+    return { changed, digest: picture.digest }
+  }
+  /** Where a value lies between neutral at 0 and the ends of its axis at -1 and 1. */
+  const share = (values, part) => {
+    const { min, rest, max } = rig[part], value = values[part]?.source === 'tracking' ? values[part].value : NaN
+    return value < rest ? (value - rest) / (rest - min) : (value - rest) / (max - rest)
+  }
+  const openness = (values, part) => (values[part]?.source === 'tracking' ? values[part].value - rig[part].min : NaN) / (rig[part].max - rig[part].min)
+  const calm = (values, ...some) => some.every(part => Math.abs(share(values, part)) < 0.25)
+
+  await reach('neutral', v => calm(v, 'yaw', 'pitch', 'roll') && openness(v, 'mouth') < 0.1 && openness(v, 'leftEye') > 0.85)
+  for (const [name, test] of Object.entries({
+    yawA: v => share(v, 'yaw') < -0.4 && calm(v, 'pitch', 'roll'),
+    yawB: v => share(v, 'yaw') > 0.4 && calm(v, 'pitch', 'roll'),
+    pitchA: v => share(v, 'pitch') > 0.4 && calm(v, 'yaw', 'roll'),
+    pitchB: v => share(v, 'pitch') < -0.4 && calm(v, 'yaw', 'roll'),
+    roll: v => share(v, 'roll') < -0.4 && calm(v, 'yaw', 'pitch'),
+    left: v => openness(v, 'leftEye') < 0.3 && openness(v, 'rightEye') > 0.8,
+    right: v => openness(v, 'rightEye') < 0.6 && openness(v, 'leftEye') > 0.8,
+    mouth: v => openness(v, 'mouth') > 0.8 && calm(v, 'yaw', 'pitch', 'roll')
+  })) assert((await reach(name, test)).changed > 100, name)
+
+  // A held mouth stays, and the rest goes on following. Released, it follows again.
+  await post('/manual', { modelId: id, part: 'mouth', value: rig.mouth.min })
+  await reach('mouth', v => v.mouth.source === 'manual' && v.mouth.value === rig.mouth.min && v.yaw?.source === 'tracking')
+  await post('/manual', { modelId: id, part: 'mouth', value: null })
+  await reach('mouth', v => openness(v, 'mouth') > 0.8)
+
+  // Nobody in the picture: exactly the model at rest, and back when the face is.
+  const nobody = v => Object.keys(v).length === 0
+  assert.equal((await reach('absent', nobody)).digest, still.digest)
+  await says('顔が見つかりません')
+  await reach('reacquired', v => share(v, 'yaw') > 0.2 && openness(v, 'mouth') > 0.8)
+
+  await desk.locator('#camera-stop').dispatchEvent('click')
+  await says('カメラを停止しました')
+  assert.match(await panel.innerText(), /停止中/)
+  assert.equal((await reach('neutral', nobody)).digest, still.digest)
+  // Opened again, and then the device goes away by itself.
+  await desk.getByRole('button', { name: 'カメラを開始' }).dispatchEvent('click')
+  await reach('yawB', v => share(v, 'yaw') > 0.4)
+  await desk.evaluate(() => window.unplug())
+  await says('カメラの接続が切れました')
+  assert.match(await panel.innerText(), /接続が切れました/)
+  assert.equal((await reach('yawB', nobody)).digest, still.digest)
+
+  // Six numbers and an age per frame. No picture leaves the page.
+  const sent = seen.filter(([path]) => path === '/track')
+  assert(sent.length > 50 && sent.every(([, length]) => length > 0 && length < 300))
+  assert.deepEqual([...new Set(seen.map(([path]) => path))].sort(), ['/track', '/track/neutral'])
+  result.requests = sent.length
+  assert.deepEqual(session.errors, [])
+  result.passed = true
+} finally {
+  joined.close()
+  await session.close()
+  await writeFile(folder + '/result.json', JSON.stringify(result, null, 2) + '\n')
+  console.log(JSON.stringify(result))
+}
