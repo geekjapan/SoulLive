@@ -1,23 +1,28 @@
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import type { Reserved } from '../src/contract.js'
-import { Receiver, type Notice, type Packet, type Played, type Refusal } from '../src/obs/receiver.js'
+import { Receiver, type Began, type Packet } from '../src/obs/receiver.js'
 import { guardMs, leaseMs, Turn } from '../src/obs/turn.js'
 
 type Event<T = Packet> = T extends unknown ? Omit<T, 'sessionId' | 'seq'> : never
 
-/** A receiver with a hand-driven clock. The page's clock runs 1000 ms ahead of the session's. */
-function setup(t: TestContext, played: Played | Refusal = { lagMs: 0, skippedMs: 0 }) {
+/** A receiver with a hand-driven clock. The page's clock runs 1000 ms ahead of the session's. Its device needs 50 ms. */
+function setup(t: TestContext) {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   let nowMs = 1000, seq = 0
-  const seen: {
-    caption: string, sounding: null | { sound: string, atMs: number }, heard: string[], notices: Notice[]
-    loads: Map<string, { signal: AbortSignal, done(): void, fail(): void }>
-  } = { caption: '', sounding: null, heard: [], notices: [], loads: new Map() }
+  const seen = {
+    caption: '', sounding: [] as { sound: string, atMs: number }[], heard: [] as string[], answers: [] as Began[],
+    /** Whether the page may sound, and whether the service still waits for it. */
+    permitted: true, awaited: true,
+    loads: new Map<string, { signal: AbortSignal, done(): void, fail(): void }>()
+  }
   const receiver = new Receiver<string>({
     now: () => nowMs,
     caption: text => { seen.caption = text },
-    notify: notice => seen.notices.push(notice),
+    async began(answer) {
+      seen.answers.push(answer)
+      return seen.awaited
+    },
     load: (audioId, signal) => new Promise((resolve, reject) => {
       seen.loads.set(audioId, {
         signal, fail: () => reject(Error()),
@@ -26,18 +31,21 @@ function setup(t: TestContext, played: Played | Refusal = { lagMs: 0, skippedMs:
     }),
     voice: {
       decode: async data => new TextDecoder().decode(data),
-      play(sound, atMs) {
-        if (typeof played === 'string') return played
-        seen.sounding = { sound, atMs }
+      play(sound, earliestMs) {
+        if (!seen.permitted) return
+        const one = { sound, atMs: Math.max(nowMs + 50, earliestMs) }
+        seen.sounding.push(one)
         seen.heard.push(sound)
-        return played
-      },
-      stop() { seen.sounding = null }
+        return { atMs: one.atMs, stop: () => { seen.sounding = seen.sounding.filter(other => other !== one) } }
+      }
     }
   })
   const flush = () => new Promise(resolve => setImmediate(resolve))
+  const begin = (id: string, { epoch = 0, notBeforeMs = 0, untilMs = nowMs + 2000 } = {}) =>
+    void receiver.begin({ sessionId: 's', epoch, utteranceId: id, audioId: id, notBeforeMs, untilMs })
+  const send = (event: Event, sessionId = 's') => receiver.receive({ ...event, sessionId, seq: ++seq } as Packet)
   return {
-    receiver, seen, flush,
+    receiver, seen, flush, begin, send,
     get seq() { return seq },
     pass(ms: number) {
       nowMs += ms
@@ -45,48 +53,80 @@ function setup(t: TestContext, played: Played | Refusal = { lagMs: 0, skippedMs:
     },
     sync: (epoch = 0, sessionId = 's', delayMs = 0) =>
       receiver.sync({ sessionId, sentAtMs: nowMs - 1000 - delayMs, speech: { epoch, seq } }),
-    send: (event: Event, sessionId = 's') => receiver.receive({ ...event, sessionId, seq: ++seq } as Packet),
+    /** What the service does: it asks for the voice and starts the utterance for the time in the answer. */
     async speak(id: string, { epoch = 0, atMs = nowMs - 1000 } = {}) {
-      const said = { caption: '字幕 ' + id, audioId: id, sessionId: 's', seq: ++seq }
-      receiver.receive({ kind: 'start', utteranceId: id, epoch, atMs, ...said })
+      const { length } = seen.answers
+      begin(id, { epoch })
       seen.loads.get(id)?.done()
       await flush()
+      const answer = seen.answers[length]
+      send({ kind: 'start', utteranceId: id, epoch, atMs: answer && 'atMs' in answer ? answer.atMs : atMs, caption: '字幕 ' + id })
     }
   }
 }
 
-test('発話をセッションの時計で鳴らし、字幕と一緒に終える', async t => {
-  const { receiver, seen, sync, send, speak, pass } = setup(t)
+test('音の準備ができてから始まりを決め、字幕も声と同じ時刻に始めて一緒に終える', async t => {
+  const { receiver, seen, sync, send, begin, pass, flush } = setup(t)
   sync(0, 's', 40)
   sync(0, 's', 3)
   sync(0, 's', 25)
   pass(100)
-  await speak('a')
+  begin('a')
+  // However long the audio takes to get ready, nothing of it is lost and nothing is seen before it is heard.
+  pass(700)
+  await flush()
+  assert.deepEqual([seen.heard, seen.answers, seen.caption], [[], [], ''])
+  seen.loads.get('a')!.done()
+  await flush()
+  assert.deepEqual(seen.sounding, [{ sound: 'a', atMs: 1850 }])
   // The quickest delivery took 3 ms, so the page's clock is taken to be 1003 ms ahead.
-  assert.deepEqual(seen.sounding, { sound: 'a', atMs: 1103 })
-  pass(3)
+  assert.deepEqual(seen.answers, [{ utteranceId: 'a', epoch: 0, atMs: 847 }])
+  send({ kind: 'start', utteranceId: 'a', epoch: 0, atMs: 847, caption: '字幕 a' })
+  pass(49)
+  assert.equal(seen.caption, '')
+  pass(1)
   assert.equal(seen.caption, '字幕 a')
-  assert.deepEqual(seen.notices, [{ kind: 'playing', utteranceId: 'a', epoch: 0, lagMs: 0, skippedMs: 0 }])
   // A Snapshot for another scene or pose changes nothing.
   sync()
-  assert.equal(seen.heard.length, 1)
-  send({ kind: 'end', utteranceId: 'other', epoch: 0, atMs: 103 })
-  assert(seen.sounding)
-  send({ kind: 'end', utteranceId: 'a', epoch: 0, atMs: 103 })
-  pass(3)
-  assert.equal(seen.sounding, null)
-  assert.equal(seen.caption, '')
+  send({ kind: 'end', utteranceId: 'other', epoch: 0, atMs: 850 })
+  assert.equal(seen.sounding.length, 1)
+  send({ kind: 'end', utteranceId: 'a', epoch: 0, atMs: 900 })
+  pass(52)
+  assert.equal(seen.sounding.length, 1)
+  pass(1)
+  assert.deepEqual([seen.sounding, seen.caption, seen.heard], [[], '', ['a']])
   receiver.disconnect()
 })
 
-test('取消は再生・字幕・読込中・予約をすべて止め、次の世代だけを通す', async t => {
-  const { receiver, seen, sync, send, speak, pass, flush } = setup(t)
+test('次の発話は、鳴っている発話を切らずに、指定された時刻から始める', async t => {
+  const { seen, sync, send, speak, begin, pass, flush } = setup(t)
+  sync()
+  await speak('a')
+  begin('b', { notBeforeMs: 400 })
+  seen.loads.get('b')!.done()
+  await flush()
+  assert.deepEqual(seen.sounding, [{ sound: 'a', atMs: 1050 }, { sound: 'b', atMs: 1400 }])
+  assert.deepEqual(seen.answers[1], { utteranceId: 'b', epoch: 0, atMs: 400 })
+  pass(400)
+  send({ kind: 'end', utteranceId: 'a', epoch: 0, atMs: 400 })
+  send({ kind: 'start', utteranceId: 'b', epoch: 0, atMs: 400, caption: '字幕 b' })
+  assert.deepEqual([seen.sounding.map(({ sound }) => sound), seen.caption], [['b'], '字幕 b'])
+  // Both are gone at once when they are cancelled.
+  begin('c', { notBeforeMs: 800 })
+  seen.loads.get('c')!.done()
+  await flush()
+  assert.equal(seen.sounding.length, 2)
+  send({ kind: 'cancelAll', epoch: 1, atMs: 400 })
+  assert.deepEqual([seen.sounding, seen.caption], [[], ''])
+})
+
+test('取消は再生・字幕・準備中・予約をすべて止め、次の世代だけを通す', async t => {
+  const { receiver, seen, sync, send, speak, begin, pass, flush } = setup(t)
   sync()
   await speak('playing')
   receiver.reserve({ sessionId: 's', epoch: 0, utteranceId: 'later', audioId: 'later' })
   send({ kind: 'cancelAll', epoch: 1, atMs: 0 })
-  assert.equal(seen.sounding, null)
-  assert.equal(seen.caption, '')
+  assert.deepEqual([seen.sounding, seen.caption], [[], ''])
   assert(seen.loads.get('later')!.signal.aborted)
   await speak('later')
   receiver.reserve({ sessionId: 's', epoch: 0, utteranceId: 'stale', audioId: 'stale' })
@@ -94,23 +134,22 @@ test('取消は再生・字幕・読込中・予約をすべて止め、次の�
   assert.deepEqual(seen.heard, ['playing'])
 
   // Cancelled while its audio was still loading.
-  send({ kind: 'start', utteranceId: 'loading', epoch: 1, atMs: 0, caption: 'x', audioId: 'loading' })
+  begin('loading', { epoch: 1 })
   send({ kind: 'cancelAll', epoch: 2, atMs: 0 })
   assert(seen.loads.get('loading')!.signal.aborted)
   seen.loads.get('loading')!.done()
   await flush()
   pass(50)
-  assert.deepEqual(seen.heard, ['playing'])
-  assert.equal(seen.caption, '')
+  assert.deepEqual([seen.heard, seen.caption, seen.answers.length], [['playing'], '', 1])
 
   await speak('next', { epoch: 2 })
-  assert.deepEqual(seen.sounding, { sound: 'next', atMs: 1050 })
-  // The start of a newer generation and a Snapshot both prove a cancellation that was not seen.
-  await speak('newer', { epoch: 3 })
-  assert.deepEqual(seen.heard, ['playing', 'next', 'newer'])
+  assert.deepEqual(seen.sounding, [{ sound: 'next', atMs: 1100 }])
+  // A start of a newer generation and a Snapshot both prove a cancellation that was not seen.
+  send({ kind: 'start', utteranceId: 'newer', epoch: 3, atMs: 50, caption: '字幕 newer' })
+  assert.deepEqual([seen.sounding, seen.caption], [[], '字幕 newer'])
+  await speak('last', { epoch: 3 })
   sync(4)
-  assert.equal(seen.sounding, null)
-  assert.equal(seen.caption, '')
+  assert.deepEqual([seen.sounding, seen.caption, seen.heard], [[], '', ['playing', 'next', 'last']])
 })
 
 test('再接続・別セッション・取りこぼし・重複では過去の発話を戻さない', async t => {
@@ -121,22 +160,21 @@ test('再接続・別セッション・取りこぼし・重複では過去の�
   pass(100)
   await speak('a')
   receiver.disconnect()
-  assert.equal(seen.sounding, null)
-  assert.equal(seen.caption, '')
+  assert.deepEqual([seen.sounding, seen.caption], [[], ''])
   await speak('offline')
   pass(100)
   sync()
-  await speak('a')
-  await speak('before', { atMs: 150 })
-  assert.deepEqual(seen.heard, ['a'])
+  await speak('a', { atMs: 250 })
+  send({ kind: 'start', utteranceId: 'before', epoch: 0, atMs: 150, caption: '前' })
+  assert.deepEqual([seen.heard, seen.caption], [['a'], ''])
   await speak('b')
   receiver.receive({ kind: 'cancelAll', epoch: 1, atMs: 0, sessionId: 's', seq: page.seq })
   send({ kind: 'cancelAll', epoch: 1, atMs: 0 }, 'old')
-  assert.deepEqual(seen.sounding, { sound: 'b', atMs: 1200 })
+  assert.deepEqual(seen.sounding, [{ sound: 'b', atMs: 1250 }])
 
   // The Snapshot counts an event that did not arrive. It may have been the end.
   receiver.sync({ sessionId: 's', sentAtMs: 200, speech: { epoch: 0, seq: page.seq + 1 } })
-  assert.equal(seen.sounding, null)
+  assert.deepEqual(seen.sounding, [])
   sync(0, 'restarted')
   await speak('c')
   assert.deepEqual(seen.heard, ['a', 'b'])
@@ -145,27 +183,33 @@ test('再接続・別セッション・取りこぼし・重複では過去の�
   assert.equal(seen.caption, '新しいセッション')
 })
 
-test('画面から外れている間の発話は、戻った後も出さない', async t => {
-  const { receiver, seen, sync, speak, pass } = setup(t)
+test('画面から外れている間の発話は、待たせずに断り、戻った後も出さない', async t => {
+  const { receiver, seen, sync, send, speak, begin, pass, flush } = setup(t)
   sync()
   await speak('a')
   receiver.show(false)
-  assert.equal(seen.sounding, null)
-  assert.equal(seen.caption, '')
+  assert.deepEqual([seen.sounding, seen.caption], [[], ''])
   pass(100)
   await speak('hidden')
+  assert.deepEqual(seen.answers.at(-1), { utteranceId: 'hidden', epoch: 0, missed: 'late' })
   pass(100)
   receiver.show(true)
-  await speak('hidden')
-  await speak('during', { atMs: 150 })
-  assert.deepEqual(seen.heard, ['a'])
-  assert.equal(seen.caption, '')
+  await speak('hidden', { atMs: 250 })
+  send({ kind: 'start', utteranceId: 'during', epoch: 0, atMs: 150, caption: '間' })
+  assert.deepEqual([seen.heard, seen.caption], [['a'], ''])
+  // It leaves while the audio is getting ready.
+  begin('leaving')
+  receiver.show(false)
+  seen.loads.get('leaving')!.done()
+  await flush()
+  assert.deepEqual(seen.answers.at(-1), { utteranceId: 'leaving', epoch: 0, missed: 'late' })
+  receiver.show(true)
   await speak('b')
   assert.deepEqual(seen.heard, ['a', 'b'])
 })
 
 test('先読みは一度だけ読み込み、始まるまで音も字幕も出さない', async t => {
-  const { receiver, seen, sync, speak, flush } = setup(t)
+  const { receiver, seen, sync, speak, begin, flush } = setup(t)
   sync()
   const reserved: Reserved = { sessionId: 's', epoch: 0, utteranceId: 'a', audioId: 'a' }
   receiver.reserve(reserved)
@@ -173,68 +217,94 @@ test('先読みは一度だけ読み込み、始まるまで音も字幕も出�
   first.done()
   receiver.reserve(reserved)
   await flush()
-  assert.deepEqual(seen.heard, [])
-  assert.equal(seen.caption, '')
+  assert.deepEqual([seen.heard, seen.answers, seen.caption], [[], [], ''])
   await speak('a')
   receiver.reserve(reserved)
+  begin('a')
+  await flush()
   assert.equal(seen.loads.get('a'), first)
-  assert.deepEqual(seen.heard, ['a'])
+  assert.deepEqual([seen.heard, seen.answers.length], [['a'], 1])
 })
 
-test('音が出せない時も字幕は出し、理由だけを知らせる', async t => {
-  for (const reason of ['blocked', 'elsewhere', 'late', 'failed'] as const) {
-    await t.test(reason, async t => {
-      const { seen, sync, send, flush } = setup(t, reason === 'failed' ? undefined : reason)
-      sync()
-      send({ kind: 'start', utteranceId: 'a', epoch: 0, atMs: 0, caption: '読める', audioId: 'a' })
-      if (reason === 'failed') seen.loads.get('a')!.fail()
-      else seen.loads.get('a')!.done()
+test('音が出せない時は理由を答え、字幕は出す', async t => {
+  await t.test('failed', async t => {
+    const { seen, sync, send, begin, flush } = setup(t)
+    sync()
+    begin('a')
+    seen.loads.get('a')!.fail()
+    await flush()
+    assert.deepEqual(seen.answers, [{ utteranceId: 'a', epoch: 0, missed: 'failed' }])
+    send({ kind: 'start', utteranceId: 'a', epoch: 0, atMs: 0, caption: '読める' })
+    assert.equal(seen.caption, '読める')
+  })
+  await t.test('late', async t => {
+    const { seen, sync, begin, pass, flush } = setup(t)
+    sync()
+    seen.permitted = false
+    begin('a', { untilMs: 100 })
+    seen.loads.get('a')!.done()
+    for (let i = 0; i < 4; i++) {
       await flush()
-      assert.deepEqual(seen.notices, [{ kind: 'silent', utteranceId: 'a', epoch: 0, reason }])
-      assert.equal(seen.caption, '読める')
-    })
-  }
+      pass(20)
+    }
+    // The permission may arrive a little later than the request.
+    assert.deepEqual(seen.answers, [])
+    await flush()
+    pass(20)
+    await flush()
+    assert.deepEqual(seen.answers, [{ utteranceId: 'a', epoch: 0, missed: 'late' }])
+    seen.permitted = true
+    pass(100)
+    await flush()
+    assert.deepEqual(seen.heard, [])
+  })
+  await t.test('refused', async t => {
+    const { seen, sync, begin, flush } = setup(t)
+    sync()
+    seen.awaited = false
+    begin('a')
+    seen.loads.get('a')!.done()
+    await flush()
+    assert.deepEqual([seen.heard, seen.sounding], [['a'], []])
+  })
 })
 
-test('文ごとの字幕を切り替え、遅れて鳴り始めた声は最後まで鳴らす', async t => {
-  const { seen, sync, send, pass, flush } = setup(t, { lagMs: 30, skippedMs: 0 })
+test('文ごとの字幕を切り替え、取消の後は出さない', async t => {
+  const { seen, sync, send, pass } = setup(t)
   sync()
   const captions = [{ atMs: 0, text: '一つ目。' }, { atMs: 500, text: '二つ目。' }]
-  send({ kind: 'start', utteranceId: 'a', epoch: 0, atMs: 0, caption: '全文', captions, audioId: 'a' })
-  seen.loads.get('a')!.done()
-  await flush()
+  send({ kind: 'start', utteranceId: 'a', epoch: 0, atMs: 0, caption: '全文', captions })
   assert.equal(seen.caption, '一つ目。')
   pass(500)
   assert.equal(seen.caption, '二つ目。')
-  pass(500)
-  send({ kind: 'end', utteranceId: 'a', epoch: 0, atMs: 1000 })
-  pass(29)
-  assert(seen.sounding)
-  pass(1)
-  assert.equal(seen.sounding, null)
+  send({ kind: 'end', utteranceId: 'a', epoch: 0, atMs: 500 })
   assert.equal(seen.caption, '')
-
-  send({ kind: 'start', utteranceId: 'b', epoch: 0, atMs: 1030, captions })
+  send({ kind: 'start', utteranceId: 'b', epoch: 0, atMs: 500, captions })
   assert.equal(seen.caption, '一つ目。')
-  send({ kind: 'cancelAll', epoch: 1, atMs: 1030 })
+  send({ kind: 'cancelAll', epoch: 1, atMs: 500 })
   pass(1000)
   assert.equal(seen.caption, '')
 })
 
-test('時計の見積もりが途中で良くなっても、鳴っている発話の終わりを早めない', async t => {
-  const { seen, sync, send, speak, pass } = setup(t)
+test('時計の見積もりが途中で良くなっても、声と字幕の時刻を分けず、終わりも早めない', async t => {
+  const { seen, sync, send, begin, pass, flush } = setup(t)
   sync(0, 's', 40)
-  await speak('a')
+  begin('a')
+  seen.loads.get('a')!.done()
+  await flush()
+  assert.deepEqual([seen.sounding, seen.answers], [[{ sound: 'a', atMs: 1050 }], [{ utteranceId: 'a', epoch: 0, atMs: 10 }]])
   sync(0, 's', 0)
-  send({ kind: 'end', utteranceId: 'a', epoch: 0, atMs: 0 })
-  pass(39)
-  assert.deepEqual(seen.sounding, { sound: 'a', atMs: 1040 })
+  send({ kind: 'start', utteranceId: 'a', epoch: 0, atMs: 10, caption: '字幕 a' })
+  pass(49)
+  assert.equal(seen.caption, '')
   pass(1)
-  assert.equal(seen.sounding, null)
+  assert.equal(seen.caption, '字幕 a')
+  send({ kind: 'end', utteranceId: 'a', epoch: 0, atMs: 50 })
+  pass(39)
+  assert.equal(seen.sounding.length, 1)
+  pass(1)
+  assert.deepEqual([seen.sounding, seen.caption], [[], ''])
 })
-
-// The rest needs a browser and a display, so it runs only on request:
-// SOULLIVE_OBS_EVIDENCE=<new directory> SOULLIVE_OBS_MODEL=<INP or INX> node --test dist/test/obs.test.js
 
 /** Turn with a hand-driven clock. */
 function turnAt(keep?: (id: string | undefined) => boolean) {
@@ -244,7 +314,6 @@ function turnAt(keep?: (id: string | undefined) => boolean) {
   return {
     turn,
     pass: (ms: number) => { nowMs += ms },
-    now: () => nowMs,
     ask(id: string, sounding = false, ability: 'ready' | 'blocked' | 'hidden' = 'ready') {
       const count = (counts.get(id) ?? 0) + 1
       counts.set(id, count)
@@ -254,23 +323,18 @@ function turnAt(keep?: (id: string | undefined) => boolean) {
 }
 
 test('音声の担当は選ばれた出力だけで、開いただけでは鳴らさない', () => {
-  const { turn, ask, now, pass } = turnAt()
-  assert.equal(ask('a'), undefined)
+  const { turn, ask, pass } = turnAt()
+  assert.equal(ask('a'), false)
   assert.equal(turn.state, 'none')
   turn.select('a')
   assert.equal(turn.state, 'waiting')
-  assert.equal(ask('b'), undefined)
-  const sinceMs = now()
-  assert.deepEqual(ask('a'), { sinceMs })
+  assert.equal(ask('b'), false)
+  assert(ask('a'))
   assert.equal(turn.state, 'ready')
-  // The permission goes on from the same beginning while the page renews it.
   pass(500)
-  assert.deepEqual(ask('a', true), { sinceMs })
-  // A page that had stopped begins anew, so what started before is not its own.
-  pass(500)
-  assert.deepEqual(ask('a', false), { sinceMs: sinceMs + 1000 })
+  assert(ask('a', true))
   turn.select(undefined)
-  assert.equal(ask('a', true), undefined)
+  assert.equal(ask('a', true), false)
   assert.equal(turn.state, 'none')
 })
 
@@ -279,12 +343,12 @@ test('前の出力が停止を伝えるまで、時間がいくら過ぎても�
   turn.select('a')
   assert(ask('a'))
   turn.select('b')
-  assert.equal(ask('b'), undefined)
+  assert.equal(ask('b'), false)
   assert.equal(turn.state, 'waiting')
   // It fades out first and then says that it is silent.
-  assert.equal(ask('a', true), undefined)
-  assert.equal(ask('b'), undefined)
-  assert.equal(ask('a', false), undefined)
+  assert.equal(ask('a', true), false)
+  assert.equal(ask('b'), false)
+  assert.equal(ask('a', false), false)
   assert.equal(turn.holder, undefined)
   assert(ask('b'))
   assert.equal(turn.state, 'ready')
@@ -292,12 +356,12 @@ test('前の出力が停止を伝えるまで、時間がいくら過ぎても�
   // Nothing is heard from b any more. A browser that stands still would let its last sound out when it goes on.
   turn.select('a')
   pass(3600_000)
-  assert.equal(ask('a'), undefined)
+  assert.equal(ask('a'), false)
   assert.equal(turn.state, 'waiting')
   // It goes on after all, still sounding, and then it is silent.
-  assert.equal(ask('b', true), undefined)
-  assert.equal(ask('a'), undefined)
-  assert.equal(ask('b', false), undefined)
+  assert.equal(ask('b', true), false)
+  assert.equal(ask('a'), false)
+  assert.equal(ask('b', false), false)
   assert(ask('a'))
 
   // Returning to a page whose permission is still running needs no wait.
@@ -314,7 +378,7 @@ test('担当の変更は、記録できた時だけ起きる', () => {
     return works
   })
   turn.select('a')
-  assert.equal(ask('a'), undefined)
+  assert.equal(ask('a'), false)
   assert.deepEqual([turn.holder, turn.state, turn.unkept], [undefined, 'waiting', true])
   works = true
   assert(ask('a'))
@@ -327,11 +391,11 @@ test('担当の変更は、記録できた時だけ起きる', () => {
 
   // The same when it is given back.
   turn.select('b')
-  assert.equal(ask('a', false), undefined)
+  assert.equal(ask('a', false), false)
   assert.deepEqual([turn.holder, turn.unkept], ['a', true])
-  assert.equal(ask('b'), undefined)
+  assert.equal(ask('b'), false)
   works = true
-  assert.equal(ask('a', false), undefined)
+  assert.equal(ask('a', false), false)
   assert(ask('b'))
   assert.deepEqual(kept, ['a', undefined, 'b'])
 })
@@ -341,8 +405,8 @@ test('遅れて届いた古い要求は、新しい許可を終わらせない',
   turn.select('a')
   assert(turn.ask('a', 2, false, 'ready'))
   turn.select('b')
-  assert.equal(turn.ask('a', 1, false, 'ready'), undefined)
-  assert.equal(turn.ask('b', 1, false, 'ready'), undefined)
+  assert.equal(turn.ask('a', 1, false, 'ready'), false)
+  assert.equal(turn.ask('b', 1, false, 'ready'), false)
   assert.equal(turn.state, 'waiting')
 })
 
@@ -350,23 +414,23 @@ test('前の起動の担当も、戻って無音と伝えるまで待つ', () =>
   let nowMs = 0
   const turn = new Turn(() => nowMs, undefined, 'old')
   turn.select('a')
-  assert.equal(turn.ask('a', 1, false, 'ready'), undefined)
+  assert.equal(turn.ask('a', 1, false, 'ready'), false)
   assert.equal(turn.state, 'waiting')
   nowMs = 3600_000
-  assert.equal(turn.ask('a', 2, false, 'ready'), undefined)
+  assert.equal(turn.ask('a', 2, false, 'ready'), false)
   // Its browser runs again and connects under the same id.
-  assert.equal(turn.ask('old', 9, true, 'ready'), undefined)
-  assert.equal(turn.ask('a', 3, false, 'ready'), undefined)
-  assert.equal(turn.ask('old', 10, false, 'ready'), undefined)
+  assert.equal(turn.ask('old', 9, true, 'ready'), false)
+  assert.equal(turn.ask('a', 3, false, 'ready'), false)
+  assert.equal(turn.ask('old', 10, false, 'ready'), false)
   assert(turn.ask('a', 4, false, 'ready'))
 })
 
 test('鳴らせない理由と、応答がない出力を操作側へ伝える', () => {
   const { turn, ask, pass } = turnAt()
   turn.select('a')
-  assert.equal(ask('a', false, 'blocked'), undefined)
+  assert.equal(ask('a', false, 'blocked'), false)
   assert.equal(turn.state, 'blocked')
-  assert.equal(ask('a', false, 'hidden'), undefined)
+  assert.equal(ask('a', false, 'hidden'), false)
   assert.equal(turn.state, 'hidden')
   assert(ask('a'))
   assert.equal(turn.state, 'ready')

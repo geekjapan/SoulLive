@@ -120,6 +120,17 @@ export interface Reserved {
 }
 
 /**
+ * Asks the output that has the voice to begin a reserved utterance: from its first sample, as soon as it is ready and not
+ * before notBeforeMs. It answers with GET /began. After untilMs it must not begin any more. Times are on the session's clock.
+ */
+export interface Begin extends Reserved {
+  notBeforeMs: number
+  untilMs: number
+}
+/** Why an utterance was not heard, although an output has the voice. failed: its audio could not be read. late: no answer in time. */
+export type Missed = 'failed' | 'late'
+
+/**
  * none: nobody is selected. waiting: it was not shown yet that the last output is silent. ready: it sounds from the next utterance on.
  * blocked: its browser does not let it sound. hidden: it is not on air. lost: it does not answer.
  */
@@ -140,8 +151,9 @@ export interface OutputStatus {
    * The only output that may sound, or null. state tells whether it does. holder is an output that may still sound,
    * and everyone waits until it says that it is silent: another one, or the selected one when it does not answer.
    * unsaved tells that the output could not change, because the service could not write down which one it is.
+   * missed tells why the last utterance was not heard, although the output was ready.
    */
-  voice: { output: number | null, state: VoiceState, holder: number | null, unsaved: boolean }
+  voice: { output: number | null, state: VoiceState, holder: number | null, unsaved: boolean, missed: Missed | null }
 }
 
 export const maxBytes = 32 * 1024 * 1024

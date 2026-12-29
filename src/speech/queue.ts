@@ -13,18 +13,14 @@ export interface Line extends Id {
 /** `signal` aborts when the line is cancelled or takes too long. What comes later is dropped. */
 export type Synthesize = (text: string, signal: AbortSignal) => Promise<Clip>
 
-/** A prepared utterance and the time it will play. */
-export interface Reserved extends Id {
-  startAtMs: number
-  endAtMs: number
-}
 export interface Failed extends Id {
   reason: 'failed' | 'timeout'
 }
 /** Where the voice, the mouth and the captions go. Nothing issued before a sink was attached is sent to it. */
 export interface Sink {
   event?(event: SpeechEvent, sessionId: string): void
-  reserved?(utterance: Reserved): void
+  /** Its audio can be read from now on. */
+  reserved?(utterance: Id): void
   /** The utterance is dropped without a start, and the next one goes on. */
   failed?(utterance: Failed): void
 }
@@ -45,8 +41,12 @@ export interface Options {
   /** The session's monotonic clock in milliseconds, the one SpeechEvent uses. */
   now: () => number
   synthesize: Synthesize
-  /** The least time from `reserved` to the start, for a sink that has to load the audio first. */
-  leadMs?: number
+  /**
+   * Asks the speaker to begin an utterance as soon as it can, but not before notBeforeMs. Resolves with the time at which
+   * it is heard, which the mouth and the captions then share, or with nothing when it will not be heard. Without this
+   * nobody has to get ready.
+   */
+  begin?: (utterance: Id, notBeforeMs: number) => Promise<number | undefined>
   timeoutMs?: number
   /** The utterances held at once, the one playing included. */
   limit?: number
@@ -54,11 +54,15 @@ export interface Options {
 
 interface Utterance {
   line: Line
-  ready?: { track: Track, startAtMs: number, endAtMs: number }
+  track?: Track
+  /** Set once the start is certain. */
+  times?: { startAtMs: number, endAtMs: number }
   playing?: boolean
 }
 
 const late = Symbol('late')
+/** The speaker is asked this long before the one before it ends. Until then the operator may still choose another one. */
+const soonMs = 500
 
 /**
  * Plays lines one at a time in the order they were added. One clock times the audio, the mouth and the captions. Call
@@ -74,18 +78,20 @@ export class Speech {
   #outbox: { sinks: Sink[], notice: (sink: Sink) => void }[] = []
   #telling = false
   #preparing: AbortController | undefined
+  /** The utterance whose start the speaker is asked for. */
+  #beginning: Utterance | undefined
 
   constructor(options: Options) {
-    this.#options = { leadMs: 0, timeoutMs: 20000, limit: 16, ...options }
+    this.#options = { timeoutMs: 20000, limit: 16, ...options }
   }
 
   get epoch() { return this.#epoch }
 
   /** Everything not finished yet, in order. */
   get pending() {
-    return this.#queue.map(({ line, ready, playing }) => ({
+    return this.#queue.map(({ line, track, playing }) => ({
       utteranceId: line.utteranceId,
-      state: playing ? 'playing' as const : ready ? 'reserved' as const : 'preparing' as const
+      state: playing ? 'playing' as const : track ? 'reserved' as const : 'preparing' as const
     }))
   }
 
@@ -127,14 +133,14 @@ export class Speech {
     this.#queue = []
     this.#seen.clear()
     this.#preparing?.abort()
-    this.#preparing = undefined
+    this.#preparing = this.#beginning = undefined
     this.#send(event)
     return true
   }
 
   /** The audio of a reserved or playing utterance. Undefined once it has ended or was cancelled. */
   audio(utteranceId: string): Pick<Track, 'samples' | 'sampleRate'> | undefined {
-    return this.#queue.find(({ line }) => line.utteranceId === utteranceId)?.ready?.track
+    return this.#queue.find(({ line }) => line.utteranceId === utteranceId)?.track
   }
 
   /** Null while nothing sounds: the mouth goes back to the other inputs and the caption is empty. */
@@ -143,18 +149,20 @@ export class Speech {
     const head = this.#queue[0]
     if (!head?.playing) return null
     const { sessionId, utteranceId, epoch } = head.line
-    const { track, startAtMs, endAtMs } = head.ready!
+    const { track, times } = head
+    const { startAtMs, endAtMs } = times!
     const atMs = Math.min(this.#options.now(), endAtMs)
     const positionMs = atMs - startAtMs
-    return { sessionId, utteranceId, epoch, atMs, positionMs, ...at(track, positionMs) }
+    return { sessionId, utteranceId, epoch, atMs, positionMs, ...at(track!, positionMs) }
   }
 
   // A sink may add or cancel, so the queue is read again after every notice.
   #advance() {
+    this.#arrange()
     const now = this.#options.now()
-    for (let head = this.#queue[0]; head?.ready; head = this.#queue[0]) {
+    for (let head = this.#queue[0]; head?.times; head = this.#queue[0]) {
       const { utteranceId, epoch } = head.line
-      const { startAtMs, endAtMs } = head.ready
+      const { startAtMs, endAtMs } = head.times
       if (!head.playing) {
         if (now < startAtMs) return
         head.playing = true
@@ -164,6 +172,35 @@ export class Speech {
         this.#queue.shift()
         this.#send({ kind: 'end', utteranceId, epoch, atMs: endAtMs })
       }
+    }
+  }
+
+  /** Fixes the starts, one after the other. Each needs the end of the one before it. */
+  #arrange() {
+    const { begin, now } = this.#options
+    for (let i = 0; i < this.#queue.length && !this.#beginning; i++) {
+      const next = this.#queue[i]!
+      if (next.times) continue
+      if (!next.track) return
+      const { track, line: { text, ...id } } = next
+      const notBeforeMs = this.#queue[i - 1]?.times!.endAtMs ?? 0
+      const fix = (atMs: number) => {
+        const startAtMs = Math.max(atMs, notBeforeMs)
+        next.times = { startAtMs, endAtMs: startAtMs + track.durationMs }
+      }
+      if (!begin) {
+        fix(now())
+        continue
+      }
+      if (now() < notBeforeMs - soonMs) return
+      this.#beginning = next
+      void begin(id, notBeforeMs).catch(() => undefined).then(atMs => {
+        // Cancelled meanwhile.
+        if (this.#beginning !== next) return
+        this.#beginning = undefined
+        fix(atMs ?? now())
+        this.#advance()
+      })
     }
   }
 
@@ -185,11 +222,11 @@ export class Speech {
     }
   }
 
-  // One at a time and in order, so everything before the line being prepared already has its time.
+  // One at a time and in order.
   async #prepare() {
-    const next = this.#queue.find(({ ready }) => !ready)
+    const next = this.#queue.find(({ track }) => !track)
     if (this.#preparing || !next) return
-    const { synthesize, timeoutMs, leadMs, now } = this.#options
+    const { synthesize, timeoutMs } = this.#options
     const { text, ...id } = next.line
     const control = this.#preparing = new AbortController()
     const timer = setTimeout(() => control.abort(late), timeoutMs)
@@ -205,11 +242,8 @@ export class Speech {
     if (this.#preparing !== control) return
     this.#preparing = undefined
     if (made) {
-      const before = this.#queue[this.#queue.indexOf(next) - 1]?.ready?.endAtMs ?? 0
-      const startAtMs = Math.max(now() + leadMs, before)
-      const endAtMs = startAtMs + made.durationMs
-      next.ready = { track: made, startAtMs, endAtMs }
-      this.#tell(sink => sink.reserved?.({ ...id, startAtMs, endAtMs }))
+      next.track = made
+      this.#tell(sink => sink.reserved?.(id))
       this.#advance()
     } else {
       this.#queue = this.#queue.filter(item => item !== next)

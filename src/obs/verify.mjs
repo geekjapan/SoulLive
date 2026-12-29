@@ -1,8 +1,9 @@
-// npm run verify:obs -- MODEL.inx RESULT_DIR page|sync
+// npm run verify:obs -- MODEL.inx RESULT_DIR page|sync|first
 // The voice and the caption on one output page of the product, in Firefox on an X display of its own.
 // page: tones. How the caption lies over the picture, how long sound outlives a cancellation, and what comes back.
 // sync: the real local voice. The screen and the sound go into one recording, which shows when voice, caption and
-// mouth begin. Both need PulseAudio with the sink out1 and the source all.monitor. See docs/verification.md.
+// mouth begin.
+// first: the same for the first utterances of a page that has just been opened, against the ones that follow. All need PulseAudio with the sink out1 and the source all.monitor. See docs/verification.md.
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -17,10 +18,10 @@ import { choose, until } from '../../tools/browser.mjs'
 import { speaker, wall, watch } from './probe.mjs'
 
 const [model, folder, part] = process.argv.slice(2)
-if (part !== 'page' && part !== 'sync') throw Error('npm run verify:obs -- MODEL.inx RESULT_DIR page|sync')
+if (!['page', 'sync', 'first'].includes(part)) throw Error('npm run verify:obs -- MODEL.inx RESULT_DIR page|sync|first')
 await mkdir(folder, { recursive: true })
 const live = await start(0, 0)
-const joined = part === 'sync' && connect(live, {
+const joined = part !== 'page' && connect(live, {
   runtime: fileURLToPath(new URL('..', import.meta.resolve('chibi-runtime'))), models: '.runtime/chibi'
 })
 const browser = await firefox.launch({ headless: false, env: { ...process.env, PULSE_SINK: 'out1' } })
@@ -188,7 +189,7 @@ async function opacity(page, name) {
   }, { shots, colors })
 }
 
-async function checkSync(desk, page) {
+async function checkSync(desk, page, drawn, select) {
   await page.bringToFront()
   const place = await page.evaluate(() => [mozInnerScreenX, mozInnerScreenY])
   const file = folder + '/screen.mkv'
@@ -200,19 +201,38 @@ async function checkSync(desk, page) {
   { stdio: ['pipe', 'inherit', 'inherit'] })
   const spoken = []
   const startedAt = wall() - live.now()
-  live.onSpeech(packet => { spoken.push({ ...packet, at: startedAt + packet.atMs }) })
+  live.onSpeech(packet => {
+    const one = { ...packet, at: startedAt + packet.atMs }
+    spoken.push(one)
+    // What ought to be heard, to compare it with the recording.
+    if (packet.kind === 'start') one.wav = fetch(live.output + 'audio/' + packet.audioId).then(async response => Buffer.from(await response.arrayBuffer()))
+  })
   const wait = async (kind, n) => { while (spoken.filter(packet => packet.kind === kind).length < n) await sleep(20) }
-  const lines = ['こんにちは。', 'はじめまして、よろしくお願いします。', '今日はいい天気ですね。', 'また明日。', 'ありがとうございます。', 'さようなら。']
+  const long = 'これから少し長めの文章を読み上げます。最初の言葉が欠けずに聞こえて、字幕と口も同じ時に始まることを確かめます。'
+  // null opens the page again.
+  const lines = part === 'first' ? [null, 'こんにちは。', long, null, long, 'また明日。', null, '今日はいい天気ですね。', long] :
+    ['こんにちは。', 'はじめまして、よろしくお願いします。', '今日はいい天気ですね。', 'また明日。', 'ありがとうございます。', 'さようなら。']
   await sleep(1000)
-  for (const [i, text] of lines.entries()) {
+  const firsts = new Set(), begins = {}
+  let said = 0
+  for (const text of lines) {
+    if (text === null) {
+      Object.assign(begins, await page.evaluate(() => probe.begins))
+      await page.reload()
+      await drawn()
+      await page.mouse.click(5, 5)
+      await select()
+      firsts.add(said)
+      continue
+    }
     await desk.locator('#line').fill(text)
     await desk.locator('#say').dispatchEvent('click')
-    await wait('end', i + 1)
+    await wait('end', ++said)
     await sleep(600)
   }
   // The operator stops a long line while it sounds.
   const stops = []
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < (part === 'first' ? 0 : 3); i++) {
     const count = spoken.filter(({ kind }) => kind === 'start').length
     await desk.locator('#line').fill('この文章は長いので、話している途中で止めます。止めた後に声が残らないことを確かめます。')
     await desk.locator('#say').dispatchEvent('click')
@@ -225,9 +245,13 @@ async function checkSync(desk, page) {
   }
   ffmpeg.stdin.write('q')
   assert.equal((await once(ffmpeg, 'exit'))[0], 0)
-  result.sync = await measure(file, page, spoken, stops)
+  Object.assign(begins, await page.evaluate(() => probe.begins))
+  result.sync = await measure(file, spoken, stops, firsts, begins)
   const { rows, stopped } = result.sync
   for (const row of rows) {
+    // Nothing of the voice is missing, and it begins when it was announced. Set before measuring: a voice that is
+    // 125 ms late is noticed, by ITU-R BT.1359.
+    assert(Math.abs(row.voiceLateMs) < 120 && Math.abs(row.lengthMs - row.plannedMs) < 15, JSON.stringify(row))
     // The mouth also waits for the drawing, which takes long without a GPU. The bound only catches a broken connection.
     assert(Math.abs(row.voiceMinusCaptionMs) < 120 && Math.abs(row.mouthLagMs) < 200 && row.correlation > 0.6, JSON.stringify(row))
   }
@@ -235,7 +259,7 @@ async function checkSync(desk, page) {
 }
 
 /** Finds in the recording when the sound, the caption and the mouth begin and end. */
-async function measure(file, page, spoken, stops) {
+async function measure(file, spoken, stops, firsts, begins) {
   const run = async (command, args) => (await promisify(execFile)(command, args, { encoding: 'buffer', maxBuffer: 2 ** 30 })).stdout
   const times = async stream => (await run('ffprobe', ['-v', 'error', '-select_streams', stream, '-show_entries', 'packet=pts_time',
     '-of', 'csv=p=0', file])).toString().trim().split('\n').map(line => parseFloat(line) * 1000)
@@ -291,16 +315,23 @@ async function measure(file, page, spoken, stops) {
     const best = delays.reduce((a, b) => score(b) > score(a) ? b : a)
     return { mouthLagMs: best, correlation: score(best) }
   }
-  const rows = starts.slice(0, -stops.length).map(start => {
+  const rows = await Promise.all(starts.slice(0, starts.length - stops.length).map(async (start, i) => {
     const [from, to] = [start.at - 100, endOf(start) + 400]
     const sound = soundAt(from, to), text = seen(caption, 0.5, from, to), open = seen(mouth, 0.01, from, to)
+    const wav = await start.wav
+    const rate = wav.readUInt32LE(24)
+    const loud = []
+    for (let at = 44; at < wav.length; at += 2) if (Math.abs(wav.readInt16LE(at)) > 104) loud.push((at - 44) / 2 / rate * 1000)
     return {
+      // How long the page took to get ready, and how the voice compares with its audio file.
+      first: firsts.has(i), readyMs: start.at - begins[start.utteranceId], voiceLateMs: sound[0] - start.at - loud[0],
+      lengthMs: sound.at(-1) - sound[0], plannedMs: loud.at(-1) - loud[0],
       text: start.caption, captionMs: text[0] - start.at, voiceMs: sound[0] - start.at, mouthMs: open[0] - start.at,
       voiceMinusCaptionMs: sound[0] - text[0], mouthMinusVoiceMs: open[0] - sound[0],
       captionEndMinusVoiceEndMs: text.at(-1) - sound.at(-1), mouthEndMinusVoiceEndMs: open.at(-1) - sound.at(-1),
       ...lag(from - 200, to)
     }
-  })
+  }))
   const stopped = stops.map((at, i) => {
     const to = starts[starts.length - stops.length + i + 1]?.at ?? at + 1500
     const last = list => list.at(-1) - at
@@ -310,8 +341,9 @@ async function measure(file, page, spoken, stops) {
   const gaps = frames.slice(1).map((at, i) => at - frames[i])
   return {
     frames: frames.length, frameGapMs: spread(gaps), audioBlockGapMs: spread(blocks.slice(1).map((at, i) => at - blocks[i])),
-    voiceMinusCaptionMs: spread(rows.map(row => row.voiceMinusCaptionMs)), mouthLagMs: spread(rows.map(row => row.mouthLagMs)),
-    mouthMinusVoiceMs: spread(rows.map(row => row.mouthMinusVoiceMs)),
+    ...Object.fromEntries(['readyMs', 'voiceLateMs', 'voiceMinusCaptionMs', 'mouthLagMs', 'mouthMinusVoiceMs'].map(name =>
+      [name, Object.fromEntries([true, false].filter(first => rows.some(row => row.first === first)).map(first =>
+        [first ? 'first' : 'later', spread(rows.filter(row => row.first === first).map(row => row[name]))]))])),
     rows, stopped
   }
 }

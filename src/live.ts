@@ -10,8 +10,6 @@ import { Speech, type Failed, type Refusal as Refused, type Synthesize } from '.
 /** What became of the voice of a reply: its audio is ready, it could not be made, or it was not taken. */
 export type Voiced = 'ready' | 'cancelled' | Failed['reason'] | Refused
 
-/** The outputs load the audio in this time. Later than that they start late. */
-const leadMs = 300
 const frameMs = 1000 / 60
 /** The control pages whose stops are remembered. The one that was not heard from for longest is forgotten. */
 const maxPages = 1024
@@ -40,7 +38,11 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
     return (await voice).synthesize(text, signal)
   }
   // Every start, end and cancellation of the session begins here.
-  const speech = new Speech({ sessionId, now, synthesize, leadMs, ...timeoutMs && { timeoutMs } })
+  const speech = new Speech({
+    sessionId, now, synthesize, ...timeoutMs && { timeoutMs },
+    begin: ({ utteranceId, epoch }, notBeforeMs) =>
+      live.begin({ sessionId, epoch, utteranceId, audioId: utteranceId }, notBeforeMs)
+  })
   const lines = new Map<string, { text: string, settle: (voiced: Voiced) => void }>()
   speech.attach({
     event(event) {

@@ -41,7 +41,7 @@ function release(old: Player | undefined) {
 function connect() {
   const events = new EventSource('/events')
   // The output page has more to do with these. See output.ts.
-  for (const name of ['client', 'outputs', 'speech', 'reserve', 'voice', 'number']) events.addEventListener(name, event => {
+  for (const name of ['client', 'outputs', 'speech', 'reserve', 'begin', 'voice', 'number']) events.addEventListener(name, event => {
     if (name === 'speech') speechFirst()
     window.dispatchEvent(new CustomEvent(name, { detail: JSON.parse(event.data) }))
   })

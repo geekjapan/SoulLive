@@ -1,24 +1,22 @@
-import type { Played, Refusal, Voice } from './receiver.js'
+import type { Playing, Voice } from './receiver.js'
 import { leaseMs, type Ability } from './turn.js'
 
-/**
- * The voice may run this far behind the mouth and the caption. Beyond it the start is skipped.
- * Viewers notice late sound from about 125 ms (ITU-R BT.1359).
- */
-export const slackMs = 120
+/** The service learns the start of a voice this long before it, so that the captions and the mouth can start with it. */
+export const aheadMs = 150
 /** Cutting a wave at once clicks. */
 const fadeMs = 5
 
-/** Permission to sound: for utterances from sinceMs on, on the session's clock, and until untilMs, on the page's. */
-export interface Lease { sinceMs: number, untilMs: number }
+interface Sounding { source: AudioBufferSourceNode, gain: GainNode, gate: AudioWorkletNode }
 
 /** The page's only way to the speakers. It is silent without a lease, and the audio thread itself ends each one. */
 export class PageVoice implements Voice<AudioBuffer> {
   #context = new AudioContext()
   #gates = this.#context.audioWorklet.addModule('/obs/gate.js').then(() => true)
   #loaded = false
-  #playing: { source: AudioBufferSourceNode, gain: GainNode, gate: AudioWorkletNode } | undefined
-  #lease: Lease | undefined
+  /** The one that is heard, and the next one when it is already due. */
+  #playing = new Set<Sounding>()
+  /** Until when the page may sound, on its own clock. */
+  #untilMs = 0
   #lapse: NodeJS.Timeout | undefined
   /** When the last sound has left the device, on the audio clock, which stands still when the process does. */
   #quietAt = 0
@@ -27,7 +25,7 @@ export class PageVoice implements Voice<AudioBuffer> {
     this.#gates.then(() => { this.#loaded = true }, error => console.error('音声の出口を用意できません。', error))
     this.#context.onstatechange = () => {
       // Whatever a stopped device still holds must not be heard when it returns.
-      if (this.#context.state !== 'running') this.#playing?.gate.disconnect()
+      if (this.#context.state !== 'running') for (const { gate } of this.#playing) gate.disconnect()
     }
   }
 
@@ -36,24 +34,29 @@ export class PageVoice implements Voice<AudioBuffer> {
   }
   /** 0 when nothing is heard any more and nothing will be without a new lease. Otherwise how long to wait. */
   get soundingMs() {
-    return this.#lease || this.#playing ? Infinity : Math.max(0, (this.#quietAt - this.#context.currentTime) * 1000)
+    return this.#untilMs || this.#playing.size ? Infinity : Math.max(0, (this.#quietAt - this.#context.currentTime) * 1000)
   }
 
-  /** Replaces the lease. One that has run out does not go on: what it played stays cut. */
-  hold(lease: Lease | undefined) {
+  /** Some browsers do not tell how late the device is. */
+  get #latencyMs() {
+    return (this.#context.outputLatency || this.#context.baseLatency || 0) * 1000
+  }
+
+  /** Replaces the permission. One that has run out does not go on: what it played stays cut. */
+  hold(untilMs = 0) {
     clearTimeout(this.#lapse)
     const now = performance.now()
-    const lapsed = this.#lease && now >= this.#lease.untilMs
-    this.#lease = lease && now < lease.untilMs ? lease : undefined
-    if (!this.#lease || lapsed) this.stop()
-    if (!this.#lease) return
-    this.#playing?.gate.port.postMessage(this.#until())
-    this.#lapse = setTimeout(() => this.hold(undefined), this.#lease.untilMs - now)
+    const lapsed = now >= this.#untilMs
+    this.#untilMs = now < untilMs ? untilMs : 0
+    if (!this.#untilMs || lapsed) for (const one of this.#playing) this.#stop(one)
+    if (!this.#untilMs) return
+    for (const { gate } of this.#playing) gate.port.postMessage(this.#until())
+    this.#lapse = setTimeout(() => this.hold(), this.#untilMs - now)
   }
 
-  // Sound that leaves the audio thread now is heard after the output latency.
+  // Sound that leaves the audio thread now is heard after the latency.
   #until() {
-    const leftMs = this.#lease!.untilMs - performance.now() - this.#context.outputLatency * 1000
+    const leftMs = this.#untilMs - performance.now() - this.#latencyMs
     return { audio: this.#context.currentTime + leftMs / 1000, wall: Date.now() + leftMs }
   }
 
@@ -66,40 +69,35 @@ export class PageVoice implements Voice<AudioBuffer> {
     return this.#context.decodeAudioData(data)
   }
 
-  play(sound: AudioBuffer, atMs: number, startedAtMs: number): Played | Refusal {
-    this.stop()
+  play(sound: AudioBuffer, earliestMs: number): Playing | undefined {
     const context = this.#context
     if (this.ability === 'blocked') {
-      // Nothing is queued: a page that may sound later begins with the next utterance.
       this.wake()
-      return 'blocked'
+      return
     }
-    if (!this.#lease || performance.now() >= this.#lease.untilMs || startedAtMs < this.#lease.sinceMs) return 'elsewhere'
-    // getOutputTimestamp would be shorter, but Firefox leaves the output latency out of it.
-    const due = context.currentTime + (atMs - performance.now()) / 1000 - context.outputLatency
-    const start = Math.max(due, context.currentTime)
-    const lateMs = (start - due) * 1000
-    const skippedMs = Math.max(0, lateMs - slackMs)
-    if (skippedMs >= sound.duration * 1000) return 'late'
+    const now = performance.now()
+    if (now >= this.#untilMs) return
+    const latencyMs = this.#latencyMs
+    const atMs = Math.max(now + latencyMs + aheadMs, earliestMs)
     const source = new AudioBufferSourceNode(context, { buffer: sound })
     const gain = new GainNode(context)
     const gate = new AudioWorkletNode(context, 'gate', { processorOptions: this.#until() })
-    if (skippedMs) gain.gain.setValueAtTime(0, start).linearRampToValueAtTime(1, start + fadeMs / 1000)
     source.connect(gain).connect(gate).connect(context.destination)
-    source.start(start, skippedMs / 1000)
-    this.#playing = { source, gain, gate }
+    source.start(context.currentTime + (atMs - now - latencyMs) / 1000)
+    const one = { source, gain, gate }
+    this.#playing.add(one)
     source.onended = () => {
       gate.port.postMessage(null)
       gate.disconnect()
-      if (this.#playing?.source === source) this.#quiet()
+      this.#quiet(one)
     }
-    return { lagMs: lateMs - skippedMs, skippedMs }
+    return { atMs, stop: () => this.#stop(one) }
   }
 
-  stop() {
-    if (!this.#playing) return
-    const { source, gain: { gain } } = this.#playing
-    this.#quiet()
+  #stop(one: Sounding) {
+    if (!this.#playing.has(one)) return
+    const { source, gain: { gain } } = one
+    this.#quiet(one)
     const now = this.#context.currentTime
     gain.cancelScheduledValues(now)
     gain.setValueAtTime(gain.value, now).linearRampToValueAtTime(0, now + fadeMs / 1000)
@@ -112,8 +110,8 @@ export class PageVoice implements Voice<AudioBuffer> {
    */
   finish() {
     // The other way to stop only reaches the audio thread when this script has ended.
-    this.#playing?.gate.port.postMessage(null)
-    this.hold(undefined)
+    for (const { gate } of this.#playing) gate.port.postMessage(null)
+    this.hold()
     let left = this.soundingMs, last = performance.now()
     if (left > leaseMs) return false
     while (left > 0) {
@@ -126,9 +124,9 @@ export class PageVoice implements Voice<AudioBuffer> {
     return true
   }
 
-  /** Nothing plays from now on. What the device still holds runs out first. The latency is an estimate, so it counts twice. */
-  #quiet() {
-    this.#playing = undefined
-    this.#quietAt = this.#context.currentTime + fadeMs / 1000 + this.#context.outputLatency * 2 + 0.02
+  /** This one does not play from now on. What the device still holds runs out first. The latency is an estimate, so it counts twice. */
+  #quiet(one: Sounding) {
+    if (!this.#playing.delete(one)) return
+    this.#quietAt = this.#context.currentTime + (fadeMs + this.#latencyMs * 2 + 20) / 1000
   }
 }

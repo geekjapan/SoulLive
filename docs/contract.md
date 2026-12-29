@@ -90,9 +90,10 @@ Iki は [src/model/iki-integration.md](../src/model/iki-integration.md) の部�
 | 経路 | 操作 | 出力 |
 | --- | --- | --- |
 | GET / | 選択・操作・プレビュー | 透明な描画面のみ |
-| GET /events | SSE で直近の Snapshot 全体、以後は変更ごと。`speech` と `outputs` イベント | `client`、Snapshot、`speech`、`reserve`、`voice`（担当が変わった合図）、`number`（番号を表示する合図）イベント |
+| GET /events | SSE で直近の Snapshot 全体、以後は変更ごと。`speech` と `outputs` イベント | `client`、Snapshot、`speech`、`reserve`、`begin`、`voice`（担当が変わった合図）、`number`（番号を表示する合図）イベント |
 | GET /report?client=…&session=…&model=…&attempt=…&result=shown\|failed | 404 | 204。上記の「出力からの報告」 |
-| GET /voice?client=…&session=…&count=…&sound=on\|off&state=ready\|blocked\|hidden | 404 | 許可があれば `{sinceMs}`、なければ `{}`。上記の「音声の担当」 |
+| GET /voice?client=…&session=…&count=…&sound=on\|off&state=ready\|blocked\|hidden | 404 | `{granted}`。声を出してよければ true。下記の「音声の担当」 |
+| GET /began?client=…&session=…&utterance=…&at=…\|missed=failed\|late | 404 | 頼まれた発話が聞こえ始めるセッション時計の時刻か、鳴らせない理由。受けたら 204、もう待っていなければ 409 |
 | GET /audio/{audioId} | 404 | 予約済みか再生中の発話の WAV。終了と取消の後は 404 |
 | GET /model/{id} | 確定済みの現在のバイナリだけ | 同じ |
 | GET /output-url | 出力 URL | 404 |
@@ -135,7 +136,10 @@ Iki は [src/model/iki-integration.md](../src/model/iki-integration.md) の部�
 start、end、cancelAll を出すのは `Speech` だけです。`publishSpeech` がその順に seq を付け、画面と会話へ渡します。停止の要求も `Speech.cancelAll` を通ります。
 
 - 返答は1件ずつ合成し、できた順ではなく受け付けた順に鳴らします。声の前の無音は 30 ms を残して除きます。start の caption は全文で、audioId は utteranceId と同じです。
-- 合成が終わると開始時刻を 300 ms 以上先に決め、出力側だけに `reserve` イベント `{sessionId, epoch, utteranceId, audioId}` を送ります。同時に `GET /audio/{audioId}` が読めるようになります。後から接続した出力には、過去の予約を送りません。
+- 合成が終わると、出力側だけに `reserve` イベント `{sessionId, epoch, utteranceId, audioId}` を送ります。同時に `GET /audio/{audioId}` が読めるようになります。後から接続した出力には、過去の予約を送りません。
+- 声、字幕、口は同じ時刻に始めます。サービスは担当の画面だけに `begin` イベント `{…, notBeforeMs, untilMs}` を送ります。画面は音声の読み取りと再生の準備を終えてから、先頭の音が聞こえる時刻を `GET /began` で答えます。サービスはその時刻を start の atMs にします。準備にかかる時間は決め打ちしないので、時間がかかっても声の先頭は欠けず、字幕と口だけが先に始まることもありません。
+- 次の発話は、前の発話が終わる 500 ms 前に頼みます。前の発話が終わる時刻より前には始めません。
+- 担当がないか応答できる状態でなければ、待たずに始めます。3 秒以内に準備できない、音声を読み取れない、担当が変わった、接続が切れた場合は、その発話を声なしで始めます。`outputs` の voice.missed で理由を操作画面に伝え、次に鳴れば消します。待つのをやめた後に届いた答えは 409 で断り、画面はその声を止めます。
 - `/talk`、`/hear`、`/say` の応答は予約まで待ちます。voice は ready、開始前の失敗を示す failed・timeout、cancelled、受け付けられない場合の full などです。
 - 開始前に失敗した発話は、その1件だけを順番待ちと会話の履歴から外します。epoch は変えず、前後の発話は続けます。イベントは出しません。
 - 口は約 60 Hz で `perform` に渡します。値は声の音量から決め、モデルの実軸に直します。発話中は手動固定より優先し、終わると手動固定の値に戻ります。
@@ -157,7 +161,7 @@ start、end、cancelAll を出すのは `Speech` だけです。`publishSpeech` 
 - まだ無音と確認できない担当は、許可を伝える前に `.runtime/voice-holder` へ記録します。中身は、購読の ID と番号、最後に使った番号、PC の起動の識別子です。記録できない間は担当も許可も変えず、理由を操作画面に出します。
 - サービスを起動し直すと、記録に残る担当を「前回の起動」の出力として引き継ぎ、同じ規則で待ちます。前の画面が動いていれば、自動で再接続して無音を伝えます。
 - 記録が消えるのは、無音が伝わった時と、PC が再起動した時だけです。Ctrl+C などで終了するときは、出力を無音にしてから終えるので、担当は残りません。Linux では起動の識別子の違い、ほかの OS では稼働時間が短くなったことで再起動と判断します。どちらでも判断できなければ待ち続けます。
-- 許可を得た時刻より前に始まった発話は、その画面では鳴らしません。切替、再接続、消音の後に過去の発話が鳴ることもありません。
+- 画面が鳴らすのは、担当の間に `begin` で頼まれた発話だけです。切替、再接続、消音の後に過去の発話が鳴ることもありません。
 - 要求には画面ごとの通し番号があります。遅れて届いた古い要求は無視します。
 - `outputs` イベントの pages に出力の一覧、voice に担当の番号と状態が入ります。状態は none、waiting（前の出力の無音か、選んだ出力の応答を待っている）、ready、blocked（ブラウザーが再生を止めている）、hidden（番組に出ていない）、lost（応答なし）です。holder は無音と確認できず、全員が待っている出力です。unsaved は、担当を記録できず変更を見送ったことを表します。
 

@@ -136,6 +136,7 @@ const voiceStates: Record<VoiceState, string> = {
   hidden: '配信画面が表示されていないため、音声を出しません。',
   lost: '出力先と通信できません。その画面を確認するか、別の出力先を選んでください。'
 }
+const missed = { failed: '音声を読み取れません。', late: '出力先の準備が間に合いませんでした。' }
 const voiceRefused = '音声の出力先の状態が変わったため、操作を取り消しました。今の一覧と案内を見て、もう一度選んでください。'
 document.querySelector<HTMLButtonElement>('#show-number')!.onclick = async () => {
   try {
@@ -166,12 +167,13 @@ function showVoice() {
   voiceOutput.value = String(voice.output ?? '')
   voiceOutput.disabled = !key
   const { holder } = voice
-  document.querySelector('#voice-status')!.textContent = voice.unsaved ? unsaved + '直ると自動で続けます。' :
+  const note = voice.missed ? '直前の発話は音声を出せませんでした。' + missed[voice.missed] + '字幕と口は続けています。' : ''
+  document.querySelector('#voice-status')!.textContent = note + (voice.unsaved ? unsaved + '直ると自動で続けます。' :
     holder === null ? voiceStates[voice.state] :
     `音声を保留しています。出力 ${holder} の音声が止まったと確認できるまで、どの画面からも音声を出しません。` +
       '映像、字幕、手動操作は続きます。保留中の発話が後から鳴ることはありません。' +
       `タブ名「SoulLive 出力 ${holder}」の画面を応答させるか閉じてください。止まったと確認できれば自動で再開します。` +
-      'それでも再開しないときは、PC を再起動してから SoulLive を起動してください。'
+      'それでも再開しないときは、PC を再起動してから SoulLive を起動してください。')
 }
 
 function showMouth() {

@@ -8,8 +8,6 @@ export const guardMs = 500
 /** Whether the page could sound: blocked by its browser's autoplay rule, or not on air. */
 export type Ability = 'ready' | 'blocked' | 'hidden'
 
-interface Permission { id: string, sinceMs: number }
-
 /**
  * Which output may sound. The operator selects one, and nobody does so by opening a page. This is the only place that
  * decides when another page gets the voice: once the last one said that it is silent, or when there was none. The record
@@ -24,7 +22,8 @@ export class Turn {
   #ability: Ability = 'ready'
   /** When the selected page was last heard, or selected. */
   #heardAtMs = 0
-  #lease: Permission | undefined
+  /** Who may sound, or could not yet be shown to be silent. */
+  #holder: string | undefined
   #unkept = false
   /** The last request of each page. A delayed older one must not end a permission that a newer one was given. */
   #counts = new Map<string, number>()
@@ -36,19 +35,18 @@ export class Turn {
   constructor(now: () => number, keep: (id: string | undefined) => boolean = () => true, previous?: string) {
     this.#now = now
     this.#keep = keep
-    if (previous) this.#lease = { id: previous, sinceMs: 0 }
+    this.#holder = previous
   }
 
   get selected() { return this.#selected }
-  /** Who may sound, or could not yet be shown to be silent. */
-  get holder() { return this.#lease?.id }
+  get holder() { return this.#holder }
   /** The last change of the holder did not happen, because it could not be written down. */
   get unkept() { return this.#unkept }
 
   /** Changes the holder only once that is written down, so that not even a crash loses who may sound. */
-  #hand(lease?: Permission) {
-    this.#unkept = lease?.id !== this.#lease?.id && !this.#keep(lease?.id)
-    if (!this.#unkept) this.#lease = lease
+  #hand(id?: string) {
+    this.#unkept = id !== this.#holder && !this.#keep(id)
+    if (!this.#unkept) this.#holder = id
     return !this.#unkept
   }
 
@@ -62,31 +60,29 @@ export class Turn {
 
   /**
    * An output asks for the voice. count increases by one per request of this output. sounding is false only if it is
-   * silent and stays so until this is answered. Returns when its permission began. Only utterances that start later are
-   * its own. What could not be written down has not happened, and the next request tries it again.
+   * silent and stays so until this is answered. Returns whether it may sound for leaseMs. What could not be written down
+   * has not happened, and the next request tries it again.
    */
-  ask(id: string, count: number, sounding: boolean, ability: Ability): { sinceMs: number } | undefined {
-    if (count <= (this.#counts.get(id) ?? 0)) return
+  ask(id: string, count: number, sounding: boolean, ability: Ability): boolean {
+    if (count <= (this.#counts.get(id) ?? 0)) return false
     this.#counts.set(id, count)
     const now = this.#now()
-    const held = this.#lease?.id === id
+    const held = this.#holder === id
     if (id === this.#selected) {
       this.#heardAtMs = now
       this.#ability = ability
-      if (ability === 'ready' && (held || !this.#lease)) {
-        const sinceMs = held && sounding ? this.#lease!.sinceMs : now
-        return this.#hand({ id, sinceMs }) ? { sinceMs } : undefined
-      }
+      if (ability === 'ready' && (held || !this.#holder)) return this.#hand(id)
     }
     if (held && !sounding) this.#hand()
+    return false
   }
 
   /** What the operator is told. */
   get state(): VoiceState {
     if (!this.#selected) return 'none'
-    if (this.holder && this.holder !== this.#selected) return 'waiting'
+    if (this.#holder && this.#holder !== this.#selected) return 'waiting'
     if (this.#now() > this.#heardAtMs + leaseMs + guardMs) return 'lost'
     if (this.#ability !== 'ready') return this.#ability
-    return this.holder ? 'ready' : 'waiting'
+    return this.#holder ? 'ready' : 'waiting'
   }
 }

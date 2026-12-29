@@ -2,10 +2,10 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { once } from 'node:events'
-import { setTimeout } from 'node:timers/promises'
+import { setTimeout as sleep } from 'node:timers/promises'
 import {
   acceptsSpeech, defaultScene, maxBytes, parts, receiveSpeech, resolvePart, sceneLimits, syncSpeech,
-  type Format, type Inputs, type Model, type ModelId, type OutputStatus, type Pose, type Reserved, type Snapshot,
+  type Begin, type Format, type Inputs, type Missed, type Model, type ModelId, type OutputStatus, type Pose, type Reserved, type Snapshot,
   type SpeechEvent, type SpeechPacket, type SpeechState, type Values
 } from './contract.js'
 import { inspectModel } from './model/inspect.js'
@@ -36,6 +36,11 @@ const reportUrl =
   /^\/report\?client=([0-9a-f-]{36})&session=([0-9a-f-]{36})&model=(sha256:[0-9a-f]{64})&attempt=(\d{1,15})&result=(shown|failed)$/
 const voiceUrl =
   /^\/voice\?client=([0-9a-f-]{36})&session=([0-9a-f-]{36})&count=(\d{1,15})&sound=(on|off)&state=(ready|blocked|hidden)$/
+/** What the output with the voice did with an utterance: when it is heard, on the session's clock, or why not. */
+const beganUrl = /^\/began\?client=([0-9a-f-]{36})&session=([0-9a-f-]{36})&utterance=([\w-]{1,64})&(?:at=(\d{1,12}(?:\.\d+)?)|missed=(failed|late))$/
+/** An output has this long to get an utterance ready. The answer may take answerMs more. */
+const beginMs = 3000
+const answerMs = 500
 /** What the operator reads in a list of outputs. */
 function browserName(agent = '') {
   return agent.match(/\b(OBS|Firefox|Edg|Chrome|Safari)\//)?.[1]?.replace('Edg', 'Edge') ?? 'ブラウザー'
@@ -129,7 +134,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
       voice: {
         output: turn.selected ? pages.get(turn.selected)!.number : null, state: turn.state,
         holder: turn.holder && (turn.holder !== turn.selected || turn.state === 'lost') ? pages.get(turn.holder)!.number : null,
-        unsaved: turn.unkept
+        unsaved: turn.unkept, missed
       }
     }
   }
@@ -159,11 +164,43 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
   const watch = setInterval(() => { if (JSON.stringify(outputStatus()) !== told) reportOutputs() }, 250)
   watch.unref()
 
+  /** The utterance that an output was asked to begin. */
+  let asked: { id: string, utteranceId: string, settle: (answer: { atMs?: number, missed?: Missed }) => void } | undefined
+  let missed: Missed | null = null
+  /**
+   * Resolves with the time at which the utterance is heard, or with nothing when no output is ready or its audio does not
+   * get ready in time. The voice comes first: what is seen starts with it.
+   */
+  function begin(next: Reserved, notBeforeMs = 0) {
+    return new Promise<number | undefined>(resolve => {
+      asked?.settle({})
+      const { selected } = turn
+      const client = turn.state === 'ready' && [...clients].find(([, { id }]) => id === selected)?.[0]
+      if (!client || next.epoch !== speech.epoch) return resolve(undefined)
+      const untilMs = Math.max(now(), notBeforeMs) + beginMs
+      const timer = setTimeout(() => mine.settle({ missed: 'late' }), untilMs + answerMs - now())
+      const mine = asked = {
+        id: selected!, utteranceId: next.utteranceId,
+        settle({ atMs, missed: reason }: { atMs?: number, missed?: Missed }) {
+          clearTimeout(timer)
+          if (asked === mine) asked = undefined
+          missed = reason ?? null
+          resolve(atMs)
+          reportOutputs()
+        }
+      }
+      const event: Begin = { ...next, notBeforeMs, untilMs }
+      send(client, event, 'begin')
+    })
+  }
+
   /** The operator selects the only output that may sound, by its number. null silences all. */
   function selectVoice(number: unknown) {
     const page = outputStatus().pages.find(known => known.number === number)
     if (number !== null && !page) throw new Refusal(409)
     turn.select([...pages].find(([, about]) => about.number === page?.number)?.[0])
+    asked?.settle({})
+    missed = null
     askAll()
     reportOutputs()
   }
@@ -255,7 +292,10 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
       }
       utterances.add(event.utteranceId)
     }
-    if (event.kind === 'cancelAll') utterances.clear()
+    if (event.kind === 'cancelAll') {
+      utterances.clear()
+      asked?.settle({})
+    }
     const packet = issue(event)
     packets.push(packet)
     state.speech = { epoch: speech.epoch, seq: speech.seq }
@@ -381,11 +421,20 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
         // An output says under the id of its own subscription whether it shows the load it was given, and asks whether
         // it may sound. This never changes the Snapshot, and it is refused when another page's script sends it.
         const report = control ? null : url.match(reportUrl)
-        const asked = control ? null : url.match(voiceUrl)
+        const voice = control ? null : url.match(voiceUrl)
+        const began = control ? null : url.match(beganUrl)
         const site = req.headers['sec-fetch-site']
-        if ((report || asked) && site && site !== 'same-origin') return fail(403)
-        if (asked) {
-          const [, id, session, count, sound, ability] = asked
+        if ((report || voice || began) && site && site !== 'same-origin') return fail(403)
+        if (began) {
+          const [, id, session, utteranceId, atMs, missed] = began
+          // Refused, the output stops what it has begun, because the others went on without it.
+          if (session !== state.sessionId || id !== asked?.id || utteranceId !== asked?.utteranceId) return fail(409)
+          asked!.settle(missed ? { missed: missed as Missed } : { atMs: Number(atMs) })
+          res.writeHead(204).end()
+          return
+        }
+        if (voice) {
+          const [, id, session, count, sound, ability] = voice
           if (!pages.has(id!)) return fail(404)
           if (session !== state.sessionId) return fail(409)
           // A page that is closing says so after its subscription has ended. It gets no permission.
@@ -394,7 +443,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
           const granted = turn.ask(id!, Number(count), sound === 'on', online ? ability as Ability : 'hidden')
           // The page that waits for this one need not wait for its own next request.
           if (holder === id && turn.holder !== id) askAll()
-          res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(granted ?? {}))
+          res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ granted }))
           return
         }
         if (report) {
@@ -435,6 +484,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
           reportOutputs()
           res.on('close', () => {
             if (!clients.delete(res)) return
+            if (asked?.id === id) asked.settle({ missed: 'late' })
             if (!control) reportOutputs()
           })
           return
@@ -500,6 +550,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
       onSpeech,
       /** Announces audio to the outputs. serveAudio says what they may read: nothing that has ended or was cancelled. */
       reserve,
+      begin,
       serveAudio: (read: typeof audioOf) => { audioOf = read },
       /**
        * Answers POST on the control side only. limit is the size of the body in bytes. What run returns is sent as
@@ -514,7 +565,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
       async silence(ms = 1500) {
         turn.select(undefined)
         askAll()
-        for (const until = now() + ms; turn.holder && now() < until;) await setTimeout(20)
+        for (const until = now() + ms; turn.holder && now() < until;) await sleep(20)
         return !turn.holder
       },
       close() {

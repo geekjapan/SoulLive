@@ -81,6 +81,8 @@ const stopMs = 200
  * wall clock by its starts, which differ by up to 20 ms, and a stopped process leaves up to 50 ms of its device unfilled.
  */
 const earlyMs = 100
+/** How far a voice may be from its caption. By ITU-R BT.1359 a voice that is 125 ms late is noticed. */
+const lateMs = 120
 /** Sound that two pages let out at once. The recording cannot show it when they share a sink, so the pages tell. */
 let sharedMs = 0
 async function together(...pair) {
@@ -159,12 +161,18 @@ try {
     mouth = 0
   }
 
+  /** Notes when the page itself saw this begin, which places the recording on the wall clock. */
+  async function place(page, one) {
+    one.seenAt = await page.evaluate(from => probe.sounds.find(([at]) => at > from)?.[0], one.at - 200)
+  }
+
   let one
   /** Says something long and returns once the page really sounds, however late it begins. The rows tell how late. */
   async function sounds(page, name, track) {
     const before = await page.evaluate(() => probe.sounds.length)
     one = await say(name, track, 9000)
     await until(page, before => probe.sounds.length > before, before)
+    await place(page, one)
   }
   if (part === 'switch') {
     assert.deepEqual(await desk.locator('#voice-output option').allInnerTexts(),
@@ -184,7 +192,9 @@ try {
     await speak('再生が許可されていない', null)
     await quiet.mouse.click(5, 5)
     await reaches('ready')
-    await speak('許可された後', 2)
+    one = await say('許可された後', 2)
+    await one.finish()
+    await place(quiet, one)
     await quiet.close()
     for (const page of pages) await page.mouse.click(5, 5)
     note('自動再生の許可')
@@ -375,6 +385,7 @@ try {
     // Nothing passes any more, and the page still runs. It stops by itself, but nobody can see that.
     one = await say('通信だけが途絶える', 0, 7000)
     await sleep(700)
+    await place(a1, one)
     link.cut = true
     one.cutAt = wall()
     await select(3)
@@ -484,9 +495,9 @@ try {
 
 const wav = await readFile(folder + '/outputs.wav')
 const tracks = [0, 1, 2].map(channel => runs(wav, channel, 3, said.map(one => one.frequency)))
-// The recording's own time against the wall clock, from the starts of what was heard.
+// The recording's own time against the wall clock, from the starts that a page saw as well.
 const first = said.map((one, i) => ({ one, run: one.track === null ? undefined : tracks[one.track].find(run => run.tone === i) }))
-const offsets = first.filter(({ run }) => run).map(({ one, run }) => run.from - one.at).sort((a, b) => a - b)
+const offsets = first.filter(({ one, run }) => run && one.seenAt).map(({ one, run }) => run.from - one.seenAt).sort((a, b) => a - b)
 const offset = offsets[offsets.length >> 1]
 // A stopped browser lets out what it had mixed when it goes on. That is no second playback, because it is the rest of
 // the same sound and nobody else may sound yet. It is told apart here to be reported, and it counts for the overlap.
@@ -525,8 +536,9 @@ try {
   if (failure) throw failure
   assert.equal(overlapMs, 0)
   assert.equal(sharedMs, 0)
-  for (const { name, expected, channels, lengthMs, plannedMs, soundAfterCutMs, withinMs, leftMs } of rows) {
+  for (const { name, expected, channels, startMs, lengthMs, plannedMs, soundAfterCutMs, withinMs, leftMs } of rows) {
     assert.deepEqual(channels, expected === null ? [] : [expected], name)
+    if (expected !== null) assert(Math.abs(startMs) < lateMs, `${name}: ${startMs}`)
     if (expected !== null && soundAfterCutMs === undefined) assert(Math.abs(lengthMs - plannedMs) < 15, `${name}: ${lengthMs}`)
     if (soundAfterCutMs !== undefined) {
       assert(soundAfterCutMs > -earlyMs && soundAfterCutMs < withinMs && withinMs < leftMs, `${name}: ${soundAfterCutMs}`)

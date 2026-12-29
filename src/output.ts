@@ -1,4 +1,4 @@
-import type { Reserved, Snapshot, SpeechPacket } from './contract.js'
+import type { Begin, Reserved, Snapshot, SpeechPacket } from './contract.js'
 import { openOutput } from './obs/page.js'
 
 // Only the output page loads this. view.ts has the one subscription and passes on what arrives.
@@ -12,14 +12,16 @@ const { receiver, askVoice } = openOutput({
     return response.arrayBuffer()
   },
   async ask({ count, sound, ability }, signal) {
-    if (!sessionId) return {}
+    if (!sessionId) return false
     const response = await fetch(`/voice?client=${client}&session=${sessionId}&count=${count}&sound=${sound}&state=${ability}`,
       { signal, keepalive: true })
     // keepalive lets the last request of a closing page arrive. A page the service does not know has no permission.
-    return response.ok ? response.json() : {}
+    return response.ok && (await response.json()).granted
   },
-  notify(notice) {
-    if (notice.kind === 'silent' && notice.reason !== 'elsewhere') console.warn('この発話の音声を出せませんでした。', notice.reason)
+  began: ({ utteranceId, ...answer }) => {
+    const said = 'atMs' in answer ? 'at=' + answer.atMs.toFixed(3) : 'missed=' + answer.missed
+    // Whoever cannot answer is not waited for either.
+    return fetch(`/began?client=${client}&session=${sessionId}&utterance=${utteranceId}&${said}`).then(({ ok }) => ok, () => false)
   }
 })
 const on = <T>(name: string, run: (detail: T) => void) =>
@@ -47,5 +49,6 @@ on<Snapshot>('snapshot', snapshot => {
 })
 on<SpeechPacket>('speech', packet => receiver.receive(packet))
 on<Reserved>('reserve', reserved => receiver.reserve(reserved))
+on<Begin>('begin', begin => void receiver.begin(begin))
 on('voice', () => void askVoice())
 on('disconnect', () => receiver.disconnect())

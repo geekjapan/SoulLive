@@ -1,4 +1,4 @@
-import type { Reserved, SpeechEvent } from '../contract.js'
+import type { Begin, Missed, Reserved, SpeechEvent } from '../contract.js'
 
 /** The part of a Snapshot that places speech: the session, its clock when this was sent, and what was issued. */
 export interface Session {
@@ -19,18 +19,22 @@ export type Packet = { sessionId: string, seq: number } & (
   | Exclude<SpeechEvent, Start>
   | Start & { audioId?: string, caption?: string, captions?: readonly Caption[] }
 )
-/** blocked: the browser does not let the page sound. elsewhere: this page has no voice for it. late: nothing is left. */
-export type Refusal = 'blocked' | 'elsewhere' | 'late'
-export interface Played { lagMs: number, skippedMs: number }
-/** Sounds at most one thing at a time. */
-export interface Voice<Sound> {
-  decode(data: ArrayBuffer): Promise<Sound>
-  /** atMs is when it should be heard, on the clock of `now`. startedAtMs is the same on the session's clock. */
-  play(sound: Sound, atMs: number, startedAtMs: number): Played | Refusal
+export interface Playing {
+  /** When its first sample is heard, on the clock of `now`. */
+  atMs: number
   stop(): void
 }
+/** The way to the speakers. */
+export interface Voice<Sound> {
+  decode(data: ArrayBuffer): Promise<Sound>
+  /**
+   * Plays all of the sound as soon as the device can, but not before earliestMs, on the clock of `now`. Returns nothing
+   * while the page may not sound.
+   */
+  play(sound: Sound, earliestMs: number): Playing | undefined
+}
 
-export type Notice = Id & ({ kind: 'playing' } & Played | { kind: 'silent', reason: Refusal | 'failed' })
+export type Began = Id & ({ atMs: number } | { missed: Missed })
 
 export interface Options<Sound> {
   voice: Voice<Sound>
@@ -39,21 +43,23 @@ export interface Options<Sound> {
   load: (audioId: string, signal: AbortSignal) => Promise<ArrayBuffer>
   /** The page's monotonic clock in milliseconds. */
   now: () => number
-  notify?: (notice: Notice) => void
+  /** Answers a `begin`, with the time on the session's clock. Resolves with false when the others go on without the voice. */
+  began: (answer: Began) => Promise<boolean>
 }
 
 interface Loading<Sound> { control: AbortController, sound: Promise<Sound> }
 /** offsetMs stays what it was at the start, so a better estimate does not shorten the end. */
 interface Utterance extends Id {
-  loading?: { control: AbortController }
   timers: NodeJS.Timeout[]
   offsetMs: number
-  lagMs: number
 }
+/** The permission to sound may still be on its way when the page is asked to begin. */
+const retryMs = 20
 
 /**
- * Plays and captions what one output page is told, on the session's clock. Only an utterance that starts while the
- * page is connected and shown is taken. Losing either drops it, and nothing brings it back.
+ * Plays and captions what one output page is told, on the session's clock. The voice comes first: this page says when it
+ * is heard, and the service starts the captions of all pages and the mouth for that time. Only what begins while the page
+ * is connected and shown is taken. Losing either drops it, and nothing brings it back.
  */
 export class Receiver<Sound> {
   #options
@@ -64,6 +70,9 @@ export class Receiver<Sound> {
   #seen = new Set<string>()
   #reserved = new Map<string, Loading<Sound>>()
   #active: Utterance | undefined
+  /** What was begun: sounding, or due after the one that sounds. */
+  #voices = new Map<string, { playing: Playing, offsetMs: number }>()
+  #begun = new Set<string>()
 
   constructor(options: Options<Sound>) {
     this.#options = options
@@ -105,12 +114,41 @@ export class Receiver<Sound> {
     else if (this.#session) this.#session.joinedAtMs = this.#options.now() - this.#session.offsetMs
   }
 
-  /** Optional. An utterance that was not reserved is loaded when it starts. */
+  /** Optional. An utterance that was not reserved is loaded when it has to begin. */
   reserve({ sessionId, epoch, utteranceId, audioId }: Reserved) {
     const session = this.#session
-    if (!this.#connected || sessionId !== session?.id || epoch !== session.epoch || this.#seen.has(utteranceId) ||
+    if (!this.#connected || sessionId !== session?.id || epoch !== session.epoch || this.#begun.has(utteranceId) ||
         this.#reserved.has(utteranceId)) return
     this.#reserved.set(utteranceId, this.#load(audioId))
+  }
+
+  /** Gets the audio ready, however long that takes, and only then fixes the start. */
+  async begin({ sessionId, epoch, utteranceId, audioId, notBeforeMs, untilMs }: Begin) {
+    const session = this.#session
+    if (!this.#connected || sessionId !== session?.id || epoch !== session.epoch || this.#begun.has(utteranceId)) return
+    this.#begun.add(utteranceId)
+    const { offsetMs } = session
+    const { voice, now, began } = this.#options
+    const loading = this.#reserved.get(utteranceId) ?? this.#load(audioId)
+    this.#reserved.set(utteranceId, loading)
+    let playing: Playing | undefined
+    let missed: Missed = 'late'
+    try {
+      const sound = await loading.sound
+      while (this.#shown && this.#reserved.get(utteranceId) === loading && now() < untilMs + offsetMs) {
+        playing = voice.play(sound, notBeforeMs + offsetMs)
+        if (playing) break
+        await new Promise(resolve => setTimeout(resolve, retryMs))
+      }
+    } catch {
+      missed = 'failed'
+    }
+    // Cancelled or disconnected meanwhile.
+    if (this.#reserved.get(utteranceId) !== loading) return
+    this.#reserved.delete(utteranceId)
+    if (!playing) return void began({ utteranceId, epoch, missed })
+    this.#voices.set(utteranceId, { playing, offsetMs })
+    if (!await began({ utteranceId, epoch, atMs: playing.atMs - offsetMs })) this.#silence(utteranceId)
   }
 
   receive(packet: Packet) {
@@ -123,43 +161,25 @@ export class Receiver<Sound> {
     if (packet.kind === 'start') this.#start(packet, session)
     if (packet.kind === 'end') {
       const ended = this.#active
-      // A voice that began late is late to finish too.
-      if (ended?.utteranceId === packet.utteranceId) this.#at(ended, packet.atMs + ended.lagMs, () => this.#drop())
+      if (ended?.utteranceId === packet.utteranceId) {
+        this.#at(ended, packet.atMs, () => {
+          this.#silence(packet.utteranceId)
+          this.#clearCaption()
+        })
+      }
     }
   }
 
-  #start({ utteranceId, epoch, atMs, audioId, caption = '', captions = [{ atMs: 0, text: caption }] }:
+  #start({ utteranceId, epoch, atMs, caption = '', captions = [{ atMs: 0, text: caption }] }:
       Extract<Packet, { kind: 'start' }>, { joinedAtMs, offsetMs }: { joinedAtMs: number, offsetMs: number }) {
-    const reserved = this.#reserved.get(utteranceId)
-    this.#reserved.delete(utteranceId)
     const repeated = this.#seen.has(utteranceId)
     this.#seen.add(utteranceId)
-    if (repeated || !this.#shown || !(atMs >= joinedAtMs)) return reserved?.control.abort()
-    this.#drop()
-    const loading = reserved ?? (audioId === undefined ? undefined : this.#load(audioId))
-    const utterance = this.#active = { utteranceId, epoch, loading, timers: [], offsetMs, lagMs: 0 }
+    if (repeated || !this.#shown || !(atMs >= joinedAtMs)) return
+    this.#clearCaption()
+    // What is seen goes by the same estimate of the clock as the voice, so neither runs ahead of the other.
+    const utterance = this.#active = { utteranceId, epoch, timers: [], offsetMs: this.#voices.get(utteranceId)?.offsetMs ?? offsetMs }
     for (const { atMs: after, text } of captions) {
       this.#at(utterance, atMs + after, () => this.#options.caption(text))
-    }
-    if (loading) void this.#play(utterance, atMs, loading.sound)
-  }
-
-  async #play(utterance: Utterance, atMs: number, loading: Promise<Sound>) {
-    const { utteranceId, epoch } = utterance
-    let result: Played | Refusal | 'failed'
-    try {
-      const sound = await loading
-      if (this.#active !== utterance) return
-      result = this.#options.voice.play(sound, atMs + utterance.offsetMs, atMs)
-    } catch {
-      if (this.#active !== utterance) return
-      result = 'failed'
-    }
-    if (typeof result === 'string') {
-      this.#options.notify?.({ kind: 'silent', utteranceId, epoch, reason: result })
-    } else {
-      utterance.lagMs = result.lagMs
-      this.#options.notify?.({ kind: 'playing', utteranceId, epoch, ...result })
     }
   }
 
@@ -167,7 +187,7 @@ export class Receiver<Sound> {
     const control = new AbortController()
     const { load, voice } = this.#options
     const sound = load(audioId, control.signal).then(data => voice.decode(data))
-    // The failure is told when the utterance starts.
+    // The failure is told when the utterance has to begin.
     sound.catch(() => {})
     return { control, sound }
   }
@@ -188,6 +208,7 @@ export class Receiver<Sound> {
     this.#drop()
     this.#unload()
     this.#seen.clear()
+    this.#begun.clear()
   }
 
   #unload() {
@@ -195,13 +216,20 @@ export class Receiver<Sound> {
     this.#reserved.clear()
   }
 
-  #drop() {
-    const dropped = this.#active
-    if (!dropped) return
+  #silence(utteranceId: string) {
+    this.#voices.get(utteranceId)?.playing.stop()
+    this.#voices.delete(utteranceId)
+  }
+
+  #clearCaption() {
+    this.#active?.timers.forEach(clearTimeout)
+    if (this.#active) this.#options.caption('')
     this.#active = undefined
-    this.#options.voice.stop()
-    this.#options.caption('')
-    dropped.timers.forEach(clearTimeout)
-    dropped.loading?.control.abort()
+  }
+
+  /** Ends everything that is heard, seen or due. */
+  #drop() {
+    for (const utteranceId of [...this.#voices.keys()]) this.#silence(utteranceId)
+    this.#clearCaption()
   }
 }

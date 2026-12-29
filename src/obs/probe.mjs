@@ -32,11 +32,12 @@ export function tone(ms, frequency = 440, rate = 48000) {
  */
 export function observe() {
   const wall = () => performance.timeOrigin + performance.now()
-  const probe = window.probe = { sounds: [], captions: [], mouths: [], snapshots: 0, lost: 0, state: () => 'none' }
+  const probe = window.probe = { sounds: [], begins: {}, captions: [], mouths: [], snapshots: 0, lost: 0, state: () => 'none' }
   window.addEventListener('snapshot', () => { probe.snapshots++ })
   // The control page also learns which output has the voice.
   window.addEventListener('outputs', ({ detail }) => { probe.voice = detail.voice })
   window.addEventListener('disconnect', () => { probe.lost++ })
+  window.addEventListener('begin', ({ detail }) => { probe.begins[detail.utteranceId] = wall() })
   const Context = AudioContext
   window.AudioContext = class extends Context {
     constructor() {
@@ -108,9 +109,11 @@ export function speaker(live) {
     const utteranceId = 'u' + said.length
     const one = { name, track, ms, utteranceId, frequency: 400 + 130 * said.length, live: true }
     said.push(one)
-    live.reserve({ sessionId: live.sessionId, epoch, utteranceId, audioId: utteranceId })
-    await sleep(250)
-    const atMs = live.now()
+    const utterance = { sessionId: live.sessionId, epoch, utteranceId, audioId: utteranceId }
+    live.reserve(utterance)
+    // The same way as the product: the output that has the voice says when it begins.
+    const atMs = await live.begin(utterance) ?? live.now()
+    await sleep(atMs - live.now())
     one.at = startedAt + atMs
     if (!live.publishSpeech(live.sessionId, { kind: 'start', utteranceId, epoch, atMs, caption: name, audioId: utteranceId })) {
       throw Error('発話を発行できません。')

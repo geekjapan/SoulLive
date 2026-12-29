@@ -6,7 +6,7 @@ import test, { type TestContext } from 'node:test'
 import { acceptsSpeech, resolvePart, type SpeechEvent } from '../src/contract.js'
 import { chibiVoice, pinned } from '../src/speech/chibi.js'
 import { at, hopMs, levels, onAxis, track, wav, type Clip } from '../src/speech/clip.js'
-import { Speech, type Failed, type Options, type Reserved, type Sink } from '../src/speech/queue.js'
+import { Speech, type Failed, type Id, type Options, type Sink } from '../src/speech/queue.js'
 
 const rate = 24000
 
@@ -44,7 +44,7 @@ function stage(t: TestContext, options: Partial<Options> = {}) {
 
 function listen(speech: Speech) {
   const events: string[] = []
-  const reserved: Reserved[] = []
+  const reserved: Id[] = []
   const failed: Failed[] = []
   const sink: Sink = {
     event: event => { events.push(`${event.kind} ${event.kind === 'cancelAll' ? '' : event.utteranceId + ' '}${event.epoch} @${event.atMs}`) },
@@ -95,31 +95,81 @@ test('口をモデルの軸へ移し、PCM を WAV にする', () => {
 })
 
 test('一つの時計で発話を順に流し、同じ世代の次の発話も受け取る', async t => {
-  const { speech, asked, log, add, move } = stage(t, { leadMs: 100 })
+  const { speech, asked, log, add, move } = stage(t)
   assert.equal(add('a'), null)
   assert.equal(add('b'), null)
   assert.deepEqual(asked.map(({ text }) => text), ['a'])
   move(50)
   await asked[0]!.answer(second)
   await asked[1]!.answer(second)
-  assert.deepEqual(log.reserved.map(({ utteranceId, startAtMs, endAtMs }) => [utteranceId, startAtMs, endAtMs]),
-    [['a', 150, 1150], ['b', 1150, 2150]])
-  assert.deepEqual(speech.pending, [{ utteranceId: 'a', state: 'reserved' }, { utteranceId: 'b', state: 'reserved' }])
+  assert.deepEqual(log.reserved.map(({ utteranceId }) => utteranceId), ['a', 'b'])
+  assert.deepEqual(speech.pending, [{ utteranceId: 'a', state: 'playing' }, { utteranceId: 'b', state: 'reserved' }])
   assert.equal(speech.audio('b')?.samples.length, rate)
-  assert.equal(move(149), null)
-  const frame = move(650)!
+  const frame = move(550)!
   assert.deepEqual({ ...frame, mouth: 0 },
-    { sessionId: 's1', utteranceId: 'a', epoch: 0, atMs: 650, positionMs: 500, mouth: 0, caption: 'a' })
+    { sessionId: 's1', utteranceId: 'a', epoch: 0, atMs: 550, positionMs: 500, mouth: 0, caption: 'a' })
   assert(frame.mouth > 0.9)
   assert.deepEqual(speech.pending.map(({ state }) => state), ['playing', 'reserved'])
   // The change is timed by the clock, not by the late frame.
-  assert.equal(move(1163)?.utteranceId, 'b')
+  assert.equal(move(1063)?.utteranceId, 'b')
   assert.equal(speech.audio('a'), undefined)
-  assert.equal(move(2150), null)
+  assert.equal(move(2050), null)
   assert.equal(add('c'), null)
   await asked[2]!.answer(second)
   assert.equal(move(2250)?.utteranceId, 'c')
-  assert.deepEqual(log.events, ['start a 0 @150', 'end a 0 @1150', 'start b 0 @1150', 'end b 0 @2150', 'start c 0 @2250'])
+  assert.deepEqual(log.events, ['start a 0 @50', 'end a 0 @1050', 'start b 0 @1050', 'end b 0 @2050', 'start c 0 @2050'])
+})
+
+test('声を出す側が答えた時刻から、口と字幕を始める。答えを待つ間は何も始めない', async t => {
+  const begun: { utteranceId: string, notBeforeMs: number, answer: (atMs?: number) => Promise<unknown>, fail: () => Promise<unknown> }[] = []
+  const { speech, asked, log, add, move } = stage(t, {
+    begin: ({ utteranceId }, notBeforeMs) => new Promise((resolve, reject) => {
+      begun.push({
+        utteranceId, notBeforeMs,
+        answer: atMs => { resolve(atMs); return settled() }, fail: () => { reject(Error()); return settled() }
+      })
+    })
+  })
+  for (const id of ['a', 'b', 'c', 'd']) add(id)
+  for (let i = 0; i < 4; i++) await asked[i]!.answer(second)
+  // However long the speaker needs, the line is not lost and nothing is shown before it is heard.
+  assert.equal(move(900), null)
+  assert.deepEqual([begun.length, log.events], [1, []])
+  await begun[0]!.answer(1000)
+  assert.equal(move(999), null)
+  assert.deepEqual(move(1000)?.positionMs, 0)
+  // The next one is asked for shortly before this one ends, and follows without a gap.
+  move(1499)
+  assert.equal(begun.length, 1)
+  move(1500)
+  assert.deepEqual([begun[1]!.utteranceId, begun[1]!.notBeforeMs], ['b', 2000])
+  await begun[1]!.answer(2000)
+  assert.equal(move(2000)?.utteranceId, 'b')
+  // A speaker that needs longer leaves a pause. It costs no word.
+  move(2500)
+  assert.equal(move(3100), null)
+  await begun[2]!.answer(3250)
+  assert.equal(move(3249), null)
+  assert.equal(move(3250)?.utteranceId, 'c')
+  // Nobody hears it: the captions and the mouth go on alone.
+  move(3750)
+  await begun[3]!.answer()
+  assert.equal(move(4250)?.utteranceId, 'd')
+  assert.deepEqual(log.events, ['start a 0 @1000', 'end a 0 @2000', 'start b 0 @2000', 'end b 0 @3000',
+    'start c 0 @3250', 'end c 0 @4250', 'start d 0 @4250'])
+
+  // An answer that comes after a cancellation starts nothing.
+  speech.cancelAll()
+  add('e', 1)
+  await asked.at(-1)!.answer(second)
+  speech.cancelAll()
+  add('f', 2)
+  await asked.at(-1)!.answer(second)
+  await begun[4]!.answer(4300)
+  assert.equal(move(4400), null)
+  await begun[5]!.fail()
+  assert.equal(move(4450)?.utteranceId, 'f')
+  assert.equal(log.events.at(-1), 'start f 2 @4400')
 })
 
 test('準備中・予約済み・再生中を取り消し、遅れた結果を捨てて次の発話を始める', async t => {
@@ -336,7 +386,6 @@ test('実 chibi-tts の声を実時間で流し、取消後の無音と次の発
   const speech = new Speech({
     sessionId: 'local',
     now,
-    leadMs: 100,
     async synthesize(text, signal) {
       const from = now()
       const entry: typeof synthesis[number] = { text, tookMs: 0 }

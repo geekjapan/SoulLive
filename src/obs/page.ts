@@ -1,4 +1,4 @@
-import { Receiver, type Notice } from './receiver.js'
+import { Receiver, type Began } from './receiver.js'
 import { leaseMs } from './turn.js'
 import { PageVoice } from './voice.js'
 
@@ -6,22 +6,22 @@ export interface PageOptions {
   /** Where the caption goes, over the model. Not the element whose children the model view replaces. */
   parent: HTMLElement
   load: (audioId: string, signal: AbortSignal) => Promise<ArrayBuffer>
-  /** Asks the service for the voice. Resolves with the beginning of the permission, or nothing without one. */
-  ask: (state: { count: number, sound: 'on' | 'off', ability: string }, signal: AbortSignal) => Promise<{ sinceMs?: number }>
-  notify?: (notice: Notice) => void
+  /** Asks the service for the voice. Resolves with whether the page may sound. */
+  ask: (state: { count: number, sound: 'on' | 'off', ability: string }, signal: AbortSignal) => Promise<boolean>
+  began: (answer: Began) => Promise<boolean>
 }
 
 const askEveryMs = 500
 
 /** Adds the voice and the caption to a read-only output page, and returns what its connection has to feed. */
-export function openOutput({ parent, load, ask, notify }: PageOptions) {
+export function openOutput({ parent, load, ask, began }: PageOptions) {
   const line = document.createElement('p')
   line.className = 'caption'
   line.hidden = true
   parent.append(line)
   const voice = new PageVoice()
   const receiver = new Receiver({
-    voice, load, notify,
+    voice, load, began,
     now: () => performance.now(),
     caption(text) {
       line.textContent = text
@@ -46,17 +46,15 @@ export function openOutput({ parent, load, ask, notify }: PageOptions) {
     asking = true
     again = false
     const sentAtMs = performance.now()
-    let granted: { sinceMs?: number } = {}
+    let granted: boolean | undefined
     try {
       granted = await ask({ count: ++count, sound: voice.soundingMs ? 'on' : 'off', ability: shown ? voice.ability : 'hidden' },
         AbortSignal.timeout(leaseMs / 2))
     } catch {
-      // No answer is no refusal. The lease that is held runs out by itself.
-      granted = { sinceMs: NaN }
+      // No answer is no refusal. The permission that is held runs out by itself.
     }
-    const { sinceMs } = granted
-    if (sinceMs === undefined || !shown) voice.hold(undefined)
-    else if (!Number.isNaN(sinceMs)) voice.hold({ sinceMs, untilMs: sentAtMs + leaseMs })
+    if (granted === false || !shown) voice.hold()
+    else if (granted) voice.hold(sentAtMs + leaseMs)
     asking = false
     // The page that has to give the voice away says so as soon as it is silent.
     const quietMs = voice.soundingMs

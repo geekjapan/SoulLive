@@ -132,8 +132,8 @@ test('作り直せない間も手動の発話と操作が続き、直れば履�
   const { modelId } = await (await post('/model/inx', bytes)).json()
   assert.equal((await post('/model/commit', { modelId })).status, 204)
   assert.equal((await post('/manual', { modelId, part: 'mouth', value: 1 })).status, 204)
-  assert.equal(live.snapshot().actor?.pose.mouth?.value, 1)
   await ended(2)
+  assert.equal(live.snapshot().actor?.pose.mouth?.value, 1)
   assert.deepEqual(speech.map(({ kind }) => kind), ['start', 'end', 'start', 'end'])
 
   await rename(join(runtime, 'away'), join(runtime, 'package.json'))
@@ -425,6 +425,10 @@ test('予約と音声は出力側だけへ渡し、終了・取消の後は読�
   const { live, origin, post, talk, ended } = await open(t)
   const output = await listen(t, live.output + 'events')
   const control = await listen(t, origin + '/events')
+  // This output has the voice, so everything waits for its answer.
+  const [{ id }] = await output.until('client')
+  await post('/voice', { output: 1 })
+  await fetch(`${live.output}voice?client=${id}&session=${live.sessionId}&count=1&sound=off&state=ready`)
   await talk('こんにちは')
   const [reserved] = await output.until('reserve')
   assert.deepEqual(Object.keys(reserved).sort(), ['audioId', 'epoch', 'sessionId', 'utteranceId'])
@@ -437,9 +441,14 @@ test('予約と音声は出力側だけへ渡し、終了・取消の後は読�
   assert.equal((await fetch(`${origin}/audio/${reserved.audioId}`)).status, 404)
   assert.equal((await fetch(live.output + 'audio/')).status, 404)
   assert.equal((await fetch(url, { method: 'POST' })).status, 405)
+  const [begin] = await output.until('begin')
+  assert.equal(begin.utteranceId, reserved.utteranceId)
+  assert.deepEqual(output.seen.filter(({ event }) => event === 'speech'), [])
+  const atMs = Math.ceil(live.now()) + 100
+  assert.equal((await fetch(`${live.output}began?client=${id}&session=${live.sessionId}&utterance=${reserved.utteranceId}&at=${atMs}`)).status, 204)
   const [start] = await output.until('speech')
-  assert.deepEqual([start.kind, start.caption, start.audioId, start.utteranceId],
-    ['start', '1件目', reserved.audioId, reserved.utteranceId])
+  assert.deepEqual([start.kind, start.caption, start.audioId, start.utteranceId, start.atMs],
+    ['start', '1件目', reserved.audioId, reserved.utteranceId, atMs])
   await ended(1)
   assert.equal((await fetch(url)).status, 404)
 
@@ -449,7 +458,7 @@ test('予約と音声は出力側だけへ渡し、終了・取消の後は読�
   assert.equal((await fetch(live.output + 'audio/' + second.audioId)).status, 200)
   await post('/stop', {})
   assert.equal((await fetch(live.output + 'audio/' + second.audioId)).status, 404)
-  await new Promise(resolve => setTimeout(resolve, 350))
+  await new Promise(resolve => setTimeout(resolve, 50))
   assert.deepEqual((await output.until('speech', 3)).map(({ kind }) => kind), ['start', 'end', 'cancelAll'])
   assert.equal(control.seen.filter(({ event }) => event === 'reserve').length, 0)
 })
@@ -462,7 +471,6 @@ test('口は鳴っている発話の間だけ声に合わせて動き、終了�
   const watch = setInterval(() => mouths.push(live.snapshot().actor!.pose.mouth?.value), 5)
   t.after(() => clearInterval(watch))
   await talk('こんにちは')
-  assert.equal(live.snapshot().actor!.pose.mouth, undefined)
   await ended(1)
   assert.equal(live.snapshot().actor!.pose.mouth, undefined)
   assert(Math.max(...mouths.map(value => value ?? 0)) > 0.5)
