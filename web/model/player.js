@@ -78,6 +78,34 @@ export async function openPlayer(bytes, format, rig) {
   }
 }
 
+/**
+ * The backend asks what is attached to its framebuffers some hundred times for one picture, and the browser waits for the
+ * GPU at each question. The answers are kept until anything could change them.
+ */
+function rememberAttachments(gl) {
+  let known = new WeakMap()
+  const ask = gl.getFramebufferAttachmentParameter.bind(gl)
+  gl.getFramebufferAttachmentParameter = (target, attachment, name) => {
+    const framebuffer = gl.getParameter(target === gl.READ_FRAMEBUFFER ? gl.READ_FRAMEBUFFER_BINDING : gl.DRAW_FRAMEBUFFER_BINDING)
+    if (!framebuffer) return ask(target, attachment, name)
+    const answers = known.get(framebuffer) ?? new Map()
+    known.set(framebuffer, answers)
+    const key = attachment + ':' + name
+    if (answers.has(key)) return answers.get(key)
+    const answer = ask(target, attachment, name)
+    // Nothing comes back after an error or a lost context, and that may pass.
+    if (answer !== null) answers.set(key, answer)
+    return answer
+  }
+  for (const name of ['framebufferTexture2D', 'framebufferTextureLayer', 'framebufferRenderbuffer', 'deleteTexture', 'deleteRenderbuffer']) {
+    const change = gl[name].bind(gl)
+    gl[name] = (...args) => {
+      known = new WeakMap()
+      change(...args)
+    }
+  }
+}
+
 async function openNicx(bytes, format, axis) {
   const wasm = await createModule({ noInitialRun: true, locateFile: () => '/runtime/nicxlive.wasm' })
   const codec = createNicxWasmCodec(wasm)
@@ -98,6 +126,7 @@ async function openNicx(bytes, format, axis) {
   })) throw Error('WebGL 2 が必要です。ブラウザの描画設定を確認してください。')
   const target = initWebGLBackend(canvas)
   const { callbacks, gl } = target
+  rememberAttachments(gl)
   console.info('SoulLive', gl.getParameter(gl.VERSION), 'alpha', gl.getContextAttributes().alpha)
   const maxTexture = gl.getParameter(gl.MAX_TEXTURE_SIZE)
   const [maxWidth, maxHeight] = gl.getParameter(gl.MAX_VIEWPORT_DIMS)
