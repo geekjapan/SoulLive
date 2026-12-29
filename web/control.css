@@ -19,7 +19,9 @@ button[data-action=max], ::file-selector-button { background: #65edcb; color: #0
 button:disabled { opacity: .5; cursor: default; }
 button:hover:enabled { filter: brightness(1.2); }
 a, output { color: #65edcb; font: 16px monospace; }
-#notice { color: #ffb194; }
+#notice, #output-alert p { color: #ffb194; }
+#output-alert[hidden] { display: none; }
+fieldset > button { margin-top: 8px; }
 @media(max-width: 780px) {
   main { grid-template-columns: 100%; }
   #stage { height: 40vh; min-height: 200px; }

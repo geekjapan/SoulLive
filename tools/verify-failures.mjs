@@ -1,0 +1,225 @@
+// Failure injection in a real browser. Each case starts its own service and leaves a working model on screen first.
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import { crc32 } from 'node:zlib'
+import { choose, open, read, sha, until } from './browser.mjs'
+
+const [first, second, only] = process.argv.slice(2)
+if (!first || !second) throw Error('npm run verify:failures -- MODEL OTHER.inx [CASE]')
+const files = await Promise.all([first, second].map(path => readFile(path)))
+const [firstId, secondId] = files.map(bytes => 'sha256:' + sha(bytes))
+assert.notEqual(firstId, secondId)
+const format = second.split('.').pop()
+assert.equal(format, 'inx', 'The second model needs PNG images.')
+
+// Runs in the page. The faults stay off until window.fault names one, so the first model always loads normally.
+function faults() {
+  const gl = WebGL2RenderingContext.prototype
+  const { getParameter, texImage2D } = gl
+  gl.getParameter = function (name) {
+    return name === this.MAX_TEXTURE_SIZE && window.fault === 'limit' ? 64 : getParameter.call(this, name)
+  }
+  gl.texImage2D = function (...args) {
+    // A negative width makes the driver itself report INVALID_VALUE for the image upload.
+    if (window.fault === 'upload' && args.length === 9 && args[8]?.length > 4096) args[3] = -1
+    return texImage2D.apply(this, args)
+  }
+}
+const fault = (page, name) => page.evaluate(name => { window.fault = name }, name)
+const model = (page, id) => until(page, id => document.querySelector('canvas')?.dataset.model === id, id, 20000)
+const alert = desk => desk.locator('#output-alert')
+const outputs = (desk, hidden) => until(desk, hidden => document.querySelector('#output-alert').hidden === hidden, hidden, 20000)
+
+// Inspection accepts all of these files. Only the engine or the first drawing can refuse them.
+function edited(bytes, edit) {
+  const length = bytes.readUInt32BE(8)
+  const doc = JSON.parse(bytes.subarray(12, 12 + length))
+  edit(doc)
+  const json = Buffer.from(JSON.stringify(doc))
+  const head = Buffer.from(bytes.subarray(0, 12))
+  head.writeUInt32BE(json.length, 8)
+  return Buffer.concat([head, json, bytes.subarray(12 + length)])
+}
+function undecodable(bytes) {
+  const copy = Buffer.from(bytes)
+  const data = copy.indexOf('IDAT') + 4
+  const end = data + copy.readUInt32BE(data - 8)
+  copy.fill(0, data, end)
+  copy.writeUInt32BE(crc32(copy.subarray(data - 4, end)), end)
+  return copy
+}
+function withoutTextures(node) {
+  if (node.textures) node.textures = node.textures.map(() => 0xffffffff)
+  for (const child of node.children ?? []) withoutTextures(child)
+}
+const broken = {
+  nodes: edited(files[1], doc => { doc.nodes = {} }),
+  image: undecodable(files[1]),
+  invisible: edited(files[1], doc => withoutTextures(doc.nodes))
+}
+
+async function ready(session) {
+  const output = await session.output({ init: faults })
+  const desk = await session.desk({ init: faults })
+  assert.equal(await choose(desk, first), '')
+  await model(output, firstId)
+  await desk.getByText('開く', { exact: true }).click()
+  await until(output, () => document.querySelector('canvas').dataset.revision === '2')
+  return { output, desk, before: await read(output), state: session.live.snapshot() }
+}
+async function kept({ output, before }) {
+  const now = await read(output)
+  assert.equal(now.lost, false)
+  assert.equal(now.digest, before.digest)
+  assert.equal(now.model, firstId)
+}
+
+async function rejected(session, page, expected, attempt) {
+  let posts = 0
+  page.desk.on('request', request => { if (request.method() === 'POST') posts++ })
+  const notices = {}
+  for (const [name, pattern] of expected) {
+    notices[name] = await attempt(name)
+    assert.match(notices[name], pattern)
+  }
+  assert.equal(posts, 0)
+  const { sentAtMs: _, ...before } = page.state
+  const { sentAtMs: __, ...after } = session.live.snapshot()
+  assert.deepEqual(after, before)
+  await kept(page)
+  assert.equal(await choose(page.desk, second), '')
+  await model(page.output, secondId)
+  return notices
+}
+
+async function outputFault(session, name) {
+  const page = await ready(session)
+  const { output, desk } = page
+  const seen = []
+  output.on('request', request => seen.push(request.method() + ' ' + request.url()))
+  await fault(output, name)
+  assert.equal(await choose(desk, second), '')
+  await outputs(desk, false)
+  await kept(page)
+  const notice = await alert(desk).locator('p').innerText()
+  // A later pose must not make the output read the whole failed model again.
+  const reads = () => seen.filter(line => line.endsWith('/model/' + secondId)).length
+  await desk.getByText('開く', { exact: true }).click()
+  await output.waitForTimeout(500)
+  assert.equal(reads(), 1)
+  await kept(page)
+  await fault(output, '')
+  await alert(desk).getByRole('button').click()
+  await model(output, secondId)
+  await outputs(desk, true)
+  assert.equal(reads(), 2)
+  const key = new URL(session.live.control).hash.slice(1)
+  assert(seen.every(line => line.startsWith('GET ') && !line.includes(key)))
+  assert(!(await output.content()).includes(key))
+  return notice
+}
+
+const cases = {
+  async 'control rejects a GPU limit and a failed upload before the service changes'(session) {
+    const page = await ready(session)
+    return rejected(session, page, [['limit', /GPU の上限 64/], ['upload', /WebGL の描画に失敗/]], async name => {
+      await fault(page.desk, name)
+      const notice = await choose(page.desk, second)
+      await fault(page.desk, '')
+      return notice
+    })
+  },
+
+  async 'control rejects files that pass inspection but cannot be shown'(session) {
+    const page = await ready(session)
+    const expected = [['nodes', /メッシュ|再生できません/], ['image', /画像を読み取れません/], ['invisible', /何も表示されません/]]
+    return rejected(session, page, expected, name =>
+      choose(page.desk, { name: name + '.inx', mimeType: 'application/octet-stream', buffer: broken[name] }))
+  },
+
+  'output keeps its picture over a GPU limit, reports it and reloads': session => outputFault(session, 'limit'),
+  'output keeps its picture over a failed upload, reports it and reloads': session => outputFault(session, 'upload'),
+
+  async 'a model that fails only in the output engine is kept out'(session) {
+    const page = await ready(session)
+    // A direct client can confirm without drawing. The picture still has to survive.
+    for (const bytes of Object.values(broken)) {
+      const failed = page.output.waitForRequest(request => request.url().endsWith('?failed=sha256:' + sha(bytes)))
+      assert.equal(await session.post('/model/inx', bytes), 202)
+      assert.equal(await session.post('/model/commit', { modelId: 'sha256:' + sha(bytes) }), 204)
+      await failed
+      await outputs(page.desk, false)
+      await kept(page)
+    }
+    assert.equal(await choose(page.desk, second), '')
+    await model(page.output, secondId)
+    await outputs(page.desk, true)
+  },
+
+  async 'the new model stays when the old one cannot be released'(session) {
+    const { output, desk } = await ready(session)
+    for (const page of [output, desk]) {
+      await page.evaluate(() => {
+        document.querySelector('canvas').getContext('webgl2').deleteTexture = () => { throw Error('injected release failure') }
+      })
+    }
+    assert.equal(await choose(desk, second), '')
+    for (const page of [output, desk]) {
+      await model(page, secondId)
+      assert.equal((await read(page)).lost, false)
+    }
+    await desk.getByText('開く', { exact: true }).click()
+    await until(output, () => document.querySelector('canvas').dataset.mouth === '1')
+  },
+
+  async 'the mouth control recovers after a failed send'(session) {
+    const { output, desk } = await ready(session)
+    let failures = 1
+    await desk.route('**/manual', async route => {
+      if (!failures) return route.continue()
+      failures--
+      await new Promise(resolve => setTimeout(resolve, 300))
+      return route.fulfill({ status: 500 })
+    })
+    const slide = value => desk.locator('#mouth').evaluate((input, value) => {
+      input.valueAsNumber = value
+      input.dispatchEvent(new Event('input'))
+    }, value)
+    await slide(0.25)
+    await slide(0.75)
+    await until(desk, () => document.querySelector('#notice').textContent)
+    assert.equal(await desk.locator('#mouth').inputValue(), '1')
+    assert.equal(await desk.locator('output').innerText(), '1.00')
+    await slide(0.5)
+    await until(output, () => document.querySelector('canvas').dataset.mouth === '0.5')
+    await until(desk, () => !document.querySelector('#notice').textContent)
+    await desk.getByText('手動固定を解除').click()
+    const { rest } = session.live.snapshot().actor.model.rig.mouth
+    await until(output, rest => Number(document.querySelector('canvas').dataset.mouth) === rest, rest)
+    assert.deepEqual(session.live.snapshot().actor.manual, {})
+  },
+
+  async 'page styles from OBS are blocked and the page is transparent without them'(session) {
+    const { output } = await ready(session)
+    const result = await output.evaluate(() => {
+      const style = document.createElement('style')
+      style.textContent = 'body { background-color: rgb(1, 2, 3); }'
+      document.querySelector('head').appendChild(style)
+      return ['html', 'body', '#stage'].map(name => getComputedStyle(document.querySelector(name)).backgroundColor)
+    })
+    assert.deepEqual(result, Array(3).fill('rgba(0, 0, 0, 0)'))
+    return result
+  }
+}
+
+for (const [i, [name, run]] of Object.entries(cases).entries()) {
+  if (only !== undefined && Number(only) !== i) continue
+  const session = await open()
+  try {
+    const detail = await run(session)
+    assert.deepEqual(session.errors, [])
+    console.log(JSON.stringify({ case: i, name, passed: true, detail }))
+  } finally {
+    await session.close()
+  }
+}

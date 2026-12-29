@@ -10,8 +10,8 @@
   <section id="stage" aria-label="モデルのプレビュー"></section>
   <section class="panel">
     <h1>モデルを開く</h1>
-    <label for="file">Soul2D の INP・INX（32 MiB 以下）</label>
-    <input id="file" type="file" accept=".inp,.inx">
+    <label for="file">Soul2D の INP・INX、Iki v1（32 MiB 以下）</label>
+    <input id="file" type="file" accept=".inp,.inx,.iki">
     <p id="status" role="status"></p>
     <p id="notice" role="alert"></p>
     <fieldset disabled>
@@ -23,7 +23,12 @@
         <button data-action="max">開く</button>
         <button data-action="rest">初期値に戻す</button>
       </div>
+      <button data-action="release">手動固定を解除</button>
     </fieldset>
+    <div id="output-alert" role="alert" hidden>
+      <p></p>
+      <button>出力を読み直す</button>
+    </div>
     <h2>OBS ブラウザソース</h2>
     <a target="_blank" rel="noopener noreferrer"></a>
     <p>このリンクをコピーして、OBS の URL 欄に貼り付けます。操作用 URL は共有しないでください。</p>

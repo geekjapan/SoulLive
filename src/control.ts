@@ -1,5 +1,5 @@
-import { maxBytes, type MouthCommand, type Snapshot } from './contract.js'
-import { inspect } from './model/inspect.js'
+import { maxBytes, type ManualCommand, type OutputStatus, type Snapshot } from './contract.js'
+import { inspectModel } from './model/inspect.js'
 import { openPlayer } from './model/player.js'
 
 const key = location.hash.slice(1)
@@ -8,6 +8,7 @@ const slider = document.querySelector<HTMLInputElement>('#mouth')!
 const controls = document.querySelector('fieldset')!
 const statusText = document.querySelector('#notice')!
 const result = document.querySelector('output')!
+const outputAlert = document.querySelector<HTMLElement>('#output-alert')!
 let actor: Snapshot['actor'] = null
 
 if (!key) {
@@ -24,6 +25,7 @@ async function post(path: string, body: BodyInit) {
   const response = await fetch(path, { method: 'POST', headers: { 'X-Control-Key': key }, body })
   if (response.status === 403) throw Error('起動時の新しい操作用 URL を開いてください。')
   if (!response.ok) throw Error('変更できません。現在のモデルを確認してください。')
+  return response
 }
 function report(error: unknown) {
   statusText.textContent = error instanceof Error ? error.message : '操作に失敗しました。'
@@ -36,17 +38,22 @@ input.onchange = async () => {
   statusText.textContent = 'モデルを確認中…'
   try {
     const format = file.name.split('.').pop()?.toLowerCase()
-    if (format !== 'inp' && format !== 'inx') throw Error('INP または INX を選択してください。')
+    if (format !== 'inp' && format !== 'inx' && format !== 'iki') {
+      throw Error('INP、INX または IKI を選択してください。')
+    }
     if (file.size > maxBytes) throw Error('ファイルの上限は 32 MiB です。')
     const bytes = new Uint8Array(await file.arrayBuffer())
-    const axis = inspect(bytes)
-    const trial = await openPlayer(bytes, format, axis)
+    const rig = await inspectModel(bytes, format)
+    // Opening includes a first drawing, so the file is not even sent when this browser cannot show it.
+    const trial = await openPlayer(bytes, format, rig)
     try {
-      trial.draw(axis.rest, 320, 320)
-    } finally {
       trial.dispose()
+    } catch (error) {
+      console.error('試し描画を解放できません。', error)
     }
-    await post('/model/' + format, bytes)
+    // The service keeps the current model until this page confirms that the uploaded one was drawn.
+    const { modelId } = await (await post('/model/' + format, bytes)).json()
+    await post('/model/commit', JSON.stringify({ modelId }))
     statusText.textContent = ''
   } catch (error) {
     report(error)
@@ -57,31 +64,49 @@ input.onchange = async () => {
   }
 }
 
-let pending: MouthCommand | undefined
+let pending: ManualCommand | undefined
 let sending = false
-async function setMouth(value: number) {
+async function setMouth(value: number | null) {
   if (!actor) return
-  pending = { modelId: actor.model.id, value }
+  pending = { modelId: actor.model.id, part: 'mouth', value }
   if (sending) return
   sending = true
   try {
     while (pending) {
       const change = pending
       pending = undefined
-      await post('/mouth', JSON.stringify(change))
+      await post('/manual', JSON.stringify(change))
     }
+    statusText.textContent = ''
   } catch (error) {
+    // Drop what was queued behind the failure and show the value the service still has.
+    pending = undefined
+    showMouth()
     report(error)
   } finally {
     sending = false
   }
 }
 slider.oninput = () => void setMouth(slider.valueAsNumber)
-for (const button of document.querySelectorAll('button')) {
+for (const button of controls.querySelectorAll('button')) {
   button.onclick = () => {
-    const action = button.dataset.action as 'min' | 'max' | 'rest'
-    if (actor) void setMouth(actor.model.mouth[action])
+    const action = button.dataset.action as 'min' | 'max' | 'rest' | 'release'
+    if (actor) void setMouth(action === 'release' ? null : actor.model.rig.mouth[action])
   }
+}
+outputAlert.querySelector('button')!.onclick = async () => {
+  try {
+    if (actor) await post('/output/reload', JSON.stringify({ modelId: actor.model.id }))
+  } catch (error) {
+    report(error)
+  }
+}
+
+function showMouth() {
+  if (!actor) return
+  const value = actor.pose.mouth?.value ?? actor.model.rig.mouth.rest
+  if (!pending) slider.value = String(value)
+  result.value = value.toFixed(2)
 }
 window.addEventListener('pose', event => {
   actor = (event as CustomEvent<Snapshot>).detail.actor
@@ -91,11 +116,17 @@ window.addEventListener('pose', event => {
     document.querySelector('#info')!.textContent = 'ParamMouthOpenY'
     return
   }
-  const { min, max, rest } = actor.model.mouth
+  const { min, max, rest } = actor.model.rig.mouth
   slider.min = String(min)
   slider.max = String(max)
-  if (!pending) slider.value = String(actor.mouth)
-  result.value = actor.mouth.toFixed(2)
+  showMouth()
+  controls.querySelector<HTMLButtonElement>('[data-action=release]')!.disabled = actor.manual.mouth === undefined
   document.querySelector('#info')!.textContent =
     `${actor.model.format.toUpperCase()} · ${actor.model.id.slice(7, 15)}　範囲 ${min} ～ ${max}　初期値 ${rest}`
+})
+window.addEventListener('outputs', event => {
+  const { connected, failed } = (event as CustomEvent<OutputStatus>).detail
+  outputAlert.hidden = !failed
+  outputAlert.querySelector('p')!.textContent =
+    `出力画面 ${connected} 件のうち ${failed} 件で現在のモデルを表示できません。読込前の表示が残っている場合があります。`
 })
