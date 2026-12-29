@@ -8,34 +8,53 @@ export const guardMs = 500
 /** Whether the page could sound: blocked by its browser's autoplay rule, or not on air. */
 export type Ability = 'ready' | 'blocked' | 'hidden'
 
+interface Permission { id: string, sinceMs: number }
+
 /**
- * Which output may sound. The operator selects one, and nobody does so by opening a page. Another page gets the voice
- * only after the last one said that it is silent, or the operator confirmed that it has ended. Neither a lost connection
- * nor time proves that: a browser that stands still keeps sound in its buffers and lets it out when it goes on. The
- * deadline only makes a page silence itself when the service cannot reach it.
+ * Which output may sound. The operator selects one, and nobody does so by opening a page. This is the only place that
+ * decides when another page gets the voice: once the last one said that it is silent, or when there was none. The record
+ * for the next service follows the same rule, and only a restart of the computer clears it otherwise. See memory.ts.
+ * Neither a lost connection nor time nor the operator's word is enough: a browser that stands still keeps sound in its
+ * buffers and lets it out when it goes on. The deadline only makes a page silence itself when nothing reaches it.
  */
 export class Turn {
   #now
+  #keep
   #selected: string | undefined
   #ability: Ability = 'ready'
   /** When the selected page was last heard, or selected. */
   #heardAtMs = 0
-  #lease: { id: string, sinceMs: number, untilMs: number } | undefined
+  #lease: Permission | undefined
+  #unkept = false
   /** The last request of each page. A delayed older one must not end a permission that a newer one was given. */
   #counts = new Map<string, number>()
 
-  /** previous is the holder that the last service left behind. It may still sound, so it has to be confirmed as well. */
-  constructor(now: () => number, previous?: string) {
+  /**
+   * keep writes down who may sound, for the next service, and returns whether it could. previous is the holder that the
+   * last service left behind. It may still sound, so it has to say that it is silent as well.
+   */
+  constructor(now: () => number, keep: (id: string | undefined) => boolean = () => true, previous?: string) {
     this.#now = now
-    if (previous) this.#lease = { id: previous, sinceMs: 0, untilMs: now() + leaseMs }
+    this.#keep = keep
+    if (previous) this.#lease = { id: previous, sinceMs: 0 }
   }
 
   get selected() { return this.#selected }
   /** Who may sound, or could not yet be shown to be silent. */
   get holder() { return this.#lease?.id }
+  /** The last change of the holder did not happen, because it could not be written down. */
+  get unkept() { return this.#unkept }
+
+  /** Changes the holder only once that is written down, so that not even a crash loses who may sound. */
+  #hand(lease?: Permission) {
+    this.#unkept = lease?.id !== this.#lease?.id && !this.#keep(lease?.id)
+    if (!this.#unkept) this.#lease = lease
+    return !this.#unkept
+  }
 
   select(id: string | undefined) {
     if (id === this.#selected) return
+    this.#unkept = false
     this.#selected = id
     this.#heardAtMs = this.#now()
     this.#ability = 'ready'
@@ -44,29 +63,23 @@ export class Turn {
   /**
    * An output asks for the voice. count increases by one per request of this output. sounding is false only if it is
    * silent and stays so until this is answered. Returns when its permission began. Only utterances that start later are
-   * its own.
+   * its own. What could not be written down has not happened, and the next request tries it again.
    */
   ask(id: string, count: number, sounding: boolean, ability: Ability): { sinceMs: number } | undefined {
     if (count <= (this.#counts.get(id) ?? 0)) return
     this.#counts.set(id, count)
     const now = this.#now()
-    if (this.#lease?.id === id && !sounding) this.#lease = undefined
-    if (id !== this.#selected) return
-    this.#heardAtMs = now
-    this.#ability = ability
-    if (ability !== 'ready' || this.#lease && this.#lease.id !== id) return
-    const sinceMs = this.#lease?.sinceMs ?? now
-    this.#lease = { id, sinceMs, untilMs: now + leaseMs }
-    return { sinceMs }
+    const held = this.#lease?.id === id
+    if (id === this.#selected) {
+      this.#heardAtMs = now
+      this.#ability = ability
+      if (ability === 'ready' && (held || !this.#lease)) {
+        const sinceMs = held && sounding ? this.#lease!.sinceMs : now
+        return this.#hand({ id, sinceMs }) ? { sinceMs } : undefined
+      }
+    }
+    if (held && !sounding) this.#hand()
   }
-
-  /** Whether the holder could not sound any longer if its process still ran. */
-  get #overdue() { return !!this.#lease && this.#now() > this.#lease.untilMs + guardMs }
-
-  /** Whether the operator may confirm that the holder has ended. gone tells that it closed its connection itself. */
-  mayEnd(gone: boolean) { return gone && !!this.holder && this.#overdue }
-  /** The operator saw that the holder has ended. */
-  end() { this.#lease = undefined }
 
   /** What the operator is told. */
   get state(): VoiceState {

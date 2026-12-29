@@ -113,7 +113,9 @@ async function checkPage(desk, page, drawn, select) {
     window.dispatchEvent(new CustomEvent('obsSourceActiveChanged', { detail: { active } }))
   }, active)
   const hide = hidden => page.evaluate(hidden => {
-    Object.defineProperty(document, 'hidden', { configurable: true, value: hidden })
+    // Only while it lasts. A page that is read again has to learn from the browser itself that it is hidden.
+    if (hidden) Object.defineProperty(document, 'hidden', { configurable: true, value: true })
+    else delete document.hidden
     document.dispatchEvent(new Event('visibilitychange'))
   }, hidden)
   const ready = () => until(desk, () => probe.voice.state === 'ready')
@@ -125,10 +127,8 @@ async function checkPage(desk, page, drawn, select) {
     ['再読込', () => page.reload(), async () => {
       await drawn()
       await page.mouse.click(5, 5)
-      // It was closed while it sounded, so the operator has to confirm that before the new page may sound.
+      // It said that it was silent before it went, so only the new page has to be selected.
       await desk.locator('#voice-output').selectOption(await desk.locator('#voice-output option').last().getAttribute('value'))
-      await until(desk, () => !document.querySelector('#voice-ended').hidden)
-      await desk.locator('#voice-ended').dispatchEvent('click')
       await ready()
     }]
   ]) {

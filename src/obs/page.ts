@@ -65,8 +65,13 @@ export function openOutput({ parent, load, ask, notify }: PageOptions) {
   function update() {
     shown = active && !document.hidden
     receiver.show(shown)
-    if (!shown) voice.hold(undefined)
-    void askVoice()
+    if (shown) void askVoice()
+    else leave()
+  }
+  /** A page that closes may only learn that it is hidden, and nothing of it runs later. So it is silent now and says so. */
+  function leave() {
+    if (!voice.finish()) return
+    ask({ count: ++count, sound: 'off', ability: 'hidden' }, AbortSignal.timeout(leaseMs)).catch(() => {})
   }
   document.addEventListener('visibilitychange', update)
   window.addEventListener('obsSourceActiveChanged', event => {
@@ -74,11 +79,8 @@ export function openOutput({ parent, load, ask, notify }: PageOptions) {
     update()
   })
   document.addEventListener('click', () => voice.wake())
-  // A page that was silent anyway says so when it closes. Otherwise the operator has to confirm that it is gone.
-  window.addEventListener('pagehide', () => {
-    voice.hold(undefined)
-    if (!voice.soundingMs) ask({ count: ++count, sound: 'off', ability: 'hidden' }, AbortSignal.timeout(leaseMs)).catch(() => {})
-  })
+  // What ends without this leaves everyone silent, because nobody can tell whether it is.
+  window.addEventListener('pagehide', leave)
   update()
   return { receiver, askVoice }
 }

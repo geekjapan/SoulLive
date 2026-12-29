@@ -131,13 +131,17 @@ export interface OutputStatus {
   failed: number
   /** Whether POST /model/restore has another model to return to, one that the outputs proved to show. */
   restorable: boolean
-  /** The output pages by number, in the order they were opened. The selected one stays listed while it is away. */
+  /**
+   * The output pages by number, in the order they were opened. Each shows its number as its title and keeps it beyond a
+   * restart of the service. The selected one stays listed while it is away.
+   */
   pages: { number: number, name: string, connected: boolean }[]
   /**
-   * The only output that may sound, or null. state tells whether it does. holder is another output that may still sound,
-   * and everyone waits for it. ended tells that it closed its connection, so the operator may confirm that it is gone.
+   * The only output that may sound, or null. state tells whether it does. holder is an output that may still sound,
+   * and everyone waits until it says that it is silent: another one, or the selected one when it does not answer.
+   * unsaved tells that the output could not change, because the service could not write down which one it is.
    */
-  voice: { output: number | null, state: VoiceState, holder: number | null, ended: boolean }
+  voice: { output: number | null, state: VoiceState, holder: number | null, unsaved: boolean }
 }
 
 export const maxBytes = 32 * 1024 * 1024

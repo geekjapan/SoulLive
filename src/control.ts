@@ -25,6 +25,7 @@ if (!key) {
 
 const tooLarge = 'ファイルの上限は 32 MiB です。'
 const unreachable = 'サービスに接続できません。SoulLive が起動しているか確認し、もう一度操作してください。'
+const unsaved = '音声の担当を記録できないため、出力先を変えていません。ディスクの空き容量と、SoulLive のフォルダーに書き込めるかを確かめてください。'
 async function send(path: string, body: BodyInit) {
   const response = await fetch(path, { method: 'POST', headers: { 'X-Control-Key': key }, body })
     .catch(() => { throw Error(unreachable) })
@@ -32,9 +33,9 @@ async function send(path: string, body: BodyInit) {
   if (response.status === 413) throw Error(tooLarge)
   return response
 }
-async function post(path: string, body: BodyInit) {
+async function post(path: string, body: BodyInit, refused = '変更できません。現在のモデルを確認してください。') {
   const response = await send(path, body)
-  if (!response.ok) throw Error('変更できません。現在のモデルを確認してください。')
+  if (!response.ok) throw Error(refused)
   return response
 }
 function enable() {
@@ -128,10 +129,10 @@ const voiceStates: Record<VoiceState, string> = {
   hidden: '配信画面が表示されていないため、音声を出しません。',
   lost: '出力先と通信できません。その画面を確認するか、別の出力先を選んでください。'
 }
-const voiceEnded = document.querySelector<HTMLButtonElement>('#voice-ended')!
-voiceEnded.onclick = async () => {
+const voiceRefused = '音声の出力先の状態が変わったため、操作を取り消しました。今の一覧と案内を見て、もう一度選んでください。'
+document.querySelector<HTMLButtonElement>('#show-number')!.onclick = async () => {
   try {
-    await post('/voice/ended', JSON.stringify({ output: outputs!.voice.holder ?? outputs!.voice.output }))
+    await post('/output/number', '{}')
     statusText.textContent = ''
   } catch (error) {
     report(error)
@@ -139,7 +140,7 @@ voiceEnded.onclick = async () => {
 }
 voiceOutput.onchange = async () => {
   try {
-    await post('/voice', JSON.stringify({ output: voiceOutput.value ? Number(voiceOutput.value) : null }))
+    await post('/voice', JSON.stringify({ output: voiceOutput.value ? Number(voiceOutput.value) : null }), voiceRefused)
     statusText.textContent = ''
   } catch (error) {
     showVoice()
@@ -157,13 +158,13 @@ function showVoice() {
   if (text(options) !== text(voiceOutput.options)) voiceOutput.replaceChildren(...options)
   voiceOutput.value = String(voice.output ?? '')
   voiceOutput.disabled = !key
-  const { holder, ended } = voice
-  document.querySelector('#voice-status')!.textContent = holder === null ? voiceStates[voice.state] :
-    `切り替え待ちです。出力 ${holder} の音声が止まったと確認できるまで、どの画面からも音声を出しません。` + (ended
-      ? '接続は切れています。その画面か OBS を終了したことを確かめてから、下のボタンを押してください。'
-      : '応答がないときは、その画面か OBS を終了してください。')
-  voiceEnded.hidden = !ended
-  voiceEnded.textContent = `出力 ${holder ?? voice.output} の終了を確認した`
+  const { holder } = voice
+  document.querySelector('#voice-status')!.textContent = voice.unsaved ? unsaved + '直ると自動で続けます。' :
+    holder === null ? voiceStates[voice.state] :
+    `音声を保留しています。出力 ${holder} の音声が止まったと確認できるまで、どの画面からも音声を出しません。` +
+      '映像、字幕、手動操作は続きます。保留中の発話が後から鳴ることはありません。' +
+      `タブ名「SoulLive 出力 ${holder}」の画面を応答させるか閉じてください。止まったと確認できれば自動で再開します。` +
+      'それでも再開しないときは、PC を再起動してから SoulLive を起動してください。'
 }
 
 function showMouth() {

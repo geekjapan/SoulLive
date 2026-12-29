@@ -1,15 +1,19 @@
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { access } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { connect } from './live.js'
+import { fileMemory } from './obs/memory.js'
 import { start } from './server.js'
 
 const models = process.env.SOULLIVE_MODELS ?? '.runtime/chibi'
 // The output that may still sound, for the next start. Its browser can stand still while this service ends.
-const holder = '.runtime/voice-holder'
-const live = await start(undefined, undefined, {
-  load: () => existsSync(holder) ? readFileSync(holder, 'utf8') : undefined,
-  save: id => id ? writeFileSync(holder, id) : rmSync(holder, { force: true })
+const live = await start(undefined, undefined, fileMemory('.runtime/voice-holder'))
+// Closing the terminal ends the service too. The browser may be closed afterwards, and then nobody could tell that it is silent.
+let ending = false
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(signal, async () => {
+  if (ending) return
+  ending = true
+  await live.silence()
+  process.exit()
 })
 connect(live, { runtime: fileURLToPath(new URL('..', import.meta.resolve('chibi-runtime'))), models })
 await access(models).catch(() => console.log('会話用のモデルがありません。使う場合は npm run models で取得してください。'))

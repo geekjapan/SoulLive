@@ -24,7 +24,21 @@ const { receiver, askVoice } = openOutput({
 })
 const on = <T>(name: string, run: (detail: T) => void) =>
   window.addEventListener(name, event => run((event as CustomEvent<T>).detail))
-on<{ id: string }>('client', ({ id }) => { client = id })
+// The operator's list has the same number. The title shows it also while the page itself stands still.
+const label = document.createElement('p')
+label.className = 'number'
+label.hidden = true
+document.body.append(label)
+let hide: NodeJS.Timeout | undefined
+on<{ id: string, number: number }>('client', ({ id, number }) => {
+  client = id
+  document.title = label.textContent = `SoulLive 出力 ${number}`
+})
+on('number', () => {
+  clearTimeout(hide)
+  label.hidden = false
+  hide = setTimeout(() => { label.hidden = true }, 5000)
+})
 on<Snapshot>('snapshot', snapshot => {
   receiver.sync(snapshot)
   if (sessionId === snapshot.sessionId) return

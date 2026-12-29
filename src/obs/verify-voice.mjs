@@ -1,4 +1,4 @@
-// npm run verify:voice -- MODEL.inx RESULT_DIR switch|broken|frozen|restart
+// npm run verify:voice -- MODEL.inx RESULT_DIR switch|broken|frozen|restart|ended
 // One voice in the whole service: four outputs in three Firefox profiles run at once while the operator switches,
 // connections break and processes stop or die. Each browser plays into its own channel of one PulseAudio sink, so a
 // single recording shows on one clock which output sounded when. Needs PulseAudio with the sinks out1 to out3, whose
@@ -10,16 +10,19 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { firefox } from 'playwright'
 import { start } from '../../dist/src/server.js'
+import { fileMemory } from '../../dist/src/obs/memory.js'
 import { guardMs, leaseMs } from '../../dist/src/obs/turn.js'
 import { choose, until } from '../../tools/browser.mjs'
 import { record, runs, speaker, wall, watch } from './probe.mjs'
 
 const [model, folder, part] = process.argv.slice(2)
-if (!['switch', 'broken', 'frozen', 'restart'].includes(part)) throw Error('npm run verify:voice -- MODEL.inx RESULT_DIR switch|broken|frozen|restart')
+if (!['switch', 'broken', 'frozen', 'restart', 'ended'].includes(part)) {
+  throw Error('npm run verify:voice -- MODEL.inx RESULT_DIR switch|broken|frozen|restart|ended')
+}
 await mkdir(folder, { recursive: true })
 // What the service writes to disk, so that its next start knows it.
-let saved
-const memory = { load: () => saved, save: id => { saved = id } }
+const run = { boot: 'first', upS: 1 }
+const memory = fileMemory(folder + '/voice-holder', () => ({ ...run }))
 let live = await start(0, 0, memory)
 const origin = new URL(live.control).origin
 
@@ -71,6 +74,20 @@ async function browser(sink) {
 }
 
 const { said, say, speak, cancel, use } = speaker(live)
+/** How long sound may go on after it was told to stop, or after its process has. */
+const stopMs = 200
+/**
+ * It has to sound until then, or the check would also pass when it had ended by itself. The recording is placed on the
+ * wall clock by its starts, which differ by up to 20 ms, and a stopped process leaves up to 50 ms of its device unfilled.
+ */
+const earlyMs = 100
+/** Sound that two pages let out at once. The recording cannot show it when they share a sink, so the pages tell. */
+let sharedMs = 0
+async function together(...pair) {
+  const [x, y] = await Promise.all(pair.map(page => page.evaluate(() => probe.sounds)))
+  for (const [from, to] of x) for (const [start, end] of y) sharedMs += Math.max(0, Math.min(to, end) - Math.max(from, start))
+  return [x.length, y.length]
+}
 
 const checks = []
 const note = (name, value = {}) => {
@@ -91,8 +108,11 @@ try {
     await ready(pages.at(-1))
   }
   const [a1, a2, b, c] = pages
+  /** The page itself shows the number that the operator reads in the list. */
+  const numberOf = async page => Number((await page.title()).match(/^SoulLive 出力 (\d+)$/)[1])
+  assert.deepEqual(await Promise.all(pages.map(numberOf)), [1, 2, 3, 4])
   const state = () => desk.locator('#voice-status').innerText()
-  const states = { ready: '音声を出せます', waiting: '切り替え待ち', blocked: 'クリックしてください', lost: '通信できません', none: '音声を出す配信画面がありません' }
+  const states = { ready: '音声を出せます', waiting: '音声を保留しています', blocked: 'クリックしてください', lost: '通信できません', none: '音声を出す配信画面がありません' }
   const reaches = async (name, timeout) => {
     await until(desk, ([text, output]) => probe.voice?.output === output &&
       document.querySelector('#voice-status').textContent.includes(text), [states[name], chosen], timeout)
@@ -106,11 +126,15 @@ try {
     await desk.locator('#voice-output').selectOption(number === null ? '' : String(number))
     return at
   }
-  const mayConfirm = () => desk.locator('#voice-ended').evaluate(button => !button.hidden)
-  /** The operator confirms that the output everyone waits for has ended. */
-  async function confirmEnd() {
-    await until(desk, () => !document.querySelector('#voice-ended').hidden)
-    await desk.locator('#voice-ended').dispatchEvent('click')
+  /** The page tells what to do while everyone waits, and leaves no way to go on without proof. */
+  async function held(number) {
+    assert.match(await state(), new RegExp(`音声を保留しています。出力 ${number} .*SoulLive 出力 ${number}」.*閉じて.*PC を再起動`))
+    assert.equal(await desk.locator('#voice button:visible').count(), 1)
+  }
+  /** The record as a restart of the computer leaves it. The computer itself goes on, so this only stands in for one. */
+  async function pretendRestart() {
+    run.boot += '+'
+    await startAgain()
   }
   const captionOf = (page, text) => until(page, text => document.querySelector('.caption').checkVisibility() &&
     document.querySelector('.caption').textContent === text, text)
@@ -122,6 +146,17 @@ try {
     await desk.locator(`[data-action=${mouth ? 'max' : 'min'}]`).dispatchEvent('click')
     await Promise.all(where.map(page => until(page, value => Number(document.querySelector('canvas').dataset.mouth) === value, mouth)))
     if (text) await Promise.all(where.map(page => captionOf(page, text)))
+  }
+
+  async function startAgain() {
+    const { control, output } = live
+    live.close()
+    live = await start(Number(new URL(control).port), Number(new URL(output).port), memory)
+    use(live)
+    await desk.close()
+    desk = await C.open(live.control)
+    assert.equal(await choose(desk, model), '')
+    mouth = 0
   }
 
   let one
@@ -163,12 +198,14 @@ try {
     await sleep(1000)
     assert.equal(await desk.locator('#voice-output').inputValue(), '1')
     await speak('後から開いた画面がある', 0)
+    assert.equal((await together(c, late))[1], 0)
     await late.close()
 
     // Switching while an utterance goes on.
     one = await say('発話中に切り替える', 0, 2500)
     await sleep(700)
     one.cutAt = await select(3)
+    one.withinMs = stopMs
     const switched = await reaches('ready') - one.cutAt
     await alive(pages, one.name)
     await one.finish()
@@ -179,6 +216,7 @@ try {
     one = await say('発話中に担当なしへ', 1, 2500)
     await sleep(700)
     one.cutAt = await select(null)
+    one.withinMs = stopMs
     await alive(pages, one.name)
     await one.finish()
     await speak('担当なしの間', null)
@@ -204,6 +242,7 @@ try {
     await sleep(700)
     const lost = await a1.evaluate(() => probe.lost)
     one.cutAt = wall()
+    one.withinMs = stopMs
     for (const stream of link.streams) stream.destroy()
     await until(a1, n => probe.lost > n, lost)
     await one.finish()
@@ -215,9 +254,12 @@ try {
     await speak('再接続の次', 0)
     await alive(pages)
     note('再接続')
+    // Both have sounded, one after the other.
+    assert((await together(a1, a2)).every(blocks => blocks > 0))
   } else if (part === 'frozen') {
     // The whole browser stands still while it sounds and goes on later. Short utterances follow each other without a
-    // pause, so that one of them starts as early as the service allows after the browser went on.
+    // pause, so that one of them starts as early as the service allows after the browser went on. Every other time its
+    // connection breaks as well, which by itself gives the voice to nobody.
     for (const page of pages) await page.mouse.click(5, 5)
     for (let i = 0; i < 6; i++) {
       await select(1)
@@ -226,12 +268,16 @@ try {
       await sleep(300 + Math.random() * 200)
       one.cutAt = wall()
       A.signal('SIGSTOP')
+      if (i % 2) {
+        for (const stream of link.streams) stream.destroy()
+        await until(desk, () => document.querySelector('#voice-output').options[1].text.includes('切断中'))
+      }
       await select(3)
       await reaches('waiting')
       await sleep(one.cutAt + leaseMs + guardMs + 200 - wall())
       await speak('停止中 ' + i, null, 200)
       await alive([b, c])
-      assert.equal(await mayConfirm(), false)
+      await held(1)
       let handed
       const train = (async () => {
         for (let k = 0; !handed || k < 3; k++) {
@@ -251,27 +297,36 @@ try {
       await speak('再開の次 ' + i, 1, 200)
     }
     note('停止と再開')
-  } else if (part === 'restart') {
-    // The service ends and starts again while the browser that sounds stands still. It wakes twice and is killed once.
+  } else if (part === 'restart' || part === 'ended') {
+    // The service breaks off and starts again while the browser that sounds stands still, and that one goes on later.
+    // ended: the service silences the outputs before it ends, and then the browser that stands still is killed.
     for (const page of pages) await page.mouse.click(5, 5)
-    for (const woken of [true, true, false]) {
+    for (const old of part === 'restart' ? ['woken', 'woken'] : ['silenced', 'killed']) {
+      const numbers = await Promise.all([b, c].map(numberOf))
       await select(1)
       await reaches('ready')
       await sounds(a1, '起動し直す前', 0)
       await sleep(400)
       one.cutAt = wall()
-      A.signal('SIGSTOP')
-      const { control, output } = live
-      live.close()
-      live = await start(Number(new URL(control).port), Number(new URL(output).port), memory)
-      use(live)
-      await desk.close()
-      desk = await C.open(live.control)
-      assert.equal(await choose(desk, model), '')
-      mouth = 0
+      if (old === 'silenced') {
+        one.withinMs = stopMs
+        assert.equal(await live.silence(), true)
+      } else A.signal('SIGSTOP')
+      await startAgain()
+      if (old === 'silenced') {
+        // Its record tells that nobody sounds, so nobody is waited for.
+        await until(desk, () => document.querySelectorAll('#voice-output option').length === 5, null, 20000)
+        await select(numbers[1])
+        await reaches('ready')
+        await speak('無音にして終えた次', 2)
+        note('無音にして終了', { waitedMs: said.at(-1).at - one.cutAt })
+        continue
+      }
       // The last holder and the two pages that still run. A page read again then has the last number.
       await until(desk, () => document.querySelectorAll('#voice-output option').length === 4, null, 20000)
       assert.equal(await desk.locator('#voice-output option').nth(1).innerText(), '出力 1（前回の起動） 切断中')
+      // The pages that still run kept their numbers.
+      assert.deepEqual(await Promise.all([b, c].map(numberOf)), numbers)
       await b.reload()
       await ready(b)
       await b.mouse.click(5, 5)
@@ -282,7 +337,7 @@ try {
       await alive([b, c])
       await reaches('waiting')
       const from = wall()
-      if (woken) {
+      if (old === 'woken') {
         one.wokeAt = from
         A.signal('SIGCONT')
         // It comes back as itself and tells that it is silent. Nobody confirms anything.
@@ -291,12 +346,25 @@ try {
           await speak('戻るのを待つ間', 1, 200).then(() => { said.at(-1).optional = true })
         }
       } else {
+        // The service cannot tell that it has ended, so the voice stays silent and all else goes on.
         A.signal('SIGKILL')
-        await speak('終了の確認前', null, 200)
-        await confirmEnd()
+        await speak('終了した画面を待つ間', null)
+        await sleep(leaseMs + guardMs)
+        await speak('待ち続ける間', null)
+        await held(1)
+        await alive([b, c])
+        const number = await numberOf(c)
+        await pretendRestart()
+        await until(desk, () => document.querySelectorAll('#voice-output option').length === 3, null, 20000)
+        await select(number)
+        await reaches('ready')
+        await speak('PC の再起動の模擬の次', 2)
+        await alive([b, c])
+        note('起動し直してから終了')
+        break
       }
       await reaches('ready')
-      note(woken ? '起動し直してから再開' : '起動し直してから終了', { waitedMs: wall() - from })
+      note('起動し直してから再開', { waitedMs: wall() - from })
       await speak('引き継いだ次', 1)
       await alive([b, c])
     }
@@ -316,7 +384,7 @@ try {
     await speak('途絶中', null)
     await alive([b, c])
     await reaches('waiting')
-    assert.equal(await mayConfirm(), false)
+    await held(1)
     link.cut = false
     const restored = wall()
     await reaches('ready')
@@ -338,23 +406,22 @@ try {
     await select(await fresh())
     await reaches('ready')
     await speak('無音で読み直した次', 1)
-    // While it sounds, nobody can tell what the closed page left in the buffers.
+    // While it sounds too: the page stops first and says so before it goes.
     one = await say('発話中に読み直す', 1, 2500)
     await sleep(700)
     one.cutAt = wall()
+    one.withinMs = stopMs
     await select(await fresh())
-    await reaches('waiting')
-    await one.finish()
-    await speak('読み直しの確認前', null)
-    await confirmEnd()
     await reaches('ready')
-    await speak('読み直しの確認後', 1)
+    await one.finish()
+    await speak('発話中に読み直した次', 1)
     note('読み直し')
 
     // Cancelling is not switching: the same output goes on with the next utterance.
     one = await say('取消', 1, 2500)
     await sleep(700)
     one.cutAt = wall()
+    one.withinMs = stopMs
     cancel()
     await sleep(400)
     await speak('取消の次', 1)
@@ -365,6 +432,7 @@ try {
     one = await say('止まったまま終了する', 0, 2500)
     await sleep(700)
     one.cutAt = wall()
+    one.withinMs = stopMs
     A.signal('SIGSTOP')
     await select(number)
     await reaches('waiting')
@@ -372,14 +440,17 @@ try {
     await sleep(one.cutAt + leaseMs + guardMs + 500 - wall())
     await speak('停止中', null)
     await alive([b, c])
-    assert.equal(await mayConfirm(), false)
     A.signal('SIGKILL')
-    await until(desk, () => !document.querySelector('#voice-ended').hidden)
-    await speak('終了の確認前', null)
-    await reaches('waiting')
-    await confirmEnd()
+    await until(desk, () => document.querySelector('#voice-output').options[1].text.includes('切断中'))
+    await sleep(leaseMs + guardMs)
+    await speak('終了した後', null)
+    await held(1)
+    await alive([b, c])
+    await pretendRestart()
+    await until(desk, () => document.querySelectorAll('#voice-output option').length === 3, null, 20000)
+    await select(number)
     await reaches('ready')
-    await speak('終了の確認後', 1)
+    await speak('PC の再起動の模擬の次', 1)
     await alive([b, c])
     note('停止と強制終了')
 
@@ -387,15 +458,15 @@ try {
     one = await say('強制終了', 1, 2500)
     await sleep(700)
     one.cutAt = wall()
+    one.withinMs = stopMs
     B.signal('SIGKILL')
     await one.finish()
-    await reaches('lost')
-    await speak('担当が失われた間', null)
-    await confirmEnd()
+    await reaches('waiting')
     await c.mouse.click(5, 5)
     await select(4)
-    await reaches('ready')
-    await speak('強制終了の次', 2)
+    await reaches('waiting')
+    await speak('担当が失われた間', null)
+    await held(number)
     await alive([c])
     note('強制終了')
   }
@@ -434,25 +505,37 @@ const rows = said.map((one, i) => {
   return {
     name: one.name, frequency: one.frequency, expected: one.optional && !heard.length ? null : one.track, times: heard.length, channels: heard.map(run => run.channel),
     startMs: heard[0] && heard[0].from - offset - one.at, lengthMs: heard[0] && heard[0].to - heard[0].from, plannedMs: one.ms,
-    ...one.cutAt && heard[0] && { soundAfterCutMs: heard.at(-1).to - offset - one.cutAt }
+    // Without the cut it would sound for leftMs more, which has to be longer than what is allowed.
+    ...one.cutAt && heard[0] && {
+      soundAfterCutMs: heard.at(-1).to - offset - one.cutAt, withinMs: one.withinMs ?? leaseMs + guardMs, leftMs: one.at + one.ms - one.cutAt
+    }
   }
 })
+// How long nothing at all was heard before each start.
+const all = tracks.flat()
+for (const row of rows) if (row.times) {
+  row.silentBeforeMs = row.startMs + offset + said[rows.indexOf(row)].at -
+    Math.max(...all.filter(run => run.from < row.startMs + offset + said[rows.indexOf(row)].at).map(run => run.to))
+}
 const result = {
-  passed: false, time: new Date().toISOString(), leaseMs, guardMs, overlapMs, rests,
+  passed: false, time: new Date().toISOString(), leaseMs, guardMs, overlapMs, sharedMs, rests,
   startSpreadMs: [offsets[0] - offset, offsets.at(-1) - offset], rows, checks
 }
 try {
   if (failure) throw failure
   assert.equal(overlapMs, 0)
-  for (const { name, expected, channels, lengthMs, plannedMs, soundAfterCutMs } of rows) {
+  assert.equal(sharedMs, 0)
+  for (const { name, expected, channels, lengthMs, plannedMs, soundAfterCutMs, withinMs, leftMs } of rows) {
     assert.deepEqual(channels, expected === null ? [] : [expected], name)
     if (expected !== null && soundAfterCutMs === undefined) assert(Math.abs(lengthMs - plannedMs) < 15, `${name}: ${lengthMs}`)
-    if (soundAfterCutMs !== undefined) assert(soundAfterCutMs < leaseMs + guardMs, name)
+    if (soundAfterCutMs !== undefined) {
+      assert(soundAfterCutMs > -earlyMs && soundAfterCutMs < withinMs && withinMs < leftMs, `${name}: ${soundAfterCutMs}`)
+    }
   }
   assert.equal(heardRuns.flat().length, rows.filter(({ expected }) => expected !== null).length)
   result.passed = true
 } finally {
   await writeFile(folder + '/result.json', JSON.stringify(result, null, 2) + '\n')
-  console.log(JSON.stringify({ passed: result.passed, overlapMs, rests, startSpreadMs: result.startSpreadMs }))
+  console.log(JSON.stringify({ passed: result.passed, overlapMs, sharedMs, rests, startSpreadMs: result.startSpreadMs }))
   for (const row of rows) console.log(JSON.stringify(row))
 }

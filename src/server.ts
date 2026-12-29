@@ -2,12 +2,14 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { once } from 'node:events'
+import { setTimeout } from 'node:timers/promises'
 import {
   acceptsSpeech, defaultScene, maxBytes, parts, receiveSpeech, resolvePart, sceneLimits, syncSpeech,
   type Format, type Inputs, type Model, type ModelId, type OutputStatus, type Pose, type Reserved, type Snapshot,
   type SpeechEvent, type SpeechPacket, type SpeechState, type Values
 } from './contract.js'
 import { inspectModel } from './model/inspect.js'
+import type { Memory } from './obs/memory.js'
 import { Turn, type Ability } from './obs/turn.js'
 
 const shared = new Map([
@@ -54,9 +56,6 @@ async function body(req: IncomingMessage, limit: number) {
   return Buffer.concat(chunks)
 }
 
-/** Keeps the id of the output that may sound beyond the end of this service. */
-export interface Memory { load(): string | undefined, save(id: string | undefined): void }
-
 export async function start(controlPort = 17615, outputPort = 17616, memory?: Memory) {
   const key = randomBytes(32).toString('hex')
   const started = performance.now()
@@ -79,37 +78,43 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
   // Every open subscription. An output also has the last result it reported.
   const clients = new Map<ServerResponse, { control: boolean, id: string, last?: Report }>()
   // Every output page of this session by the id of its subscription, which it keeps when it connects again.
-  // gone: it closed its last connection itself. A page whose process stands still cannot do that.
-  const pages = new Map<string, { number: number, name: string, gone: boolean }>()
-  const lastHolder = memory?.load()
-  // It comes back under its id when its browser still runs. Until then only the operator can say that it has ended.
-  if (lastHolder) pages.set(lastHolder, { number: 1, name: '前回の起動', gone: true })
-  const turn = new Turn(now, lastHolder)
-  let remembered = lastHolder
-  function remember() {
-    const { holder } = turn
-    if (holder === remembered) return
-    memory?.save(holder)
-    // Only now, so that a failed write is tried again before anyone may sound.
-    remembered = holder
+  const pages = new Map<string, { number: number, name: string }>()
+  const kept = memory?.load()
+  let lastNumber = kept?.last ?? 0
+  // It comes back under its id when its browser still runs, and then it says by itself that it is silent.
+  const before = kept?.holder
+  if (before) pages.set(before.id, { number: before.number, name: '前回の起動' })
+  function keep(id: string | undefined) {
+    try {
+      memory?.save({ last: lastNumber, ...id && { holder: { id, number: pages.get(id)!.number } } })
+      return true
+    } catch (error) {
+      console.error('音声の担当を記録できません。', error)
+      return false
+    }
   }
+  const turn = new Turn(now, keep, before?.id)
+  // Now this run of the computer is the one that a later restart ends.
+  if (before) keep(before.id)
 
   const stalled = new WeakSet<ServerResponse>()
-  const dropped = new WeakSet<ServerResponse>()
   function send(client: ServerResponse, data: object, event?: string, id?: string) {
     const name = (event ? 'event: ' + event + '\n' : '') + (id ? 'id: ' + id + '\n' : '')
     if (stalled.has(client) || client.write(name + 'data: ' + JSON.stringify(data) + '\n\n')) return
-    // It does not read. It gets nothing more, but its connection stays until it reads again, because the end of the
-    // connection shows whether the page is still there.
+    // It does not read. It gets nothing more until it does, and then the state of that time. Its connection stays, because
+    // a page that sounds has to say when it is silent.
     stalled.add(client)
     client.once('drain', () => {
-      dropped.add(client)
-      client.destroy()
+      stalled.delete(client)
+      const about = clients.get(client)
+      if (!about) return
+      send(client, snapshot())
+      if (about.control) send(client, outputStatus(), 'outputs')
+      else send(client, {}, 'voice')
     })
   }
   const snapshot = (): Snapshot => ({ ...state, sentAtMs: now() })
   const connectedOutputs = () => [...clients.values()].filter(client => !client.control)
-  const holderGone = () => !!turn.holder && pages.get(turn.holder)!.gone
   function outputStatus(): OutputStatus {
     const outputs = connectedOutputs()
     const id = state.actor?.model.id
@@ -123,8 +128,8 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
         .map(([page, { number, name }]) => ({ number, name, connected: online.has(page) })),
       voice: {
         output: turn.selected ? pages.get(turn.selected)!.number : null, state: turn.state,
-        holder: turn.holder && turn.holder !== turn.selected ? pages.get(turn.holder)!.number : null,
-        ended: turn.mayEnd(holderGone())
+        holder: turn.holder && (turn.holder !== turn.selected || turn.state === 'lost') ? pages.get(turn.holder)!.number : null,
+        unsaved: turn.unkept
       }
     }
   }
@@ -162,18 +167,11 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
     askAll()
     reportOutputs()
   }
-  /** The operator saw that the output which everyone waits for has ended. */
-  function confirmEnd(number: unknown) {
-    if (!turn.mayEnd(holderGone()) || number !== pages.get(turn.holder!)!.number) throw new Refusal(409)
-    turn.end()
-    remember()
-    askAll()
-    reportOutputs()
+  const tellOutputs = (event: string) => {
+    for (const [client, { control }] of clients) if (!control) send(client, {}, event)
   }
   /** Makes the outputs ask for the voice now instead of at their next turn. */
-  function askAll() {
-    for (const [client, { control }] of clients) if (!control) send(client, {}, 'voice')
-  }
+  const askAll = () => tellOutputs('voice')
 
   function commit() {
     state.revision++
@@ -300,8 +298,8 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
     const { modelId, part, value, x, y, scale, enabled, output } = JSON.parse((await body(req, 256)).toString())
     const { actor } = state
     // This is about the pages and not about the picture, so the Snapshot stays as it is.
+    if (url === '/output/number') return tellOutputs('number')
     if (url === '/voice') return selectVoice(output)
-    if (url === '/voice/ended') return confirmEnd(output)
     if (url === '/model/commit') {
       if (!candidate || modelId !== candidate.model.id) throw new Refusal(409)
       show(candidate)
@@ -335,7 +333,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
     commit()
     if (url.startsWith('/model/')) reportOutputs()
   }
-  const changes = ['/model/commit', '/model/restore', '/manual', '/scene', '/physics', '/output/reload', '/voice', '/voice/ended']
+  const changes = ['/model/commit', '/model/restore', '/manual', '/scene', '/physics', '/output/reload', '/output/number', '/voice']
 
   /** Requests that other modules in this process answer, with the same checks as the changes above. */
   const actions = new Map<string, { limit: number, run: Action }>()
@@ -394,8 +392,6 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
           const online = connectedOutputs().some(client => client.id === id)
           const { holder } = turn
           const granted = turn.ask(id!, Number(count), sound === 'on', online ? ability as Ability : 'hidden')
-          // Before the page hears that it may sound, so that not even a crash loses it.
-          remember()
           // The page that waits for this one need not wait for its own next request.
           if (holder === id && turn.holder !== id) askAll()
           res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(granted ?? {}))
@@ -413,8 +409,12 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
         }
         if (url === '/events') {
           // A page that lost its connection comes back as itself. One that was opened again is another page.
-          const before = control ? undefined : req.headers['last-event-id']
-          const id = typeof before === 'string' && pages.has(before) ? before : randomUUID()
+          // It brings its number too, because after a restart only the pages themselves still know theirs.
+          const before = control ? undefined : String(req.headers['last-event-id']).match(/^([0-9a-f-]{36})(?:\.(\d{1,9}))?$/)
+          const claimed = Number(before?.[2] ?? pages.get(before?.[1]!)?.number)
+          const known = !!before && (pages.get(before[1]!)?.number === claimed ||
+            claimed > 0 && !pages.has(before[1]!) && ![...pages.values()].some(({ number }) => number === claimed))
+          const id = known ? before[1]! : randomUUID()
           for (const [other, client] of clients) if (client.id === id) {
             clients.delete(other)
             other.destroy()
@@ -422,17 +422,19 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
           res.writeHead(200, { 'Content-Type': 'text/event-stream' })
           clients.set(res, { control, id })
           if (!control) {
-            const page = pages.get(id)
-            if (page) Object.assign(page, { name: browserName(req.headers['user-agent']), gone: false })
-            else pages.set(id, { number: pages.size + 1, name: browserName(req.headers['user-agent']), gone: false })
-            send(res, { id }, 'client', id)
+            const number = known ? claimed : lastNumber + 1
+            pages.set(id, { number, name: browserName(req.headers['user-agent']) })
+            if (number > lastNumber) {
+              lastNumber = number
+              // Without this only the number of a later page could repeat, after a restart.
+              keep(turn.holder)
+            }
+            send(res, { id, number }, 'client', `${id}.${number}`)
           }
           send(res, snapshot())
           reportOutputs()
           res.on('close', () => {
             if (!clients.delete(res)) return
-            const page = pages.get(id)
-            if (page) page.gone = !dropped.has(res)
             if (!control) reportOutputs()
           })
           return
@@ -504,6 +506,16 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
        * which can be long before its body is there.
        */
       handle: (path: string, limit: number, run: Action) => { actions.set(path, { limit, run }) },
+      /**
+       * Silences the outputs before this service ends, so that the next one need not wait for the page that sounded.
+       * Returns false when that page did not say within ms that it is silent.
+       */
+      async silence(ms = 1500) {
+        turn.select(undefined)
+        askAll()
+        for (const until = now() + ms; turn.holder && now() < until;) await setTimeout(20)
+        return !turn.holder
+      },
       close() {
         clearInterval(watch)
         for (const { server } of [control, output]) {

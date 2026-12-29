@@ -33,10 +33,11 @@
     </div>
     <section id="voice" aria-labelledby="voice-title">
       <h2 id="voice-title">音声の出力先</h2>
-      <label for="voice-output">音声を出す配信画面（同時に 1 つだけ）</label>
+      <label for="voice-output">音声を出す配信画面（1 つだけ選べます）</label>
       <select id="voice-output" disabled><option value="">担当なし（音声を出さない）</option></select>
+      <button id="show-number">番号を配信画面に 5 秒表示</button>
+      <p>番号は配信画面のタブ名にも出ます。5 秒間の表示は配信にも映ります。</p>
       <p id="voice-status" role="status"></p>
-      <button id="voice-ended" hidden></button>
     </section>
     <section id="talk" aria-labelledby="talk-title">
       <h2 id="talk-title">会話</h2>

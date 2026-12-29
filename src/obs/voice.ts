@@ -1,5 +1,5 @@
 import type { Played, Refusal, Voice } from './receiver.js'
-import type { Ability } from './turn.js'
+import { leaseMs, type Ability } from './turn.js'
 
 /**
  * The voice may run this far behind the mouth and the caption. Beyond it the start is skipped.
@@ -104,6 +104,26 @@ export class PageVoice implements Voice<AudioBuffer> {
     gain.cancelScheduledValues(now)
     gain.setValueAtTime(gain.value, now).linearRampToValueAtTime(0, now + fadeMs / 1000)
     source.stop(now + fadeMs / 1000)
+  }
+
+  /**
+   * Ends all sound of a page that is about to close and returns whether it is silent. The page stands still meanwhile,
+   * because nothing of it runs later. A pause of the whole browser does not count, since the device pauses as well.
+   */
+  finish() {
+    // The other way to stop only reaches the audio thread when this script has ended.
+    this.#playing?.gate.port.postMessage(null)
+    this.hold(undefined)
+    let left = this.soundingMs, last = performance.now()
+    if (left > leaseMs) return false
+    while (left > 0) {
+      const now = performance.now()
+      left -= Math.min(now - last, 5)
+      last = now
+    }
+    // The audio clock only shows this once the page goes on.
+    this.#quietAt = 0
+    return true
   }
 
   /** Nothing plays from now on. What the device still holds runs out first. The latency is an estimate, so it counts twice. */

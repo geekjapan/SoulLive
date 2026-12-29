@@ -2,9 +2,13 @@ import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { createHash, randomUUID } from 'node:crypto'
 import { request } from 'node:http'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { connect } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { start } from '../src/server.js'
 import { maxBytes, receiveSpeech, syncSpeech, type OutputStatus, type Snapshot, type SpeechPacket } from '../src/contract.js'
+import { fileMemory, type Kept, type Memory, type Run } from '../src/obs/memory.js'
 import { guardMs, leaseMs } from '../src/obs/turn.js'
 import { eye, header, yaw } from './header.js'
 
@@ -12,8 +16,8 @@ const idOf = (bytes: Buffer) => `sha256:${createHash('sha256').update(bytes).dig
 
 const pick = ({ connected, failed, restorable }: OutputStatus) => ({ connected, failed, restorable })
 
-async function open(t: TestContext) {
-  const live = await start(0, 0)
+async function open(t: TestContext, memory?: Memory) {
+  const live = await start(0, 0, memory)
   t.after(live.close)
   const { origin, hash } = new URL(live.control)
   const key = hash.slice(1)
@@ -517,7 +521,7 @@ test('音声の担当は操作側だけが選び、再接続した画面は同�
   const { live, origin, post, listen } = await open(t)
   const control = await listen(origin + '/events')
   const status = () => control.until<OutputStatus>('outputs')
-  assert.deepEqual((await status()).voice, { output: null, state: 'none', holder: null, ended: false })
+  assert.deepEqual((await status()).voice, { output: null, state: 'none', holder: null, unsaved: false })
   const first = await listen(live.output + 'events')
   const { id } = await first.until<{ id: string }>('client')
   assert.deepEqual((await status()).pages, [{ number: 1, name: 'ブラウザー', connected: true }])
@@ -536,7 +540,7 @@ test('音声の担当は操作側だけが選び、再接続した画面は同�
   const { revision } = live.snapshot()
   assert.equal(await post('/voice', { output: 1 }), 204)
   assert.equal(live.snapshot().revision, revision)
-  assert.deepEqual((await status()).voice, { output: 1, state: 'waiting', holder: null, ended: false })
+  assert.deepEqual((await status()).voice, { output: 1, state: 'waiting', holder: null, unsaved: false })
   await first.until('voice')
 
   // Another page that opens later changes nothing. The selected one is still listed while it is away.
@@ -545,7 +549,7 @@ test('音声の担当は操作側だけが選び、再接続した画面は同�
   assert.equal((await status()).voice.output, 1)
   first.close()
   assert.deepEqual((await status()).pages.map(page => page.connected), [false, true])
-  const again = await listen(live.output + 'events', id)
+  const again = await listen(live.output + 'events', id + '.1')
   assert.equal((await again.until<{ id: string }>('client')).id, id)
   const back = await status()
   assert.deepEqual(back.pages.map(page => page.connected), [true, true])
@@ -555,11 +559,10 @@ test('音声の担当は操作側だけが選び、再接続した画面は同�
   assert.equal((await status()).pages.length, 3)
 
   assert.equal(await post('/voice', { output: null }), 204)
-  assert.deepEqual((await status()).voice, { output: null, state: 'none', holder: null, ended: false })
-  assert.equal(await post('/voice/ended', { output: 1 }), 409)
+  assert.deepEqual((await status()).voice, { output: null, state: 'none', holder: null, unsaved: false })
 })
 
-test('応答しない担当は待ち続け、相手が接続を閉じた後の確認だけで次の画面へ渡す', async t => {
+test('応答しない担当は、接続が切れても期限が過ぎても待ち続け、戻って無音と伝えたら次の画面へ渡す', async t => {
   const { live, origin, post, listen } = await open(t)
   const control = await listen(origin + '/events')
   const voice = async (wanted: (voice: OutputStatus['voice']) => boolean) => {
@@ -570,36 +573,43 @@ test('応答しない担当は待ち続け、相手が接続を閉じた後の�
   }
   const page = async () => {
     const events = await listen(live.output + 'events')
-    const { id } = await events.until<{ id: string }>('client')
+    const { id, number } = await events.until<{ id: string, number: number }>('client')
     let count = 0
     const ask = async (sound: 'on' | 'off') => (await fetch(
       `${live.output}voice?client=${id}&session=${live.sessionId}&count=${++count}&sound=${sound}&state=ready`)).json()
-    return { events, ask }
+    return { events, ask, id: `${id}.${number}` }
   }
   const [first, second] = [await page(), await page()]
   assert.equal(await post('/voice', { output: 1 }), 204)
   assert('sinceMs' in await first.ask('off'))
   assert.equal(await post('/voice', { output: 2 }), 204)
   assert.deepEqual(await second.ask('off'), {})
-  assert.deepEqual(await voice(({ holder }) => holder === 1), { output: 2, state: 'waiting', holder: 1, ended: false })
+  assert.deepEqual(await voice(({ holder }) => holder === 1), { output: 2, state: 'waiting', holder: 1, unsaved: false })
   // It is silent for long, but its connection is still there.
   await new Promise(resolve => setTimeout(resolve, leaseMs + guardMs + 50))
   assert.deepEqual(await second.ask('off'), {})
-  assert.equal(await post('/voice/ended', { output: 1 }), 409)
+  // Nor does the end of its connection prove anything, and there is no way to say so for it.
   first.events.close()
-  await voice(({ ended }) => ended)
+  await new Promise(resolve => setTimeout(resolve, leaseMs + guardMs + 50))
   assert.deepEqual(await second.ask('off'), {})
-  assert.equal(await post('/voice/ended', { output: 1 }, { Origin: origin }), 403)
-  assert.equal(await post('/voice/ended', { output: 2 }), 409)
-  assert.equal(await post('/voice/ended', { output: 1 }), 204)
+  assert.equal(await post('/voice/ended', { output: 1 }), 404)
+  assert.equal(await post('/voice', { output: null }), 204)
+  assert.equal(await post('/voice', { output: 2 }), 204)
+  assert.deepEqual(await second.ask('off'), {})
+  assert.equal((await voice(({ output }) => output === 2)).holder, 1)
+  // It comes back, still sounding, and then it is silent.
+  await listen(live.output + 'events', first.id)
+  await first.ask('on')
+  assert.deepEqual(await second.ask('off'), {})
+  await first.ask('off')
   await second.events.until('voice')
   assert('sinceMs' in await second.ask('off'))
   await voice(({ state }) => state === 'ready')
 })
 
-test('サービスが起動し直しても、前の担当の停止か終了を確認するまで次の画面へ渡さない', async t => {
-  let saved: string | undefined
-  const memory = { load: () => saved, save: (id: string | undefined) => { saved = id } }
+test('サービスが起動し直しても、前の担当が戻って無音と伝えるか、記録が消えるまで次の画面へ渡さない', async t => {
+  let saved: Kept | undefined
+  const memory = { load: () => saved, save: (kept: Kept) => { saved = kept } }
   async function run() {
     const live = await start(0, 0, memory)
     t.after(live.close)
@@ -616,37 +626,205 @@ test('サービスが起動し直しても、前の担当の停止か終了を�
     }
     let count = 0
     const ask = async (id: string) => 'sinceMs' in await (await fetch(
-      `${live.output}voice?client=${id}&session=${live.sessionId}&count=${++count}&sound=off&state=ready`)).json()
+      `${live.output}voice?client=${id.split('.')[0]}&session=${live.sessionId}&count=${++count}&sound=off&state=ready`)).json()
     return { live, post, join, ask }
   }
+  const holder = () => saved?.holder && `${saved.holder.id}.${saved.holder.number}`
   const before = await run()
   const old = await before.join()
   assert.equal(await before.post('/voice', 1), 204)
-  assert.equal(saved, undefined)
+  assert.equal(holder(), undefined)
   assert.equal(await before.ask(old), true)
-  assert.equal(saved, old)
+  assert.equal(holder(), old)
   before.live.close()
 
   const after = await run()
   const next = await after.join()
   assert.equal(await after.post('/voice', 2), 204)
   assert.equal(await after.ask(next), false)
-  assert.equal(await after.post('/voice/ended', 1), 409)
   // The old page still runs. It comes back as itself and says that it is silent.
   assert.equal(await after.join(old), old)
   assert.equal(await after.ask(old), false)
-  assert.equal(saved, undefined)
+  assert.equal(holder(), undefined)
   assert.equal(await after.ask(next), true)
-  assert.equal(saved, next)
+  assert.equal(holder(), next)
   after.live.close()
 
-  // This time it does not come back, and the operator confirms that it has ended.
+  // This time it does not come back. It may have ended or stand still, so nothing goes on.
   const last = await run()
   const page = await last.join()
-  assert.equal(await last.post('/voice', 2), 204)
+  assert.equal(page.split('.')[1], '3')
+  assert.equal(await last.post('/voice', 3), 204)
   await new Promise(resolve => setTimeout(resolve, leaseMs + guardMs + 50))
   assert.equal(await last.ask(page), false)
-  assert.equal(await last.post('/voice/ended', 1), 204)
-  assert.equal(saved, undefined)
-  assert.equal(await last.ask(page), true)
+  assert.equal(holder(), next)
+  last.live.close()
+  // What a restart of the computer leaves of the record.
+  saved = { last: saved!.last }
+  const fresh = await run()
+  const another = await fresh.join()
+  assert.equal(another.split('.')[1], '4')
+  assert.equal(await fresh.post('/voice', 4), 204)
+  assert.equal(await fresh.ask(another), true)
+})
+
+test('サービスを終える前に無音を確かめると、次の起動は前の画面を待たない', async t => {
+  let saved: Kept | undefined
+  const { live, post } = await open(t, { load: () => undefined, save(kept) { saved = kept } })
+  const page = await rawPage(t, live)
+  assert.equal(await post('/voice', { output: 1 }), 204)
+  assert('sinceMs' in await page.ask())
+  assert.equal(saved?.holder?.number, 1)
+  // A page that does not answer stays written down.
+  assert.equal(await live.silence(50), false)
+  assert.equal(saved?.holder?.number, 1)
+  const silent = live.silence()
+  await page.ask('on')
+  await page.ask('off')
+  assert.equal(await silent, true)
+  assert.deepEqual(saved, { last: 1 })
+})
+
+/** An output page, down to its connection, that can stop reading. */
+async function rawPage(t: TestContext, live: { output: string, sessionId: string }) {
+  const { port, host } = new URL(live.output)
+  const socket = connect(Number(port), '127.0.0.1')
+  t.after(() => socket.destroy())
+  socket.on('error', () => {})
+  const closed = new Promise<void>(resolve => socket.on('close', () => resolve()))
+  let text = ''
+  socket.write(`GET /events HTTP/1.1\r\nHost: ${host}\r\n\r\n`)
+  const id = await new Promise<string>(resolve => socket.on('data', data => {
+    text = (text + data).slice(-65536)
+    const id = text.match(/^id: ([0-9a-f-]{36})\.\d+$/m)
+    if (id) resolve(id[1]!)
+  }))
+  let count = 0
+  const ask = async (sound = 'off'): Promise<object> => (await fetch(
+    `${live.output}voice?client=${id}&session=${live.sessionId}&count=${++count}&sound=${sound}&state=ready`)).json()
+  return { socket, closed, ask, got: () => text }
+}
+async function voiceOf(listen: Awaited<ReturnType<typeof open>>['listen'], origin: string) {
+  const control = await listen(origin + '/events')
+  return async (wanted: (voice: OutputStatus['voice']) => boolean) => {
+    for (;;) {
+      const { voice } = await control.until<OutputStatus>('outputs')
+      if (wanted(voice)) return voice
+    }
+  }
+}
+
+test('担当を記録できない間は、担当も許可も変えずに理由を伝え、サービスは続ける', async t => {
+  t.mock.method(console, 'error', () => {})
+  let works = false, saved: Kept | undefined
+  const { live, origin, post, listen } = await open(t, {
+    load: () => undefined,
+    save(kept) {
+      if (!works) throw Error('ENOSPC')
+      saved = kept
+    }
+  })
+  const voice = await voiceOf(listen, origin)
+  const [first, second] = [await rawPage(t, live), await rawPage(t, live)]
+  assert.equal(await post('/voice', { output: 1 }), 204)
+  assert.deepEqual(await first.ask(), {})
+  assert.deepEqual(await voice(({ unsaved }) => unsaved), { output: 1, state: 'waiting', holder: null, unsaved: true })
+  works = true
+  assert('sinceMs' in await first.ask())
+  assert.equal(saved?.holder?.number, 1)
+  await voice(({ state, unsaved }) => state === 'ready' && !unsaved)
+
+  // The same when the old one says that it is silent.
+  assert.equal(await post('/voice', { output: 2 }), 204)
+  works = false
+  await first.ask()
+  assert.deepEqual(await voice(({ unsaved }) => unsaved), { output: 2, state: 'waiting', holder: 1, unsaved: true })
+  assert.deepEqual(await second.ask(), {})
+  works = true
+  await first.ask()
+  assert('sinceMs' in await second.ask())
+  assert.equal(saved?.holder?.number, 2)
+})
+
+test('読まなくなった担当は切断されず、読み始めれば今の状態を受け取り、無音と伝えて次の画面へ渡せる', async t => {
+  const { live, origin, post, listen } = await open(t)
+  const [first, second] = [await rawPage(t, live), await rawPage(t, live)]
+  assert.equal(await post('/voice', { output: 1 }), 204)
+  assert('sinceMs' in await first.ask())
+  assert.equal(await post('/voice', { output: 2 }), 204)
+  first.socket.pause()
+  // More than the connection can hold.
+  const epochs = 30000
+  for (let epoch = 1; epoch <= epochs; epoch++) live.publishSpeech(live.sessionId, { kind: 'cancelAll', epoch, atMs: live.now() })
+  await new Promise(resolve => setTimeout(resolve, 200))
+  first.socket.resume()
+  // It learns the present state, although it missed what led there.
+  while (!first.got().includes(`"speech":{"epoch":${epochs},`)) {
+    await Promise.race([new Promise(resolve => setTimeout(resolve, 20)), first.closed.then(() => assert.fail('closed'))])
+  }
+  assert.deepEqual(await second.ask(), {})
+  await first.ask()
+  assert('sinceMs' in await second.ask())
+})
+
+test('画面の番号は、サービスを起動し直しても同じ画面だけが使う', async t => {
+  let saved: Kept | undefined
+  const memory = { load: () => saved, save: (kept: Kept) => { saved = kept } }
+  const before = await open(t, memory)
+  const page = async ({ live, listen }: typeof before, id?: string) =>
+    (await listen(live.output + 'events', id)).until<{ id: string, number: number }>('client')
+  const pages = [await page(before), await page(before), await page(before)]
+  assert.deepEqual(pages.map(({ number }) => number), [1, 2, 3])
+  before.live.close()
+
+  const after = await open(t, memory)
+  // A new page comes first, and the old ones find their numbers unused.
+  assert.equal((await page(after)).number, 4)
+  assert.deepEqual(await page(after, `${pages[2]!.id}.3`), pages[2])
+  assert.deepEqual(await page(after, `${pages[1]!.id}.2`), pages[1])
+  // Nobody takes the number of another page.
+  assert.equal((await page(after, `${randomUUID()}.2`)).number, 5)
+  assert.equal((await page(after, `${pages[1]!.id}.1`)).number, 6)
+  const control = await after.listen(after.origin + '/events')
+  assert.equal(await after.post('/output/number', {}), 204)
+  assert.deepEqual((await control.until<OutputStatus>('outputs')).pages.map(({ number }) => number).sort(), [2, 3, 4, 5, 6])
+})
+
+test('担当の記録は、書けなかったときに前の内容を残し、読めない内容なら確認を求める', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'soullive-'))
+  t.after(() => rm(folder, { recursive: true }))
+  const path = join(folder, 'voice'), memory = fileMemory(path)
+  assert.equal(memory.load(), undefined)
+  const kept = { last: 3, holder: { id: 'a', number: 2 } }
+  memory.save(kept)
+  assert.deepEqual(memory.load(), kept)
+  // Nothing can be written where a folder is.
+  await mkdir(path + '.new')
+  assert.throws(() => memory.save({ last: 4 }))
+  assert.deepEqual(memory.load(), kept)
+  await rm(path + '.new', { recursive: true })
+  memory.save({ last: 4 })
+  assert.deepEqual(memory.load(), { last: 4 })
+  // The first version wrote only an id.
+  const id = randomUUID()
+  await writeFile(path, id)
+  assert.deepEqual(memory.load(), { last: 1, holder: { id, number: 1 } })
+})
+
+test('PC を起動し直した後だけ、前の担当を忘れる', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'soullive-'))
+  t.after(() => rm(folder, { recursive: true }))
+  const kept = { last: 3, holder: { id: 'a', number: 2 } }
+  const after = (first: Run, then: Run) => {
+    let run = first
+    const memory = fileMemory(join(folder, 'voice'), () => run)
+    memory.save(kept)
+    run = then
+    return memory.load()
+  }
+  assert.deepEqual(after({ boot: 'x', upS: 100 }, { boot: 'x', upS: 200 }), kept)
+  assert.deepEqual(after({ boot: 'x', upS: 100 }, { boot: 'y', upS: 200 }), { last: 3 })
+  // Where the system names no run, only a shorter one is proof.
+  assert.deepEqual(after({ upS: 100 }, { upS: 200 }), kept)
+  assert.deepEqual(after({ upS: 100 }, { upS: 50 }), { last: 3 })
 })

@@ -460,7 +460,8 @@ const cases = {
     const hold = async pattern => {
       let release
       const gate = new Promise(resolve => { release = resolve })
-      const reached = output.waitForRequest(pattern)
+      // The control page opens the file first, for which choose allows 30 s. The output has its own 15 s after that.
+      const reached = output.waitForRequest(pattern, { timeout: 45000 })
       await output.route(pattern, async route => { await gate; await route.continue() }, { times: 1 })
       return { reached, release }
     }

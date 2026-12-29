@@ -237,9 +237,9 @@ test('時計の見積もりが途中で良くなっても、鳴っている発�
 // SOULLIVE_OBS_EVIDENCE=<new directory> SOULLIVE_OBS_MODEL=<INP or INX> node --test dist/test/obs.test.js
 
 /** Turn with a hand-driven clock. */
-function turnAt() {
+function turnAt(keep?: (id: string | undefined) => boolean) {
   let nowMs = 1000
-  const turn = new Turn(() => nowMs)
+  const turn = new Turn(() => nowMs, keep)
   const counts = new Map<string, number>()
   return {
     turn,
@@ -306,20 +306,34 @@ test('前の出力が停止を伝えるまで、時間がいくら過ぎても�
   assert(ask('a', true))
 })
 
-test('担当が消えたときは、接続を自分で閉じて期限も過ぎてから、操作者だけが終了を確認できる', () => {
-  const { turn, ask, pass } = turnAt()
+test('担当の変更は、記録できた時だけ起きる', () => {
+  let works = false
+  const kept: (string | undefined)[] = []
+  const { turn, ask } = turnAt(id => {
+    if (works) kept.push(id)
+    return works
+  })
   turn.select('a')
+  assert.equal(ask('a'), undefined)
+  assert.deepEqual([turn.holder, turn.state, turn.unkept], [undefined, 'waiting', true])
+  works = true
   assert(ask('a'))
+  assert.deepEqual([turn.holder, turn.state, turn.unkept], ['a', 'ready', false])
+  // Renewing changes nothing, so it needs no write.
+  works = false
+  assert(ask('a', true))
+  assert(ask('a', false))
+  assert.equal(turn.unkept, false)
+
+  // The same when it is given back.
   turn.select('b')
-  assert.equal(turn.mayEnd(true), false)
-  pass(leaseMs + guardMs + 1)
-  assert.equal(turn.mayEnd(false), false)
-  assert.equal(turn.mayEnd(true), true)
+  assert.equal(ask('a', false), undefined)
+  assert.deepEqual([turn.holder, turn.unkept], ['a', true])
   assert.equal(ask('b'), undefined)
-  turn.end()
-  assert.equal(turn.mayEnd(true), false)
+  works = true
+  assert.equal(ask('a', false), undefined)
   assert(ask('b'))
-  assert.equal(ask('a', true), undefined)
+  assert.deepEqual(kept, ['a', undefined, 'b'])
 })
 
 test('遅れて届いた古い要求は、新しい許可を終わらせない', () => {
@@ -332,25 +346,19 @@ test('遅れて届いた古い要求は、新しい許可を終わらせない',
   assert.equal(turn.state, 'waiting')
 })
 
-test('前の起動の担当も、無音と伝えるか操作者が終了を確認するまで待つ', () => {
+test('前の起動の担当も、戻って無音と伝えるまで待つ', () => {
   let nowMs = 0
-  const early = new Turn(() => nowMs, 'old')
-  const late = new Turn(() => nowMs, 'old')
-  for (const turn of [early, late]) {
-    turn.select('a')
-    assert.equal(turn.ask('a', 1, false, 'ready'), undefined)
-    assert.equal(turn.state, 'waiting')
-    assert.equal(turn.mayEnd(true), false)
-  }
+  const turn = new Turn(() => nowMs, undefined, 'old')
+  turn.select('a')
+  assert.equal(turn.ask('a', 1, false, 'ready'), undefined)
+  assert.equal(turn.state, 'waiting')
   nowMs = 3600_000
-  assert.equal(early.ask('a', 2, false, 'ready'), undefined)
+  assert.equal(turn.ask('a', 2, false, 'ready'), undefined)
   // Its browser runs again and connects under the same id.
-  assert.equal(early.ask('old', 9, true, 'ready'), undefined)
-  assert.equal(early.ask('old', 10, false, 'ready'), undefined)
-  assert(early.ask('a', 3, false, 'ready'))
-  assert.equal(late.mayEnd(true), true)
-  late.end()
-  assert(late.ask('a', 2, false, 'ready'))
+  assert.equal(turn.ask('old', 9, true, 'ready'), undefined)
+  assert.equal(turn.ask('a', 3, false, 'ready'), undefined)
+  assert.equal(turn.ask('old', 10, false, 'ready'), undefined)
+  assert(turn.ask('a', 4, false, 'ready'))
 })
 
 test('鳴らせない理由と、応答がない出力を操作側へ伝える', () => {

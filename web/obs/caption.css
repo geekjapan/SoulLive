@@ -19,3 +19,15 @@
   text-wrap: balance;
 }
 .caption[hidden] { display: none; }
+
+.number {
+  position: fixed;
+  top: 5vh;
+  left: 5vw;
+  margin: 0;
+  padding: .2em .6em;
+  background: #000;
+  color: #fff;
+  font: 700 clamp(16px, 6vh, 80px)/1.4 system-ui, sans-serif;
+}
+.number[hidden] { display: none; }
