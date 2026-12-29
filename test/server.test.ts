@@ -220,26 +220,125 @@ test('同じプロセスの会話側へ、発話ごとの終了か取消を必�
   assert.equal(seen.length, 5)
 })
 
-test('出力の表示失敗は操作側だけに件数で伝わり、再読込の指示で試行番号が変わる', async t => {
+test('通知先が次の発話を登録しても順序を保ち、例外で他の通知先を止めない', async t => {
+  const { live } = await open(t)
+  const logged = t.mock.method(console, 'error', () => {})
+  const say = (utteranceId: string) =>
+    live.publishSpeech(live.sessionId, { kind: 'start', utteranceId, epoch: 0, atMs: live.now() })
+  const first: number[] = [], last: number[] = [], late: number[] = []
+  live.onSpeech(({ seq }) => {
+    first.push(seq)
+    if (seq === 1) {
+      assert(say('u2'))
+      live.onSpeech(packet => late.push(packet.seq))
+    }
+    if (seq === 2) throw Error('injected')
+  })
+  const stop = live.onSpeech(() => { throw Error('every time') })
+  live.onSpeech(({ seq }) => last.push(seq))
+  assert.equal(say('u1')?.seq, 1)
+  assert.deepEqual(first, [1, 2, 3])
+  assert.deepEqual(last, [1, 2, 3])
+  // Someone who starts to listen gets only what is issued afterwards.
+  assert.deepEqual(late, [])
+  assert.equal(logged.mock.callCount(), 4)
+  stop()
+  assert(say('u3'))
+  assert.deepEqual(last, [1, 2, 3, 4, 5])
+  assert.deepEqual(late, [4, 5])
+  assert.equal(logged.mock.callCount(), 4)
+})
+
+test('出力の表示失敗は購読を切らずに操作側だけへ件数で伝わり、再読込の指示で試行番号が変わる', async t => {
   const { live, origin, post, load, listen } = await open(t)
   const bytes = header()
   await load(bytes)
   const control = await listen(origin + '/events')
   const status = () => control.until<OutputStatus>('outputs')
-  assert.deepEqual(await status(), { connected: 0, failed: 0 })
-  const report = live.output + 'events?failed='
-  assert.equal((await fetch(report + idOf(bytes), { headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 403)
-  assert.equal((await fetch(report + 'anything')).status, 404)
-  assert.equal((await fetch(origin + '/events?failed=' + idOf(bytes))).status, 404)
-  const output = await listen(report + idOf(bytes))
+  assert.deepEqual(await status(), { connected: 0, failed: 0, restorable: false })
+  const output = await listen(live.output + 'events')
+  const { id } = await output.until<{ id: string }>('client')
   const before = await output.state()
   assert.equal(before.revision, 1)
-  assert.deepEqual(await status(), { connected: 1, failed: 1 })
+  assert.deepEqual(await status(), { connected: 1, failed: 0, restorable: false })
+  const report = async (path: string, headers = {}) => (await fetch(live.output + path, { headers })).status
+  const failed = `report?client=${id}&failed=`
+  assert.equal(await report(failed + idOf(bytes), { 'Sec-Fetch-Site': 'cross-site' }), 403)
+  assert.equal(await report(failed + 'anything'), 404)
+  assert.equal(await report(`report?client=${crypto.randomUUID()}&failed=${idOf(bytes)}`), 404)
+  assert.equal((await fetch(`${origin}/${failed}${idOf(bytes)}`)).status, 404)
+  assert.equal(await post(live.output + failed + idOf(bytes), {}), 405)
+  assert.equal(await report(failed + idOf(bytes)), 204)
+  assert.deepEqual(await status(), { connected: 1, failed: 1, restorable: false })
+  // The same subscription goes on: no second Snapshot, and speech issued now arrives next.
+  live.publishSpeech(live.sessionId, { kind: 'start', utteranceId: 'u1', epoch: 0, atMs: live.now() })
+  assert.equal((await output.next()).event, 'speech')
+  await output.state()
   assert.equal(await post('/output/reload', { modelId: idOf(header(3)) }), 409)
   assert.equal(await post('/output/reload', { modelId: idOf(bytes) }), 204)
   const next = await output.next()
   assert.equal(next.event, 'message')
-  assert.equal(next.data.actor.loadRevision, before.actor!.loadRevision + 1)
+  assert.equal(next.data.actor.loadRevision, before.actor!.loadRevision + 2)
+  assert.equal(await report(failed), 204)
+  assert.deepEqual(await status(), { connected: 1, failed: 0, restorable: false })
   output.close()
-  assert.deepEqual(await status(), { connected: 0, failed: 0 })
+  assert.deepEqual(await status(), { connected: 0, failed: 0, restorable: false })
+})
+
+test('出力で表示できたモデルを1件だけ残し、操作側の1回の要求で戻す', async t => {
+  const { live, origin, key, post, load, listen } = await open(t)
+  const [good, bad, worse, other] = [header(2), header(3), header(4), header(5)]
+  const restore = (bytes: Buffer, path = '/model/restore') => post(path, { modelId: idOf(bytes) })
+  const current = () => live.snapshot().actor?.model.id
+  assert.equal(await restore(good), 409)
+  await load(good)
+  assert.equal(await restore(good), 409)
+  assert.equal(await post('/manual', { modelId: idOf(good), part: 'mouth', value: 1 }), 204)
+  assert.equal(await post('/scene', { x: 0.5, y: 0, scale: 1 }), 204)
+
+  const control = await listen(origin + '/events')
+  const status = () => control.until<OutputStatus>('outputs')
+  await status()
+  const output = await listen(live.output + 'events')
+  const { id } = await output.until<{ id: string }>('client')
+  await status()
+  const failing = async (bytes: Buffer) => {
+    await load(bytes)
+    await status()
+    assert.equal((await fetch(`${live.output}report?client=${id}&failed=${idOf(bytes)}`)).status, 204)
+    assert.deepEqual(await status(), { connected: 1, failed: 1, restorable: true })
+  }
+  // A model that the outputs could not show never takes the place of the one that they could.
+  await failing(bad)
+  await failing(worse)
+  assert.equal(await restore(worse, live.output + 'model/restore'), 405)
+  assert.equal(await post('/model/restore', { modelId: idOf(worse) }, { Origin: origin, 'X-Control-Key': key + '0' }), 403)
+  assert.equal(await restore(bad), 409)
+  assert.equal(current(), idOf(worse))
+  assert.deepEqual((await Promise.all([restore(worse), restore(worse)])).sort(), [204, 409])
+  assert.deepEqual(await status(), { connected: 1, failed: 0, restorable: false })
+  const { actor, scene } = live.snapshot()
+  assert.equal(actor?.model.id, idOf(good))
+  assert.deepEqual([actor?.manual, actor?.pose, scene.x], [{}, {}, 0.5])
+  assert.deepEqual(Buffer.from(await (await fetch(live.output + 'model/' + idOf(good))).arrayBuffer()), good)
+  assert.equal((await fetch(live.output + 'model/' + idOf(worse))).status, 404)
+  assert.equal(await restore(good), 409)
+  assert.equal(await post('/manual', { modelId: idOf(good), part: 'mouth', value: 1 }), 204)
+
+  // Closing the output that failed does not make its model good. A later output that shows it does.
+  await failing(bad)
+  output.close()
+  assert.deepEqual(await status(), { connected: 0, failed: 0, restorable: true })
+  await load(other)
+  assert.equal(await restore(other), 204)
+  assert.equal(current(), idOf(good))
+  await load(other)
+  const next = await listen(live.output + 'events')
+  const { id: nextId } = await next.until<{ id: string }>('client')
+  for (const failed of [idOf(other), '']) {
+    assert.equal((await fetch(`${live.output}report?client=${nextId}&failed=${failed}`)).status, 204)
+  }
+  await load(bad)
+  assert.equal(await restore(bad), 204)
+  assert.equal(current(), idOf(other))
 })

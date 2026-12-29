@@ -9,7 +9,10 @@ const controls = document.querySelector('fieldset')!
 const statusText = document.querySelector('#notice')!
 const result = document.querySelector('output')!
 const outputAlert = document.querySelector<HTMLElement>('#output-alert')!
+/** What this page has drawn. */
 let actor: Snapshot['actor'] = null
+/** What the service holds now. The two differ while a model is loading and after this page could not draw it. */
+let current: string | undefined
 
 if (!key) {
   input.disabled = true
@@ -26,6 +29,9 @@ async function post(path: string, body: BodyInit) {
   if (response.status === 403) throw Error('起動時の新しい操作用 URL を開いてください。')
   if (!response.ok) throw Error('変更できません。現在のモデルを確認してください。')
   return response
+}
+function enable() {
+  controls.disabled = !key || !actor || actor.model.id !== current || input.disabled
 }
 function report(error: unknown) {
   statusText.textContent = error instanceof Error ? error.message : '操作に失敗しました。'
@@ -60,7 +66,7 @@ input.onchange = async () => {
   } finally {
     input.value = ''
     input.disabled = false
-    controls.disabled = !actor
+    enable()
   }
 }
 
@@ -94,11 +100,14 @@ for (const button of controls.querySelectorAll('button')) {
     if (actor) void setMouth(action === 'release' ? null : actor.model.rig.mouth[action])
   }
 }
-outputAlert.querySelector('button')!.onclick = async () => {
-  try {
-    if (actor) await post('/output/reload', JSON.stringify({ modelId: actor.model.id }))
-  } catch (error) {
-    report(error)
+for (const [id, path] of [['#reload', '/output/reload'], ['#restore', '/model/restore']] as const) {
+  outputAlert.querySelector<HTMLButtonElement>(id)!.onclick = async () => {
+    try {
+      await post(path, JSON.stringify({ modelId: current }))
+      statusText.textContent = ''
+    } catch (error) {
+      report(error)
+    }
   }
 }
 
@@ -108,9 +117,13 @@ function showMouth() {
   if (!pending) slider.value = String(value)
   result.value = value.toFixed(2)
 }
+window.addEventListener('snapshot', event => {
+  current = (event as CustomEvent<Snapshot>).detail.actor?.model.id
+  enable()
+})
 window.addEventListener('pose', event => {
   actor = (event as CustomEvent<Snapshot>).detail.actor
-  controls.disabled = !key || !actor || input.disabled
+  enable()
   if (!actor) {
     result.value = '—'
     document.querySelector('#info')!.textContent = 'ParamMouthOpenY'
@@ -125,8 +138,9 @@ window.addEventListener('pose', event => {
     `${actor.model.format.toUpperCase()} · ${actor.model.id.slice(7, 15)}　範囲 ${min} ～ ${max}　初期値 ${rest}`
 })
 window.addEventListener('outputs', event => {
-  const { connected, failed } = (event as CustomEvent<OutputStatus>).detail
+  const { connected, failed, restorable } = (event as CustomEvent<OutputStatus>).detail
   outputAlert.hidden = !failed
+  outputAlert.querySelector<HTMLButtonElement>('#restore')!.hidden = !restorable
   outputAlert.querySelector('p')!.textContent =
     `出力画面 ${connected} 件のうち ${failed} 件で現在のモデルを表示できません。読込前の表示が残っている場合があります。`
 })

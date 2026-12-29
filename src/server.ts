@@ -50,13 +50,17 @@ export async function start(controlPort = 17615, outputPort = 17616) {
     scene: defaultScene, physics: false, speech: { epoch: 0, seq: 0 }, actor: null
   }
   let bytes: Buffer | undefined
+  // The last model before the current one that the outputs could show. It is kept until it is restored or replaced.
+  let previous: { model: Model, bytes: Buffer } | undefined
+  // Whether an output could not show the current model. Closing that output does not make the model good.
+  let reported = false
   // An uploaded model waits here until the control page confirms that it could draw it.
   let candidate: { model: Model, bytes: Buffer } | undefined
   let inputs: Omit<Inputs, 'manual'> = {}
   let speech: SpeechState = syncSpeech(undefined, { ...state, sentAtMs: 0 })
   let speechMouth: number | undefined
   const utterances = new Set<string>()
-  const clients = new Map<ServerResponse, { control: boolean, failed?: string }>()
+  const clients = new Map<ServerResponse, { control: boolean, id: string, failed?: string }>()
 
   function send(client: ServerResponse, data: object, event?: string) {
     const name = event ? 'event: ' + event + '\n' : ''
@@ -66,7 +70,11 @@ export async function start(controlPort = 17615, outputPort = 17616) {
   function outputStatus(): OutputStatus {
     const outputs = [...clients.values()].filter(client => !client.control)
     const id = state.actor?.model.id
-    return { connected: outputs.length, failed: outputs.filter(client => id && client.failed === id).length }
+    return {
+      connected: outputs.length,
+      failed: outputs.filter(client => id && client.failed === id).length,
+      restorable: !!previous
+    }
   }
   function reportOutputs() {
     for (const [client, { control }] of clients) if (control) send(client, outputStatus(), 'outputs')
@@ -114,7 +122,28 @@ export async function start(controlPort = 17615, outputPort = 17616) {
     return true
   }
 
-  const listeners = new Set<(packet: SpeechPacket) => void>()
+  type Listener = (packet: SpeechPacket) => void
+  const listeners = new Set<Listener>()
+  const outbox: { packet: SpeechPacket, to: Listener[] }[] = []
+  let telling = false
+  // A listener may publish. Everyone gets the packet at hand before anyone gets the next one.
+  function tell(packets: SpeechPacket[]) {
+    outbox.push(...packets.map(packet => ({ packet, to: [...listeners] })))
+    if (telling) return
+    telling = true
+    for (let next = outbox.shift(); next; next = outbox.shift()) {
+      for (const listener of next.to) {
+        if (!listeners.has(listener)) continue
+        try {
+          listener(next.packet)
+        } catch (error) {
+          // The event is already issued, so neither the publisher nor the other listeners may miss it.
+          console.error('発話の通知先で失敗しました。', error)
+        }
+      }
+    }
+    telling = false
+  }
   function issue(event: SpeechEvent) {
     const packet: SpeechPacket = { ...event, sessionId: state.sessionId, seq: speech.seq + 1 }
     speech = receiveSpeech(speech, packet)
@@ -146,25 +175,39 @@ export async function start(controlPort = 17615, outputPort = 17616) {
     // Receivers take the events before the Snapshot that already counts them.
     for (const client of clients.keys()) for (const item of packets) send(client, item, 'speech')
     commit()
-    for (const listener of listeners) for (const item of packets) listener(item)
+    tell(packets)
     return packet
   }
-  /** For modules in this process. They see the same packets as the pages. Returns the function that stops it. */
-  function onSpeech(listener: (packet: SpeechPacket) => void) {
+  /**
+   * For modules in this process. They see the same packets as the pages, in the same order. What a listener throws
+   * is logged. Returns the function that stops it.
+   */
+  function onSpeech(listener: Listener) {
     listeners.add(listener)
     return () => { listeners.delete(listener) }
   }
 
+  function show(next: { model: Model, bytes: Buffer }) {
+    state.actor = { model: next.model, loadRevision: state.revision + 1, manual: {}, pose: {} }
+    bytes = next.bytes
+    reported = false
+    inputs = {}
+    speechMouth = undefined
+  }
   async function change(url: string, req: IncomingMessage) {
     const { modelId, part, value, x, y, scale, enabled } = JSON.parse((await body(req, 256)).toString())
     const { actor } = state
     if (url === '/model/commit') {
       if (!candidate || modelId !== candidate.model.id) throw new Refusal(409)
-      state.actor = { model: candidate.model, loadRevision: state.revision + 1, manual: {}, pose: {} }
-      bytes = candidate.bytes
+      if (actor && !reported && actor.model.id !== modelId) previous = { model: actor.model, bytes: bytes! }
+      if (previous?.model.id === modelId) previous = undefined
+      show(candidate)
       candidate = undefined
-      inputs = {}
-      speechMouth = undefined
+    } else if (url === '/model/restore') {
+      // modelId is the model to leave, so a repeated or late request cannot undo anything newer.
+      if (!previous || modelId !== actor?.model.id) throw new Refusal(409)
+      show(previous)
+      previous = undefined
     } else if (url === '/scene') {
       const { offset, minScale, maxScale } = sceneLimits
       if (![x, y, scale].every(Number.isFinite) || Math.max(Math.abs(x), Math.abs(y)) > offset ||
@@ -177,6 +220,7 @@ export async function start(controlPort = 17615, outputPort = 17616) {
       if (!actor || modelId !== actor.model.id) throw new Refusal(409)
       if (url === '/output/reload') {
         actor.loadRevision = state.revision + 1
+        reported = false
       } else {
         const name = parts.find(known => known === part)
         const axis = name && actor.model.rig[name]
@@ -188,9 +232,9 @@ export async function start(controlPort = 17615, outputPort = 17616) {
     }
     resolvePose()
     commit()
-    if (url === '/model/commit') reportOutputs()
+    if (url.startsWith('/model/')) reportOutputs()
   }
-  const changes = ['/model/commit', '/manual', '/scene', '/physics', '/output/reload']
+  const changes = ['/model/commit', '/model/restore', '/manual', '/scene', '/physics', '/output/reload']
 
   async function listen(port: number, control: boolean) {
     const routes = new Map(shared)
@@ -219,14 +263,25 @@ export async function start(controlPort = 17615, outputPort = 17616) {
           res.writeHead(200, { 'Content-Type': 'text/plain' }).end(output.url)
           return
         }
-        // An output says which model it could not show in its own subscription. The report ends with the
-        // connection, changes no state and is refused when another page's script opens it.
-        const failed = control ? undefined : url.match(/^\/events\?failed=(sha256:[0-9a-f]{64})$/)?.[1]
-        if (url === '/events' || failed) {
+        // An output says which model it could not show, or none, under the id of its own subscription. The report
+        // ends with that subscription, changes no state and is refused when another page's script sends it.
+        const report = control ? null : url.match(/^\/report\?client=([0-9a-f-]{36})&failed=(sha256:[0-9a-f]{64})?$/)
+        if (report) {
           const site = req.headers['sec-fetch-site']
-          if (failed && site && site !== 'same-origin') return fail(403)
+          if (site && site !== 'same-origin') return fail(403)
+          const client = [...clients.values()].find(({ control, id }) => !control && id === report[1])
+          if (!client) return fail(404)
+          client.failed = report[2]
+          reported = outputStatus().failed > 0
+          res.writeHead(204).end()
+          reportOutputs()
+          return
+        }
+        if (url === '/events') {
+          const id = randomUUID()
           res.writeHead(200, { 'Content-Type': 'text/event-stream' })
-          clients.set(res, { control, failed })
+          clients.set(res, { control, id })
+          if (!control) send(res, { id }, 'client')
           send(res, snapshot())
           reportOutputs()
           res.on('close', () => {

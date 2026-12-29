@@ -15,6 +15,7 @@ export async function open() {
   const errors = []
   async function page(url, { init, width = 640, height = 640 } = {}) {
     const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1 })
+    context.setDefaultTimeout(15000)
     const page = await context.newPage()
     if (init) await page.addInitScript(init)
     page.on('pageerror', error => errors.push(error.message))

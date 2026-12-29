@@ -14,6 +14,16 @@ assert.equal(format, 'inx', 'The second model needs PNG images.')
 
 // Runs in the page. The faults stay off until window.fault names one, so the first model always loads normally.
 function faults() {
+  // What reached the page. An output has no other way to hear speech.
+  window.heard = []
+  window.streams = 0
+  window.EventSource = class extends EventSource {
+    constructor(url) {
+      super(url)
+      window.streams++
+      this.addEventListener('speech', event => window.heard.push(JSON.parse(event.data).seq))
+    }
+  }
   const gl = WebGL2RenderingContext.prototype
   const { getParameter, texImage2D } = gl
   gl.getParameter = function (name) {
@@ -109,7 +119,7 @@ async function outputFault(session, name) {
   assert.equal(reads(), 1)
   await kept(page)
   await fault(output, '')
-  await alert(desk).getByRole('button').click()
+  await desk.getByText('出力を読み直す').click()
   await model(output, secondId)
   await outputs(desk, true)
   assert.equal(reads(), 2)
@@ -144,7 +154,7 @@ const cases = {
     const page = await ready(session)
     // A direct client can confirm without drawing. The picture still has to survive.
     for (const bytes of Object.values(broken)) {
-      const failed = page.output.waitForRequest(request => request.url().endsWith('?failed=sha256:' + sha(bytes)))
+      const failed = page.output.waitForRequest(request => request.url().endsWith('&failed=sha256:' + sha(bytes)))
       assert.equal(await session.post('/model/inx', bytes), 202)
       assert.equal(await session.post('/model/commit', { modelId: 'sha256:' + sha(bytes) }), 204)
       await failed
@@ -197,6 +207,114 @@ const cases = {
     const { rest } = session.live.snapshot().actor.model.rig.mouth
     await until(output, rest => Number(document.querySelector('canvas').dataset.mouth) === rest, rest)
     assert.deepEqual(session.live.snapshot().actor.manual, {})
+  },
+
+  async 'an output-only failure goes back to the previous model with one click'(session) {
+    const { output, desk } = await ready(session)
+    await fault(output, 'upload')
+    assert.equal(await choose(desk, second), '')
+    await outputs(desk, false)
+    // This one never showed the good model, so nothing it draws can be a leftover.
+    const fresh = await session.output({ init: `(${faults})(); window.fault = 'upload'` })
+    await until(desk, () => /2 件のうち 2 件/.test(document.querySelector('#output-alert p').textContent))
+    assert.equal(await fresh.locator('canvas').count(), 0)
+    for (const page of [output, fresh]) await fault(page, '')
+    await desk.getByText('前のモデルに戻す').click()
+    for (const page of [output, fresh, desk]) await model(page, firstId)
+    await outputs(desk, true)
+    assert.deepEqual(session.live.snapshot().actor.manual, {})
+    const follow = async (path, body) => {
+      assert.equal(await session.post(path, body), 204)
+      const { revision } = session.live.snapshot()
+      const digests = []
+      for (const page of [output, fresh]) {
+        await until(page, r => Number(document.querySelector('canvas').dataset.revision) >= r, revision)
+        digests.push((await read(page)).digest)
+      }
+      assert.equal(digests[0], digests[1])
+      return digests[0]
+    }
+    const hold = value => follow('/manual', { modelId: firstId, part: 'mouth', value })
+    const [closed, opened] = [await hold(0), await hold(1)]
+    assert.notEqual(closed, opened)
+    assert.notEqual(await follow('/scene', { x: 0, y: 0, scale: 0.5 }), opened)
+    assert.equal(await follow('/scene', { x: 0, y: 0, scale: 1 }), opened)
+  },
+
+  async 'reload reaches the current model while the control page cannot draw it'(session) {
+    const page = await ready(session)
+    const id = 'sha256:' + sha(broken.nodes)
+    assert.equal(await session.post('/model/inx', broken.nodes), 202)
+    assert.equal(await session.post('/model/commit', { modelId: id }), 204)
+    // One page still shows the old model and the other has nothing to show.
+    const blank = await session.desk({ init: faults })
+    for (const desk of [page.desk, blank]) {
+      await outputs(desk, false)
+      assert.equal(await desk.locator('canvas').count(), desk === blank ? 0 : 1)
+      const { loadRevision } = session.live.snapshot().actor
+      await desk.getByText('出力を読み直す').click()
+      await desk.waitForTimeout(500)
+      assert(session.live.snapshot().actor.loadRevision > loadRevision, await desk.locator('#notice').innerText())
+      assert.equal(await desk.locator('fieldset').evaluate(controls => controls.disabled), true)
+    }
+    await kept(page)
+    await outputs(page.desk, false)
+    await page.desk.getByText('前のモデルに戻す').click()
+    for (const shown of [page.output, page.desk, blank]) await model(shown, firstId)
+    await outputs(page.desk, true)
+    await until(page.desk, () => !document.querySelector('fieldset').disabled)
+  },
+
+  async 'a lost context is reported at once on a still picture'(session) {
+    const { output, desk } = await ready(session)
+    const { revision } = session.live.snapshot()
+    const lose = page => page.evaluate(() =>
+      document.querySelector('canvas').getContext('webgl2').getExtension('WEBGL_lose_context').loseContext())
+    await lose(output)
+    await outputs(desk, false)
+    await lose(desk)
+    await until(desk, () => /中断/.test(document.querySelector('#status').textContent))
+    assert.equal(session.live.snapshot().revision, revision)
+    await desk.getByText('出力を読み直す').click()
+    await outputs(desk, true)
+    for (const page of [output, desk]) assert.equal((await read(page)).lost, false)
+    // The current model is still the one to report when the picture that stops belongs to an older one.
+    await fault(output, 'upload')
+    assert.equal(await choose(desk, second), '')
+    await outputs(desk, false)
+    await lose(output)
+    await output.waitForTimeout(300)
+    assert.equal(await alert(desk).isVisible(), true)
+  },
+
+  async 'speech reaches an output while it reports a failure'(session) {
+    const { output, desk } = await ready(session)
+    const { live } = session
+    const sent = []
+    // Whatever carries the report takes a while. Nothing may be missed in the meantime.
+    await output.route(/failed=/, async route => {
+      await new Promise(resolve => setTimeout(resolve, 300))
+      await route.continue()
+    })
+    const timer = setInterval(() => {
+      const utteranceId = crypto.randomUUID()
+      for (const kind of ['start', 'end']) sent.push(live.publishSpeech(live.sessionId, { kind, utteranceId, epoch: 0, atMs: live.now() }).seq)
+    }, 100)
+    try {
+      await fault(output, 'upload')
+      assert.equal(await choose(desk, second), '')
+      await outputs(desk, false)
+      await fault(output, '')
+      await desk.getByText('出力を読み直す').click()
+      await model(output, secondId)
+      await outputs(desk, true)
+    } finally {
+      clearInterval(timer)
+    }
+    await until(output, last => window.heard.at(-1) === last, sent.at(-1))
+    assert.deepEqual(await output.evaluate(() => window.heard), sent)
+    assert.equal(await output.evaluate(() => window.streams), 1)
+    return { packets: sent.length }
   },
 
   async 'page styles from OBS are blocked and the page is transparent without them'(session) {

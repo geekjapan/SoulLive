@@ -108,10 +108,12 @@ export interface ManualCommand {
   value: number | null
 }
 
-/** Output pages connected now, and how many of them could not show the current model. */
+/** Output pages connected now, and how many of them could not show the current model. Only the control side gets this. */
 export interface OutputStatus {
   connected: number
   failed: number
+  /** Whether POST /model/restore has an earlier model to return to. */
+  restorable: boolean
 }
 
 export const maxBytes = 32 * 1024 * 1024

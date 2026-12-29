@@ -4,14 +4,17 @@ import { openPlayer, type Player } from './model/player.js'
 type Shown = Snapshot & { actor: NonNullable<Snapshot['actor']> }
 const mount = document.querySelector<HTMLElement>('#stage')!
 const status = document.querySelector('#status')
-let events: EventSource
 let latest: Snapshot | undefined
 let player: Player | undefined
 /** What the player last drew. It stays on screen while a newer model is loading or has failed. */
 let shown: Shown | undefined
 /** The load that failed, as session and loadRevision, and what to tell the operator about it. */
 let failedLoad: { attempt: string, text: string } | undefined
+/** This page's own subscription, and what the service last heard about it. */
+let client: string | undefined
+let failedModel: string | undefined
 let reported: string | undefined
+let reporting = false
 let loading = false
 let ticking = false
 
@@ -25,10 +28,15 @@ function release(old: Player | undefined) {
 }
 
 function connect() {
-  events?.close()
-  events = new EventSource('/events' + (reported ? '?failed=' + reported : ''))
+  const events = new EventSource('/events')
+  events.addEventListener('client', event => {
+    client = JSON.parse(event.data).id
+    reported = undefined
+    if (failedModel !== undefined) void report(failedModel)
+  })
   events.onmessage = event => {
     latest = JSON.parse(event.data)
+    window.dispatchEvent(new CustomEvent('snapshot', { detail: latest }))
     void display()
   }
   events.onerror = () => message('切断しました。サービスへの再接続を待っています。')
@@ -41,11 +49,25 @@ function message(text: string) {
   if (status) status.textContent = text
 }
 
-/** An output has no place for text and no right to write, so it names the failed model in its subscription. */
-function report(failed: string | undefined) {
-  if (status || reported === failed) return
-  reported = failed
-  connect()
+/**
+ * An output has no place for text and no right to write, so it names the failed model, or none once the current one
+ * is on screen, beside its subscription. The subscription stays open, because speech reaches the page only there.
+ */
+async function report(failed: string) {
+  failedModel = failed
+  if (status || reporting) return
+  reporting = true
+  // One request at a time, so that the last one to arrive is the newest.
+  while (client && reported !== failedModel) {
+    reported = failedModel
+    try {
+      await fetch(`/report?client=${client}&failed=${reported}`)
+    } catch (error) {
+      // The next subscription reports again.
+      console.error('表示の結果を伝えられません。', error)
+    }
+  }
+  reporting = false
 }
 
 function paint(target: Player, state: Shown) {
@@ -68,8 +90,13 @@ function fail(error: unknown, id: string) {
   const text = error instanceof Error ? error.message : '描画できません。'
   message(text)
   console.error(error)
-  report(id)
+  void report(id)
   return text
+}
+
+/** The picture on screen stopped. It may belong to an older model, but the current one is what is not shown. */
+function stopped(error: unknown) {
+  if (latest?.actor) fail(error, latest.actor.model.id)
 }
 
 function tick() {
@@ -82,7 +109,7 @@ function tick() {
     requestAnimationFrame(tick)
   } catch (error) {
     ticking = false
-    fail(error, shown.actor.model.id)
+    stopped(error)
   }
 }
 
@@ -111,6 +138,10 @@ async function display() {
       if (latest.actor?.model.id !== model.id) return
       shown = drawLatest(next)
       mount.replaceChildren(next.canvas)
+      // A still picture has no next frame that would notice this. Disposing an older player also ends here.
+      next.canvas.addEventListener('webglcontextlost', ({ target }) => {
+        if (target === player?.canvas) stopped(Error('描画が中断しました。モデルを読み直してください。'))
+      })
       const old = player
       player = next
       next = undefined
@@ -121,7 +152,7 @@ async function display() {
     }
     window.dispatchEvent(new CustomEvent('pose', { detail: shown }))
     message('')
-    report(undefined)
+    void report('')
     if (shown.physics && !ticking) {
       ticking = true
       requestAnimationFrame(tick)
