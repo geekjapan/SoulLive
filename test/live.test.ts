@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
+import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -195,6 +196,37 @@ test('停止した依頼は、次の依頼が来る前に worker が落ちても
   assert.deepEqual([next.status, next.reply?.text], ['replied', '3件目'])
   assert.deepEqual(conversation.history().map(({ content }) => content), ['こんにちは', '1件目', '続き', '3件目'])
   assert.equal(workers.length, 2)
+})
+
+test('送信の途中で停止した録音と文章は、受け取り終えても使わず、停止の後の依頼だけに答える', async t => {
+  const { live, conversation, post, talk, headers } = await open(t)
+  /** Sends the headers and half of the body, and returns what sends the rest and reads the answer. */
+  async function begin(path: string, body: Buffer) {
+    const { port } = new URL(live.control)
+    const req = request({ host: '127.0.0.1', port, path, method: 'POST', headers: { ...headers, 'Content-Length': body.length } })
+    const answer = new Promise<any>((resolve, reject) => {
+      req.on('error', reject)
+      req.on('response', async res => {
+        let text = ''
+        for await (const chunk of res) text += chunk
+        resolve(JSON.parse(text))
+      })
+    })
+    await new Promise(resolve => req.write(body.subarray(0, body.length / 2), resolve))
+    await new Promise(resolve => setTimeout(resolve, 100))
+    return () => {
+      req.end(body.subarray(body.length / 2))
+      return answer
+    }
+  }
+  const text = Buffer.from(JSON.stringify({ text: '停止の前' }))
+  const late = await Promise.all([begin('/hear', Buffer.alloc(640000, 1)), begin('/talk', text), begin('/say', text)])
+  assert.equal((await post('/stop', {})).status, 204)
+  const next = talk('停止の後')
+  assert.deepEqual(await Promise.all(late.map(finish => finish())),
+    [{ status: 'dropped', reason: 'stale' }, { status: 'dropped', reason: 'stale' }, { voice: 'stale' }])
+  assert.deepEqual([(await next).status, (await next).reply.text], ['replied', '1件目'])
+  assert.deepEqual(conversation.history().map(({ content }) => content), ['停止の後', '1件目'])
 })
 
 /** What an output page is told, as it arrives. */

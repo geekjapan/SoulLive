@@ -95,16 +95,25 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
     if (typeof text !== 'string') throw new Refusal(400)
     return text
   }
-  live.handle('/talk', 4096, async body => hear(textOf(body)))
-  live.handle('/hear', maxSamples * 2, async body => {
+  /** Answers a request unless everything was stopped after it had begun, also while its body was still on the way. */
+  function accept(path: string, limit: number, answer: (body: Buffer) => Promise<object>, stopped: object) {
+    live.handle(path, limit, async read => {
+      const { epoch } = conversation
+      const body = await read()
+      return epoch === conversation.epoch ? answer(body) : stopped
+    })
+  }
+  const stale: Turn = { status: 'dropped', reason: 'stale' }
+  accept('/talk', 4096, async body => hear(textOf(body)), stale)
+  accept('/hear', maxSamples * 2, async body => {
     if (body.length % 2) throw new Refusal(400)
     return hear(new Int16Array(new Uint8Array(body).buffer))
-  })
-  live.handle('/say', 4096, async body => {
+  }, stale)
+  accept('/say', 4096, async body => {
     const reply = conversation.say(textOf(body))
     if (!reply) throw new Refusal(400)
     return { ...reply, voice: await speak(reply) }
-  })
+  }, { voice: 'stale' satisfies Voiced })
   live.handle('/stop', 256, async () => {
     speech.cancelAll()
   })

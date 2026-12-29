@@ -8,8 +8,8 @@ import { microphone } from './microphone.mjs'
 
 const session = await open()
 const heard = []
-session.live.handle('/hear', 1 << 20, async body => {
-  heard.push(body.length / 2)
+session.live.handle('/hear', 1 << 20, async read => {
+  heard.push((await read()).length / 2)
   return { status: 'dropped', reason: 'empty' }
 })
 const rate = 16000

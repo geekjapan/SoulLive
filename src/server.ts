@@ -43,6 +43,8 @@ export class Refusal extends Error {
   constructor(readonly status: number) { super() }
 }
 
+type Action = (body: () => Promise<Buffer>) => Promise<object | void>
+
 async function body(req: IncomingMessage, limit: number) {
   const length = Number(req.headers['content-length'])
   if (!Number.isInteger(length) || length <= 0) throw new Refusal(400)
@@ -336,7 +338,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
   const changes = ['/model/commit', '/model/restore', '/manual', '/scene', '/physics', '/output/reload', '/voice', '/voice/ended']
 
   /** Requests that other modules in this process answer, with the same checks as the changes above. */
-  const actions = new Map<string, { limit: number, run: (body: Buffer) => Promise<object | void> }>()
+  const actions = new Map<string, { limit: number, run: Action }>()
 
   async function listen(port: number, control: boolean) {
     const routes = new Map(shared)
@@ -465,7 +467,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
           res.writeHead(204).end()
         } else if (actions.has(url)) {
           const { limit, run } = actions.get(url)!
-          const result = await run(await body(req, limit))
+          const result = await run(() => body(req, limit))
           if (result) res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result))
           else res.writeHead(204).end()
         } else fail(404)
@@ -498,9 +500,10 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
       serveAudio: (read: typeof audioOf) => { audioOf = read },
       /**
        * Answers POST on the control side only. limit is the size of the body in bytes. What run returns is sent as
-       * JSON to the page that asked and to nobody else. It may throw a Refusal.
+       * JSON to the page that asked and to nobody else. It may throw a Refusal. run is called when the request begins,
+       * which can be long before its body is there.
        */
-      handle: (path: string, limit: number, run: (body: Buffer) => Promise<object | void>) => { actions.set(path, { limit, run }) },
+      handle: (path: string, limit: number, run: Action) => { actions.set(path, { limit, run }) },
       close() {
         clearInterval(watch)
         for (const { server } of [control, output]) {
