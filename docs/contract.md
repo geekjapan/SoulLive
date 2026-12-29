@@ -92,8 +92,9 @@ Iki は [src/model/iki-integration.md](../src/model/iki-integration.md) の部�
 | 経路 | 操作 | 出力 |
 | --- | --- | --- |
 | GET / | 選択・操作・プレビュー | 透明な描画面のみ |
-| GET /events | SSE で直近の Snapshot 全体、以後は変更ごと。`speech` と `outputs` イベント | `client`、Snapshot、`speech` イベント |
+| GET /events | SSE で直近の Snapshot 全体、以後は変更ごと。`speech` と `outputs` イベント | `client`、Snapshot、`speech`、`reserve` イベント |
 | GET /report?client=…&session=…&model=…&attempt=…&result=shown\|failed | 404 | 204。上記の「出力からの報告」 |
+| GET /audio/{audioId} | 404 | 予約済みか再生中の発話の WAV。終了と取消の後は 404 |
 | GET /model/{id} | 確定済みの現在のバイナリだけ | 同じ |
 | GET /output-url | 出力 URL | 404 |
 | POST /model/inx、/model/inp、/model/iki | 検査して候補に置き、202 で `{modelId}` を返す | 405 |
@@ -102,9 +103,9 @@ Iki は [src/model/iki-integration.md](../src/model/iki-integration.md) の部�
 | POST /manual | `{modelId,part,value}`。value が null なら固定を解除 | 405 |
 | POST /scene | `{x,y,scale}` | 405 |
 | POST /physics | `{enabled}` | 405 |
-| POST /talk | `{text}`。会話に渡し、結果（Turn）を JSON で返す。200 文字まで | 405 |
+| POST /talk | `{text}`。会話に渡し、結果（Turn と voice）を JSON で返す。200 文字まで | 405 |
 | POST /hear | 16 kHz モノラル 16 ビットの PCM（リトルエンディアン、20 秒まで）。認識してから /talk と同じ | 405 |
-| POST /say | `{text}`。AI を通さず発話にし、Reply を返す | 405 |
+| POST /say | `{text}`。AI を通さず発話にし、Reply と voice を返す | 405 |
 | POST /stop | `{}`。すべての発話と返答待ちを取り消す | 405 |
 | POST /output/reload | `{modelId}`。失敗した画面に読み直させる | 405 |
 
@@ -116,9 +117,19 @@ Iki は [src/model/iki-integration.md](../src/model/iki-integration.md) の部�
 
 [src/live.ts](../src/live.ts) が会話とサービスをつなぎます。会話の経路は `handle(path, limit, run)` で登録し、操作側と同じ検査を通します。結果は要求した画面への応答だけで返し、`/events` には流しません。相手の言葉は出力側に渡りません。発話になった文章は `speech` イベントの caption として両方に届きます。
 
-- 発話の順序を決めるのは `publishSpeech` だけです。会話は `onSpeech` で結果を受け取り、世代と履歴を合わせます。停止は epoch を 1 増やした cancelAll です。
+- 会話は `onSpeech` で発話の結果を受け取り、世代と履歴を合わせます。
 - 推論は別スレッドです。`steady` が worker の終了を検出し、作り直して同じ依頼を一度だけやり直します。sessionId と履歴は会話側に残ります。
 - 作り直せない場合と、20 秒で返答がない場合は `disconnected` を返します。`/say`、手動固定、シーンの操作には影響しません。次の `/talk` か `/hear` で再び作り直します。
+
+## 音声
+
+start、end、cancelAll を出すのは `Speech` だけです。`publishSpeech` がその順に seq を付け、画面と会話へ渡します。停止の要求も `Speech.cancelAll` を通ります。
+
+- 返答は1件ずつ合成し、できた順ではなく受け付けた順に鳴らします。声の前の無音は 30 ms を残して除きます。start の caption は全文で、audioId は utteranceId と同じです。
+- 合成が終わると開始時刻を 300 ms 以上先に決め、出力側だけに `reserve` イベント `{sessionId, epoch, utteranceId, audioId}` を送ります。同時に `GET /audio/{audioId}` が読めるようになります。後から接続した出力には、過去の予約を送りません。
+- `/talk`、`/hear`、`/say` の応答は予約まで待ちます。voice は ready、開始前の失敗を示す failed・timeout、cancelled、受け付けられない場合の full などです。
+- 開始前に失敗した発話は、その1件だけを順番待ちと会話の履歴から外します。epoch は変えず、前後の発話は続けます。イベントは出しません。
+- 口は約 60 Hz で `perform` に渡します。値は声の音量から決め、モデルの実軸に直します。手動固定中は手動の値が優先します。
 
 ## 次の統合単位
 

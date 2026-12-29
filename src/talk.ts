@@ -1,5 +1,6 @@
 import { maxSamples, asrRate, toPcm16k } from './conversation/audio.js'
 import type { Reply, Turn } from './conversation/session.js'
+import type { Voiced } from './live.js'
 
 /** Sends an authenticated request. Throws what the operator should read. */
 export type Ask = (path: string, body: BodyInit) => Promise<Response>
@@ -38,14 +39,24 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
     }
     status.textContent = --waiting && !text ? '返答を待っています…' : text
   }
-  function answered(turn: Turn) {
+  /** Why a line will not be heard, or nothing. */
+  function silent(voice: Voiced | undefined) {
+    if (voice === 'ready') return ''
+    if (voice === 'cancelled' || voice === 'stale') return lost.stale
+    if (voice === 'full') return '順番を待つ発話が多すぎます。終わるのを待つか、「発話を停止」を押してください。'
+    return '声にできなかったため、この発話は取りやめました。もう一度お試しください。'
+  }
+  function answered(turn: Turn & { voice?: Voiced }) {
     if (turn.status === 'dropped') return lost[turn.reason]
     if (turn.status === 'disconnected') {
       return 'AI を使えません。「そのまま話す」と手動操作は続けられます。もう一度送ると接続し直します。'
     }
-    note('相手', turn.heard)
-    note('AI', turn.reply.text)
-    return ''
+    const problem = silent(turn.voice)
+    if (!problem) {
+      note('相手', turn.heard)
+      note('AI', turn.reply.text)
+    }
+    return problem
   }
 
   find<HTMLFormElement>('form').onsubmit = event => {
@@ -56,9 +67,10 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
   }
   find('#say').onclick = () => {
     if (!line.value.trim()) return
-    void request<Reply>('/say', JSON.stringify({ text: line.value }), reply => {
-      note('手動', reply.text)
-      return ''
+    void request<Reply & { voice: Voiced }>('/say', JSON.stringify({ text: line.value }), ({ text, voice }) => {
+      const problem = silent(voice)
+      if (!problem) note('手動', text)
+      return problem
     })
     line.value = ''
   }

@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises'
 import { once } from 'node:events'
 import {
   acceptsSpeech, defaultScene, maxBytes, parts, receiveSpeech, resolvePart, sceneLimits, syncSpeech,
-  type Format, type Inputs, type Model, type ModelId, type OutputStatus, type Pose, type Snapshot,
+  type Format, type Inputs, type Model, type ModelId, type OutputStatus, type Pose, type Reserved, type Snapshot,
   type SpeechEvent, type SpeechPacket, type SpeechState, type Values
 } from './contract.js'
 import { inspectModel } from './model/inspect.js'
@@ -206,6 +206,13 @@ export async function start(controlPort = 17615, outputPort = 17616) {
     return () => { listeners.delete(listener) }
   }
 
+  // The WAV of an utterance that is about to play or playing.
+  let audioOf: (audioId: string) => Uint8Array | undefined = () => undefined
+  function reserve(next: Reserved) {
+    if (next.sessionId !== state.sessionId || next.epoch !== speech.epoch) return
+    for (const [client, { control }] of clients) if (!control) send(client, next, 'reserve')
+  }
+
   function show(next: { model: Model, bytes: Buffer }) {
     const { actor } = state
     if (actor?.model.id !== next.model.id) {
@@ -302,6 +309,11 @@ export async function start(controlPort = 17615, outputPort = 17616) {
           res.writeHead(hear(id!, session!, { modelId: modelId!, attempt: Number(attempt), shown: result === 'shown' })).end()
           return
         }
+        const audio = control ? undefined : url.startsWith('/audio/') ? audioOf(url.slice(7)) : undefined
+        if (audio) {
+          res.writeHead(200, { 'Content-Type': 'audio/wav' }).end(audio)
+          return
+        }
         if (url === '/events') {
           const id = randomUUID()
           res.writeHead(200, { 'Content-Type': 'text/event-stream' })
@@ -373,6 +385,9 @@ export async function start(controlPort = 17615, outputPort = 17616) {
       perform,
       publishSpeech,
       onSpeech,
+      /** Announces audio to the outputs. serveAudio says what they may read: nothing that has ended or was cancelled. */
+      reserve,
+      serveAudio: (read: typeof audioOf) => { audioOf = read },
       /**
        * Answers POST on the control side only. limit is the size of the body in bytes. What run returns is sent as
        * JSON to the page that asked and to nobody else. It may throw a Refusal.

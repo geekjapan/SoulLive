@@ -15,7 +15,13 @@ if (!model) throw Error('npm run verify:talk -- MODEL.inx')
 const models = resolve(process.env.SOULLIVE_MODELS ?? '.runtime/chibi')
 const speaker = await load('chibi-tts:int4', { base: pathToFileURL(models + '/') })
 const workers = []
-process.on('worker', worker => workers.push(worker))
+process.on('worker', worker => {
+  workers.push(worker)
+  names.set(worker, worker.threadName)
+})
+// The voice has a worker of its own. A worker that has ended has no name left, so the names are kept.
+const names = new Map()
+const talkers = () => workers.filter(worker => names.get(worker) === 'talk')
 
 const place = await mkdtemp(join(tmpdir(), 'soullive-talk-'))
 const link = join(place, 'models')
@@ -69,6 +75,10 @@ try {
   assert.equal(await choose(desk, model), '')
   const items = () => desk.locator('#talk-log li').allInnerTexts()
   const status = () => desk.locator('#talk-status').innerText()
+  /** Waits until everything that was started has been spoken to its end. */
+  const spokenOut = async count => {
+    while (spoken.filter(({ kind }) => kind === 'end').length < count) await new Promise(resolve => setTimeout(resolve, 20))
+  }
   const turn = async act => {
     const before = (await items()).length
     const began = performance.now()
@@ -83,7 +93,22 @@ try {
     await desk.locator('#line').press('Enter')
   }
   const results = {}
+  await output.bringToFront()
+  await output.evaluate(() => {
+    window.mouths = []
+    requestAnimationFrame(function frame() {
+      const value = Number(document.querySelector('canvas').dataset.mouth)
+      if (value !== window.mouths.at(-1)) window.mouths.push(value)
+      requestAnimationFrame(frame)
+    })
+  })
   results.text = await turn(type('こんにちは。今日は歌の話をしよう。'))
+  await spokenOut(1)
+  await until(output, () => Number(document.querySelector('canvas').dataset.mouth) === 0)
+  const mouths = await output.evaluate(() => window.mouths)
+  results.mouth = { values: mouths.length, max: Math.max(...mouths) }
+  assert(mouths.length > 20 && results.mouth.max > 0.5, JSON.stringify(results.mouth))
+  await desk.bringToFront()
 
   await desk.getByText('マイクを開始').click()
   await desk.locator('#microphone').filter({ hasText: '入力中' }).waitFor()
@@ -97,23 +122,25 @@ try {
   results.history = await turn(type('さっき好きだと言ったものをもう一度教えて。'))
   assert.equal(joined.conversation.history().length, 6)
   const { sessionId } = live.snapshot()
+  await spokenOut(3)
 
   // The worker ends while nothing is asked, and then in the middle of an answer.
-  assert.equal(workers.length, 1)
-  await workers.at(-1).terminate()
+  assert.equal(talkers().length, 1)
+  await talkers().at(-1).terminate()
   results.afterCrash = await turn(type('まだ聞こえる？'))
   results.duringCrash = await turn(async () => {
     await type('好きな食べ物を教えて。')()
     await new Promise(resolve => setTimeout(resolve, 100))
-    await workers.at(-1).terminate()
+    await talkers().at(-1).terminate()
   })
-  assert.equal(workers.length, 3)
+  assert.equal(talkers().length, 3)
   assert.equal(joined.conversation.history().length, 8)
   assert.equal(live.snapshot().sessionId, sessionId)
 
   // It cannot be opened again: manual work goes on, and the conversation comes back with its history.
+  await spokenOut(5)
   await rename(link, link + '-away')
-  await workers.at(-1).terminate()
+  await talkers().at(-1).terminate()
   await type('返事できる？')()
   await desk.locator('#talk-status').filter({ hasText: 'AI を使えません。' }).waitFor()
   await desk.locator('#line').fill('ここからは手動で話します。')
@@ -126,6 +153,8 @@ try {
   results.back = await turn(type('おかえり。'))
   assert.deepEqual(joined.conversation.history().slice(0, 6), kept.slice(2))
 
+  await spokenOut(7)
+
   await type('この返事は途中で止めます。長めに話してください。')()
   await new Promise(resolve => setTimeout(resolve, 50))
   await desk.getByText('発話を停止').click()
@@ -133,6 +162,7 @@ try {
   assert.equal(live.snapshot().speech.epoch, 1)
   results.afterStop = await turn(type('止めてごめんね。次は短く話そう。'))
   assert.equal(await status(), '')
+  await spokenOut(8)
 
   await desk.evaluate(() => window.unplug())
   await desk.locator('#microphone').filter({ hasText: '接続が切れました' }).waitFor()

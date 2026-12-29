@@ -108,6 +108,17 @@ export interface ManualCommand {
   value: number | null
 }
 
+/**
+ * Tells the outputs that GET /audio/{audioId} answers from now until the utterance ends or is cancelled, so that its
+ * audio can be loaded before the start. It says nothing about the time of the start.
+ */
+export interface Reserved {
+  sessionId: string
+  epoch: number
+  utteranceId: string
+  audioId: string
+}
+
 /** Output pages connected now, and how many of them could not show the current model. Only the control side gets this. */
 export interface OutputStatus {
   connected: number
