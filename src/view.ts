@@ -17,6 +17,7 @@ let reported: string | undefined
 let reporting = false
 let loading = false
 let ticking = false
+let waiting = false
 
 function release(old: Player | undefined) {
   try {
@@ -37,7 +38,7 @@ function connect() {
   events.onmessage = event => {
     latest = JSON.parse(event.data)
     window.dispatchEvent(new CustomEvent('snapshot', { detail: latest }))
-    void display()
+    soon()
   }
   events.onerror = () => message('切断しました。サービスへの再接続を待っています。')
   events.addEventListener('outputs', event => {
@@ -165,6 +166,19 @@ async function display() {
     loading = false
     if (attemptOf(latest) !== attempt) void display()
   }
+}
+
+/**
+ * States can arrive faster than a page draws. Drawing each one would leave a queue that keeps clicks and loads waiting,
+ * so whatever has arrived by the next turn is drawn once. A timer also runs in a covered window, unlike a frame.
+ */
+function soon() {
+  if (waiting) return
+  waiting = true
+  setTimeout(() => {
+    waiting = false
+    void display()
+  })
 }
 
 function drawLatest(target: Player) {

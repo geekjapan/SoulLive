@@ -327,6 +327,40 @@ const cases = {
     })
     assert.deepEqual(result, Array(3).fill('rgba(0, 0, 0, 0)'))
     return result
+  },
+
+  async 'updates faster than drawing do not hold up a model change'(session) {
+    const { output, desk } = await ready(session)
+    const { live } = session
+    for (const page of [desk, output]) {
+      await page.evaluate(() => {
+        window.updates = 0
+        window.addEventListener('snapshot', () => window.updates++)
+        window.draws = 0
+        window.addEventListener('pose', () => window.draws++)
+      })
+    }
+    const timer = setInterval(() => {
+      const utteranceId = crypto.randomUUID()
+      for (const kind of ['start', 'end']) live.publishSpeech(live.sessionId, { kind, utteranceId, epoch: 0, atMs: live.now() })
+    }, 10)
+    const began = performance.now()
+    let ms
+    try {
+      assert.equal(await choose(desk, second), '')
+      await model(output, secondId)
+      ms = Math.round(performance.now() - began)
+    } finally {
+      clearInterval(timer)
+    }
+    const { revision } = live.snapshot()
+    const counts = []
+    for (const page of [desk, output]) {
+      await until(page, last => document.querySelector('canvas').dataset.revision === last, String(revision))
+      counts.push(await page.evaluate(() => ({ updates: window.updates, draws: window.draws })))
+    }
+    assert(counts.every(({ updates, draws }) => draws && draws < updates), JSON.stringify(counts))
+    return { ms, desk: counts[0], output: counts[1] }
   }
 }
 
