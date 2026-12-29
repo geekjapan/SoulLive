@@ -4,8 +4,9 @@ import { channelsOf } from './tracking/face.js'
 import type { Channels } from './tracking/tracker.js'
 
 const frameMs = 1000 / 30
-/** The neutral pose is the mean of this time, so that one blink or a shaky frame does not decide it. */
-const neutralMs = 500
+/** The neutral pose is the mean of the last frames, so that a single shaky one does not decide it. */
+const neutralFrames = 6
+const neutralMs = 2000
 /** Two frames of this length still arrive before the service takes the face for lost. */
 const slowMs = 240
 const missing = '顔追跡のファイルがありません。端末で npm run face を実行し、SoulLive を起動し直してください。'
@@ -79,7 +80,7 @@ export function mountCamera(host: HTMLElement, ask: Ask, closed: (event: 'ended'
         if (video.currentTime !== last) {
           last = video.currentTime
           const channels = channelsOf(detector.detectForVideo(video, at))
-          recent = recent.filter(sample => at - sample.at < neutralMs)
+          recent = recent.filter(sample => at - sample.at < neutralMs).slice(1 - neutralFrames)
           if (channels) {
             recent.push({ at, channels })
             await ask('/track', JSON.stringify({ channels, ageMs: performance.now() - at }))
