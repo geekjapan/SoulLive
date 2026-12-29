@@ -1,4 +1,7 @@
 import { resolvePart, type Axis, type Inputs, type Part, type Source } from '../contract.js'
+import { createSpeechMouth, type PerformanceSpeechEvent, type SpeechMouthSample } from './speech.js'
+
+export type { PerformanceSpeechEvent, SpeechMouthSample } from './speech.js'
 
 /** Raw tracker values at the low, neutral and high calibration poses. */
 export interface TrackingCalibration {
@@ -16,6 +19,7 @@ export interface TrackingBinding {
 }
 
 export type PerformanceBindings = Partial<Record<Part, { axis: Axis, tracking?: TrackingBinding }>>
+type ConfiguredBinding = { part: Part, axis: Axis, tracking?: TrackingBinding }
 
 export interface TrackingTiming {
   /** A part times out this many milliseconds after its last valid sample. */
@@ -25,6 +29,7 @@ export interface TrackingTiming {
 }
 
 export interface TrackingFrame {
+  sessionId: string
   /** Capture time on the same session clock as PerformanceTick.atMs. */
   atMs: number
   channels: Readonly<Partial<Record<string, number>>>
@@ -35,8 +40,9 @@ export interface PerformanceTick {
   atMs: number
   frame?: TrackingFrame
   inputs?: Omit<Inputs, 'tracking'>
-  /** Model-axis value for the currently active utterance. Clear on end or cancel. */
-  speechMouth?: number
+  speechEvent?: PerformanceSpeechEvent
+  /** Supply the current model-axis value while the utterance is playing. */
+  speechMouth?: SpeechMouthSample
 }
 
 export type PerformancePose = Partial<Record<Part, {
@@ -95,19 +101,8 @@ function trackingValue(track: Track, atMs: number, fallback: number, timing: Tra
   return lerp(lastValue, fallback, sinceLoss / timing.returnMs)
 }
 
-/** Create one instance per model, tracker and session clock. Recreate it when bindings change. */
-export function createPerformance(
-  bindings: PerformanceBindings,
-  { timeoutMs = 150, returnMs = 250, acquireMs = 120 }: Partial<TrackingTiming> = {}
-) {
-  if (!finite(timeoutMs) || timeoutMs <= 0
-      || !finite(returnMs) || returnMs < 0
-      || !finite(acquireMs) || acquireMs < 0) {
-    throw new RangeError('Invalid tracking timing')
-  }
-  const timing = { timeoutMs, returnMs, acquireMs }
-
-  const configured = parts.flatMap<{ part: Part, axis: Axis, tracking?: TrackingBinding }>(part => {
+function configureBindings(bindings: PerformanceBindings) {
+  return parts.flatMap<ConfiguredBinding>(part => {
     const binding = bindings[part]
     if (!binding) return []
     const axis = { ...binding.axis }
@@ -121,18 +116,39 @@ export function createPerformance(
     }
     return [{ part, axis, tracking: { ...tracking, calibration: { ...tracking.calibration } } }]
   })
+}
 
-  const tracks: Partial<Record<Part, Track>> = {}
+/** Create one instance per session clock. */
+export function createPerformance(
+  sessionId: string,
+  bindings: PerformanceBindings,
+  { timeoutMs = 150, returnMs = 250, acquireMs = 120 }: Partial<TrackingTiming> = {}
+) {
+  if (!finite(timeoutMs) || timeoutMs <= 0
+      || !finite(returnMs) || returnMs < 0
+      || !finite(acquireMs) || acquireMs < 0) {
+    throw new RangeError('Invalid tracking timing')
+  }
+  const timing = { timeoutMs, returnMs, acquireMs }
+
+  let configured = configureBindings(bindings)
+  let tracks: Partial<Record<Part, Track>> = {}
+  const resolveSpeechMouth = createSpeechMouth(sessionId)
   let lastTickAtMs = 0
   let lastFrameAtMs = -1
 
   return {
-    update({ atMs, frame, inputs, speechMouth }: PerformanceTick): PerformancePose {
+    setBindings(bindings: PerformanceBindings) {
+      configured = configureBindings(bindings)
+      tracks = {}
+    },
+    update({ atMs, frame, inputs, speechEvent, speechMouth }: PerformanceTick): PerformancePose {
       if (!finite(atMs) || atMs < lastTickAtMs) throw new RangeError('Invalid performance tick time')
       lastTickAtMs = atMs
-      const freshFrame = frame && finite(frame.atMs) && frame.atMs >= 0 && frame.atMs > lastFrameAtMs
+      const freshFrame = frame?.sessionId === sessionId && finite(frame.atMs) && frame.atMs >= 0 && frame.atMs > lastFrameAtMs
         && frame.atMs <= atMs && atMs - frame.atMs < timeoutMs ? frame : undefined
       if (freshFrame) lastFrameAtMs = freshFrame.atMs
+      const voicedMouth = resolveSpeechMouth(atMs, speechEvent, speechMouth)
 
       const pose: PerformancePose = {}
       for (const { part, axis, tracking } of configured) {
@@ -161,7 +177,7 @@ export function createPerformance(
           if (tracked !== undefined) partInputs.tracking = { [part]: tracked }
         }
 
-        const resolved = resolvePart(part, partInputs, finite(speechMouth) ? speechMouth : undefined)
+        const resolved = resolvePart(part, partInputs, voicedMouth)
         pose[part] = {
           uuid: axis.uuid,
           value: resolved ? clamp(resolved.value, axis.min, axis.max) : axis.rest,
