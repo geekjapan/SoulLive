@@ -16,7 +16,8 @@
     "fixture": "node tools/fixture.mjs",
     "verify": "node tools/runtime.mjs --check && node tools/verify.mjs",
     "verify:failures": "node tools/runtime.mjs --check && node tools/verify-failures.mjs",
-    "verify:iki": "node tools/runtime.mjs --check && node src/model/verify-iki.mjs"
+    "verify:iki": "node tools/runtime.mjs --check && node src/model/verify-iki.mjs",
+    "verify:operator": "node tools/runtime.mjs --check && node src/operator/verify.mjs"
   },
   "dependencies": {
     "@ikijs/engine": "0.17.2",

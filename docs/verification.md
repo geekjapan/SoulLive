@@ -42,6 +42,7 @@ npm run verify -- "$work/stella.inx" "$work/check-inx" 300,270,350,300
 npm run verify -- "$work/stella.inp" "$work/check-inp" 300,270,350,300
 npm run verify -- "$work/stella.iki" "$work/check-iki" 290,253,355,315
 npm run verify:iki -- "$work/stella.iki"
+npm run verify:operator -- "$work/check-operator" "$work/stella.inx"
 npm run verify:failures -- "$work/stella.inp" "$work/stella.inx"
 ```
 
@@ -55,7 +56,7 @@ Chromium はサンドボックスを有効にして起動します。使えな�
 - 出力と操作プレビューの両方で、背景 RGB (240,232,224) と (16,24,32) に重ねた画面を撮り、キャンバスの乗算済み RGB ＋ 背景色 × (1 − α) との差が全画素で 2 以内か調べます。透明・半透明・不透明の画素がすべて必要です。
 - 壊れた入力を選択した後も前の表示を保つことを確認します。PNG は出力先のみに保存し、実データはコミットしません。
 
-`verify:iki` は Stella の原本だけが対象です。確認の範囲は [Iki の説明](../src/model/iki-integration.md#確認)にあります。
+`verify:iki` は Stella の原本だけが対象です。確認の範囲は [Iki の説明](../src/model/iki-integration.md#確認)にあります。`verify:operator` は[操作部品の説明](../src/operator/integration.md#確認)のとおりです。
 
 `verify:failures` は、正常なモデルを表示した後に失敗を1種類ずつ起こします。末尾に 0～18 を付けると1件だけ実行できます。
 

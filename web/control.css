@@ -5,7 +5,8 @@ header, p, label { color: #b5c4d8; }
 strong { color: #65edcb; font-size: 24px; margin-right: 16px; letter-spacing: .02em; }
 main { display: grid; grid-template-columns: 1fr min(430px, 45%); gap: 20px; }
 #stage, .panel { border: 1px solid #354358; border-radius: 18px; }
-#stage { width: 100%; height: auto; min-height: 340px; background: repeating-conic-gradient(#293546 0 25%, #202a39 0 50%) 0 0/32px 32px; }
+/* Its size must not follow the panel, which is taller and changes with every notice. */
+#stage { width: 100%; height: auto; aspect-ratio: 1; position: sticky; top: 20px; align-self: start; background: repeating-conic-gradient(#293546 0 25%, #202a39 0 50%) 0 0/32px 32px; }
 .panel { background: #192333; padding: clamp(16px, 2vw, 30px); min-width: 0; }
 h1, h2, legend { margin: 0 0 10px; font-size: 18px; font-weight: 700; }
 input { width: 100%; margin: 12px 0; accent-color: #65edcb; }
@@ -24,5 +25,5 @@ a, output { color: #65edcb; font: 16px monospace; }
 fieldset > button { margin-top: 8px; }
 @media(max-width: 780px) {
   main { grid-template-columns: 100%; }
-  #stage { height: 40vh; min-height: 200px; }
+  #stage { height: 40vh; min-height: 200px; aspect-ratio: auto; }
 }

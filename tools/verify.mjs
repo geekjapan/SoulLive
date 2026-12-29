@@ -17,8 +17,9 @@ const { live, errors, browser, args, post } = session
 try {
   const output = await session.output()
   const desk = await session.desk()
-  await until(desk, () => document.querySelector('a').href)
-  assert.equal(await desk.locator('a').getAttribute('href'), live.output)
+  // Only the address without the key is offered for OBS.
+  await desk.getByText('URL をコピー').waitFor()
+  assert.equal(await desk.locator('#url').inputValue(), live.output)
   assert.equal(await output.locator('button,input,a,script[src="/control.js"]').count(), 0)
   assert.equal(await choose(desk, file), '')
   await desk.screenshot({ path: dir + '/desk.png' })

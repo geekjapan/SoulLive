@@ -1,6 +1,7 @@
 import { maxBytes, type ManualCommand, type OutputStatus, type Snapshot } from './contract.js'
 import { inspectModel } from './model/inspect.js'
 import { openPlayer } from './model/player.js'
+import { mountOperator } from './operator/panel.js'
 
 const key = location.hash.slice(1)
 const input = document.querySelector<HTMLInputElement>('#file')!
@@ -20,11 +21,6 @@ if (!key) {
   input.disabled = true
   statusText.textContent = '起動時の操作用 URL を開いてください。'
 }
-fetch('/output-url').then(response => response.text()).then(url => {
-  const link = document.querySelector('a')!
-  link.href = url
-  link.textContent = url
-})
 
 const tooLarge = 'ファイルの上限は 32 MiB です。'
 const unreachable = 'サービスに接続できません。SoulLive が起動しているか確認し、もう一度操作してください。'
@@ -124,9 +120,23 @@ function showMouth() {
   if (!pending) slider.value = String(value)
   result.value = value.toFixed(2)
 }
+const operator = mountOperator(document.querySelector<HTMLElement>('#operator')!, {
+  outputUrl: async () => (await fetch('/output-url')).text(),
+  async applyScene(placement) {
+    const { ok, status } = await fetch('/scene',
+      { method: 'POST', headers: { 'X-Control-Key': key }, body: JSON.stringify(placement) })
+    return ok ? 'ok' : status === 403 ? 'forbidden' : 'failed'
+  }
+})
 window.addEventListener('snapshot', event => {
-  current = (event as CustomEvent<Snapshot>).detail.actor?.model.id
+  const { detail } = event as CustomEvent<Snapshot>
+  current = detail.actor?.model.id
   enable()
+  operator.snapshot(detail)
+})
+// EventSource connects again by itself unless it is closed.
+window.addEventListener('disconnect', event => {
+  operator.link((event as CustomEvent<number>).detail === EventSource.CLOSED ? 'closed' : 'lost')
 })
 window.addEventListener('pose', event => {
   actor = (event as CustomEvent<Snapshot>).detail.actor
