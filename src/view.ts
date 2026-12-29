@@ -1,4 +1,4 @@
-import type { OutputStatus, Part, Snapshot } from './contract.js'
+import type { Part, Snapshot } from './contract.js'
 import { openPlayer, type Player } from './model/player.js'
 
 type Shown = Snapshot & { actor: NonNullable<Snapshot['actor']> }
@@ -25,6 +25,7 @@ let reporting = false
 let loading = false
 let ticking = false
 let waiting = false
+let yielding = false
 let offline = false
 let notice = ''
 
@@ -39,10 +40,10 @@ function release(old: Player | undefined) {
 
 function connect() {
   const events = new EventSource('/events')
-  events.addEventListener('client', event => {
-    client = JSON.parse(event.data).id
-    reported = undefined
-    void report()
+  // The output page has more to do with these. See output.ts.
+  for (const name of ['client', 'outputs', 'speech', 'reserve', 'voice']) events.addEventListener(name, event => {
+    if (name === 'speech') speechFirst()
+    window.dispatchEvent(new CustomEvent(name, { detail: JSON.parse(event.data) }))
   })
   events.onmessage = event => {
     latest = JSON.parse(event.data)
@@ -53,9 +54,6 @@ function connect() {
     offline = type === 'error'
     message(notice)
     if (offline) window.dispatchEvent(new CustomEvent('disconnect', { detail: events.readyState }))
-  })
-  events.addEventListener('outputs', event => {
-    window.dispatchEvent(new CustomEvent<OutputStatus>('outputs', { detail: JSON.parse(event.data) }))
   })
 }
 
@@ -155,7 +153,7 @@ function tick() {
     return
   }
   try {
-    paint(player, shown)
+    if (!yielding) paint(player, shown)
     requestAnimationFrame(tick)
   } catch (error) {
     ticking = false
@@ -230,9 +228,30 @@ function soon() {
   if (waiting) return
   waiting = true
   setTimeout(() => {
+    // speechFirst goes on with it, or already has.
+    if (yielding || !waiting) return
     waiting = false
     void display()
   })
+}
+
+/**
+ * Speech changes the caption, and the picture that follows takes a while to draw. The browser shows the caption first and
+ * draws after that. A covered window has no frames, so there the drawing goes on by itself.
+ */
+function speechFirst() {
+  if (yielding) return
+  yielding = true
+  const go = () => {
+    if (!yielding) return
+    yielding = false
+    clearTimeout(limit)
+    if (!waiting) return
+    waiting = false
+    void display()
+  }
+  const limit = setTimeout(go, 50)
+  requestAnimationFrame(() => setTimeout(go))
 }
 
 function drawLatest(target: Player) {
@@ -241,5 +260,10 @@ function drawLatest(target: Player) {
   return state
 }
 
+window.addEventListener('client', event => {
+  client = (event as CustomEvent<{ id: string }>).detail.id
+  reported = undefined
+  void report()
+})
 connect()
 new ResizeObserver(() => void display()).observe(mount)
