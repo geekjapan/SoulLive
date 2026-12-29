@@ -262,6 +262,9 @@ export async function start(controlPort = 17615, outputPort = 17616) {
       routes.set('/control.js', 'dist/src/control.js')
       routes.set('/control.css', 'web/control.css')
       routes.set('/contract.js', 'dist/src/contract.js')
+      routes.set('/operator/panel.js', 'dist/src/operator/panel.js')
+      routes.set('/operator/logic.js', 'dist/src/operator/logic.js')
+      routes.set('/operator/operator.css', 'web/operator/operator.css')
       routes.set('/model/inspect.js', 'dist/src/model/inspect.js')
     }
     const server = createServer(async (req, res) => {

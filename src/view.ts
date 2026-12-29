@@ -45,6 +45,7 @@ function connect() {
   for (const type of ['open', 'error']) events.addEventListener(type, () => {
     offline = type === 'error'
     message(notice)
+    if (offline) window.dispatchEvent(new CustomEvent('disconnect', { detail: events.readyState }))
   })
   events.addEventListener('outputs', event => {
     window.dispatchEvent(new CustomEvent<OutputStatus>('outputs', { detail: JSON.parse(event.data) }))
