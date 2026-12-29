@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { createHash } from 'node:crypto'
 import { request } from 'node:http'
+import { connect } from 'node:net'
 import { start } from '../src/server.js'
 import { maxBytes, receiveSpeech, syncSpeech, type OutputStatus, type Snapshot, type SpeechPacket } from '../src/contract.js'
 import { eye, header, yaw } from './header.js'
@@ -104,6 +105,38 @@ test('Host 不一致・大きすぎる入力・形式の取り違えを拒否し
   // The address names the reader. A Soul2D file must not fall through from one to another.
   assert.equal(await post('/model/iki', header()), 400)
   assert.equal((await (await listen(live.output + 'events')).state()).revision, 1)
+})
+
+test('大きな本文を拒否しても、送り終えてから読む相手に理由の番号が毎回届く', async t => {
+  const { live, origin, headers, load } = await open(t)
+  await load(header())
+  const before = live.snapshot().revision
+  const { host, port } = new URL(origin)
+  // Browsers look at the answer only after the last byte went out. A connection closed before that hides the answer.
+  const send = async (size: number, key: string) => {
+    const socket = connect(Number(port), '127.0.0.1')
+    const done = new Promise(resolve => socket.on('close', resolve))
+    let answer = ''
+    let error: Error | undefined
+    socket.on('error', reason => { error = reason })
+    socket.on('data', data => { answer += data })
+    const write = (data: Buffer | string) => new Promise(resolve => socket.write(data, resolve))
+    await write(`POST /model/inx HTTP/1.1\r\nHost: ${host}\r\nOrigin: ${origin}\r\nX-Control-Key: ${key}\r\nContent-Length: ${size}\r\n\r\n`)
+    for (let left = size; left > 0; left -= 1 << 20) {
+      await write(Buffer.alloc(Math.min(left, 1 << 20)))
+      await new Promise(resolve => setTimeout(resolve, 1))
+    }
+    // The same connection still answers, so the refused body was read to its end.
+    await write(`GET /output-url HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`)
+    await done
+    assert.equal(error, undefined)
+    return [...answer.matchAll(/^HTTP\/1\.1 (\d+)/gm)].map(match => Number(match[1]))
+  }
+  const key = headers['X-Control-Key']
+  for (const [size, auth, code] of [[8 << 20, '0'.repeat(64), 403], [maxBytes + 1, key, 413]] as const) {
+    for (const answers of await Promise.all(Array.from({ length: 6 }, () => send(size, auth)))) assert.deepEqual(answers, [code, 200])
+  }
+  assert.equal(live.snapshot().revision, before)
 })
 
 test('描画の確認前は現在のモデルを保ち、同時投入では最後の候補だけを確定できる', async t => {

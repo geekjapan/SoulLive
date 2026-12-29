@@ -267,8 +267,9 @@ export async function start(controlPort = 17615, outputPort = 17616) {
     const server = createServer(async (req, res) => {
       const url = req.url ?? ''
       const fail = (status: number) => {
-        // Close instead of reading a body that was refused.
-        if (!req.complete) res.setHeader('Connection', 'close')
+        // A browser reads the answer only after sending the whole body, so what was refused is read and thrown away.
+        let left = 2 * maxBytes
+        if (!req.complete) req.on('data', chunk => { if ((left -= chunk.length) < 0) req.destroy() })
         res.writeHead(status).end()
       }
       res.setHeader('Cache-Control', 'no-store')

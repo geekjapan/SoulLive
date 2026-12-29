@@ -18,6 +18,8 @@ let reporting = false
 let loading = false
 let ticking = false
 let waiting = false
+let offline = false
+let notice = ''
 
 function release(old: Player | undefined) {
   try {
@@ -40,14 +42,19 @@ function connect() {
     window.dispatchEvent(new CustomEvent('snapshot', { detail: latest }))
     soon()
   }
-  events.onerror = () => message('切断しました。サービスへの再接続を待っています。')
+  for (const type of ['open', 'error']) events.addEventListener(type, () => {
+    offline = type === 'error'
+    message(notice)
+  })
   events.addEventListener('outputs', event => {
     window.dispatchEvent(new CustomEvent<OutputStatus>('outputs', { detail: JSON.parse(event.data) }))
   })
 }
 
+/** Says how the drawing went. While the service is away that comes first, however often the page draws meanwhile. */
 function message(text: string) {
-  if (status) status.textContent = text
+  notice = text
+  if (status) status.textContent = offline ? '切断しました。サービスへの再接続を待っています。' : text
 }
 
 function settle({ sessionId, actor }: Shown, result: 'shown' | 'failed') {

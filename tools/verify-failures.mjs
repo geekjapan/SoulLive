@@ -1,7 +1,10 @@
 // Failure injection in a real browser. Each case starts its own service and leaves a working model on screen first.
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import { readFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { crc32 } from 'node:zlib'
+import { start } from '../dist/src/server.js'
 import { choose, open, read, sha, until } from './browser.mjs'
 
 const [first, second, only] = process.argv.slice(2)
@@ -140,6 +143,17 @@ async function reports(page, hash, result, act) {
   const response = page.waitForResponse(response => told(response, hash.slice(7), result))
   await act()
   return (await response).status()
+}
+
+/** Sends a model twelve times. The same notice has to come every time. Returns the time of each. */
+async function repeat(desk, notice) {
+  const times = []
+  for (let i = 0; i < 12; i++) {
+    const began = performance.now()
+    assert.equal(await choose(desk, i % 2 ? first : second), notice, String(i))
+    times.push(Math.round(performance.now() - began))
+  }
+  return times
 }
 
 async function outputFault(session, name) {
@@ -457,6 +471,65 @@ const cases = {
       assert.equal(await desk.getByText('前のモデルに戻す').isVisible(), false)
       assert.equal(await session.post('/model/restore', { modelId: id }), 409)
       assert.equal(session.live.snapshot().actor.model.id, id)
+    }
+  },
+
+  async 'a service that is away or goes away during a send is reported in Japanese until it returns'(session) {
+    const { desk } = await ready(session)
+    const text = () => desk.locator('#status').innerText()
+    const lost = '切断しました。サービスへの再接続を待っています。'
+    const down = 'サービスに接続できません。SoulLive が起動しているか確認し、もう一度操作してください。'
+    session.live.close()
+    await until(desk, lost => document.querySelector('#status').textContent === lost, lost)
+    // Drawing again, here for a new size, is no reason to take the notice away.
+    for (const width of [1000, 1080]) {
+      await desk.setViewportSize({ width, height: 720 })
+      await desk.waitForTimeout(700)
+      assert.equal(await text(), lost)
+    }
+    const ms = { stopped: await repeat(desk, down) }
+    // The service goes away in the middle of each upload. Everything else still arrives.
+    const parts = await start(0, 0)
+    let cut = 0
+    const broken = createServer(async (req, res) => {
+      let size = 0
+      if (req.url === '/events') return req.destroy()
+      if (req.method === 'POST') {
+        return req.on('error', () => {}).on('data', data => { if ((size += data.length) > 100000 && !req.destroyed) cut++, req.destroy() })
+      }
+      const part = await fetch(new URL(req.url, parts.control))
+      res.writeHead(part.status, { 'Content-Type': part.headers.get('content-type') }).end(Buffer.from(await part.arrayBuffer()))
+    }).listen(new URL(session.live.control).port, '127.0.0.1')
+    await once(broken, 'listening')
+    ms.cut = await repeat(desk, down)
+    assert(cut >= 12, String(cut))
+    assert.equal(await text(), lost)
+    broken.closeAllConnections()
+    broken.close()
+    await once(broken, 'close')
+    parts.close()
+    return ms
+  },
+
+  async 'the key of an earlier start is refused in Japanese until the new address is opened'(session) {
+    const { output, desk } = await ready(session)
+    session.live.close()
+    const live = await start(...[session.live.control, session.live.output].map(url => Number(new URL(url).port)))
+    try {
+      await until(desk, () => document.querySelector('#status').textContent === 'モデルを選択してください。')
+      const ms = await repeat(desk, '起動時の新しい操作用 URL を開いてください。')
+      assert.equal(live.snapshot().actor, null)
+      const big = { name: 'big.inx', mimeType: 'application/octet-stream', buffer: Buffer.alloc((32 << 20) + 1) }
+      assert.equal(await choose(desk, big), 'ファイルの上限は 32 MiB です。')
+      // The new address differs only behind the #. The page must not keep the old key.
+      await desk.goto(live.control)
+      await until(desk, () => !document.querySelector('#notice').textContent && document.querySelector('#status').textContent)
+      assert.equal(await choose(desk, second), '')
+      await model(output, secondId)
+      assert.equal(live.snapshot().actor.model.id, secondId)
+      return { ms }
+    } finally {
+      live.close()
     }
   }
 }

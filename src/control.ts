@@ -14,6 +14,8 @@ let actor: Snapshot['actor'] = null
 /** What the service holds now. The two differ while a model is loading and after this page could not draw it. */
 let current: string | undefined
 
+// Another address differs only behind the #, which alone would leave the old key in use.
+window.addEventListener('hashchange', () => location.reload())
 if (!key) {
   input.disabled = true
   statusText.textContent = '起動時の操作用 URL を開いてください。'
@@ -24,9 +26,13 @@ fetch('/output-url').then(response => response.text()).then(url => {
   link.textContent = url
 })
 
+const tooLarge = 'ファイルの上限は 32 MiB です。'
+const unreachable = 'サービスに接続できません。SoulLive が起動しているか確認し、もう一度操作してください。'
 async function post(path: string, body: BodyInit) {
   const response = await fetch(path, { method: 'POST', headers: { 'X-Control-Key': key }, body })
+    .catch(() => { throw Error(unreachable) })
   if (response.status === 403) throw Error('起動時の新しい操作用 URL を開いてください。')
+  if (response.status === 413) throw Error(tooLarge)
   if (!response.ok) throw Error('変更できません。現在のモデルを確認してください。')
   return response
 }
@@ -47,7 +53,7 @@ input.onchange = async () => {
     if (format !== 'inp' && format !== 'inx' && format !== 'iki') {
       throw Error('INP、INX または IKI を選択してください。')
     }
-    if (file.size > maxBytes) throw Error('ファイルの上限は 32 MiB です。')
+    if (file.size > maxBytes) throw Error(tooLarge)
     const bytes = new Uint8Array(await file.arrayBuffer())
     const rig = await inspectModel(bytes, format)
     // Opening includes a first drawing, so the file is not even sent when this browser cannot show it.
@@ -62,7 +68,8 @@ input.onchange = async () => {
     await post('/model/commit', JSON.stringify({ modelId }))
     statusText.textContent = ''
   } catch (error) {
-    report(error)
+    // Opening a model also reads parts of the engine from the service. Without it the error says nothing useful.
+    report(await fetch('/output-url').then(() => error, () => Error(unreachable)))
   } finally {
     input.value = ''
     input.disabled = false
