@@ -577,8 +577,6 @@ test('応答しない担当は待ち続け、相手が接続を閉じた後の�
     return { events, ask }
   }
   const [first, second] = [await page(), await page()]
-  // The pages of an earlier service could still sound until here.
-  await new Promise(resolve => setTimeout(resolve, leaseMs + guardMs + 50))
   assert.equal(await post('/voice', { output: 1 }), 204)
   assert('sinceMs' in await first.ask('off'))
   assert.equal(await post('/voice', { output: 2 }), 204)
@@ -597,4 +595,58 @@ test('応答しない担当は待ち続け、相手が接続を閉じた後の�
   await second.events.until('voice')
   assert('sinceMs' in await second.ask('off'))
   await voice(({ state }) => state === 'ready')
+})
+
+test('サービスが起動し直しても、前の担当の停止か終了を確認するまで次の画面へ渡さない', async t => {
+  let saved: string | undefined
+  const memory = { load: () => saved, save: (id: string | undefined) => { saved = id } }
+  async function run() {
+    const live = await start(0, 0, memory)
+    t.after(live.close)
+    const { origin, hash } = new URL(live.control)
+    const post = async (path: string, output: number | null) => (await fetch(origin + path,
+      { method: 'POST', headers: { Origin: origin, 'X-Control-Key': hash.slice(1) }, body: JSON.stringify({ output }) })).status
+    /** Subscribes like a browser that remembers its last id, and returns that id. */
+    const join = async (before?: string) => {
+      const abort = new AbortController()
+      t.after(() => abort.abort())
+      const { body } = await fetch(live.output + 'events', { signal: abort.signal, ...before && { headers: { 'Last-Event-ID': before } } })
+      const { value } = await body!.getReader().read()
+      return new TextDecoder().decode(value).match(/^id: (.*)$/m)![1]!
+    }
+    let count = 0
+    const ask = async (id: string) => 'sinceMs' in await (await fetch(
+      `${live.output}voice?client=${id}&session=${live.sessionId}&count=${++count}&sound=off&state=ready`)).json()
+    return { live, post, join, ask }
+  }
+  const before = await run()
+  const old = await before.join()
+  assert.equal(await before.post('/voice', 1), 204)
+  assert.equal(saved, undefined)
+  assert.equal(await before.ask(old), true)
+  assert.equal(saved, old)
+  before.live.close()
+
+  const after = await run()
+  const next = await after.join()
+  assert.equal(await after.post('/voice', 2), 204)
+  assert.equal(await after.ask(next), false)
+  assert.equal(await after.post('/voice/ended', 1), 409)
+  // The old page still runs. It comes back as itself and says that it is silent.
+  assert.equal(await after.join(old), old)
+  assert.equal(await after.ask(old), false)
+  assert.equal(saved, undefined)
+  assert.equal(await after.ask(next), true)
+  assert.equal(saved, next)
+  after.live.close()
+
+  // This time it does not come back, and the operator confirms that it has ended.
+  const last = await run()
+  const page = await last.join()
+  assert.equal(await last.post('/voice', 2), 204)
+  await new Promise(resolve => setTimeout(resolve, leaseMs + guardMs + 50))
+  assert.equal(await last.ask(page), false)
+  assert.equal(await last.post('/voice/ended', 1), 204)
+  assert.equal(saved, undefined)
+  assert.equal(await last.ask(page), true)
 })

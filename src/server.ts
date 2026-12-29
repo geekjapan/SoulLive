@@ -52,7 +52,10 @@ async function body(req: IncomingMessage, limit: number) {
   return Buffer.concat(chunks)
 }
 
-export async function start(controlPort = 17615, outputPort = 17616) {
+/** Keeps the id of the output that may sound beyond the end of this service. */
+export interface Memory { load(): string | undefined, save(id: string | undefined): void }
+
+export async function start(controlPort = 17615, outputPort = 17616, memory?: Memory) {
   const key = randomBytes(32).toString('hex')
   const started = performance.now()
   const now = () => performance.now() - started
@@ -76,7 +79,14 @@ export async function start(controlPort = 17615, outputPort = 17616) {
   // Every output page of this session by the id of its subscription, which it keeps when it connects again.
   // gone: it closed its last connection itself. A page whose process stands still cannot do that.
   const pages = new Map<string, { number: number, name: string, gone: boolean }>()
-  const turn = new Turn(now)
+  const lastHolder = memory?.load()
+  // It comes back under its id when its browser still runs. Until then only the operator can say that it has ended.
+  if (lastHolder) pages.set(lastHolder, { number: 1, name: '前回の起動', gone: true })
+  const turn = new Turn(now, lastHolder)
+  let remembered = lastHolder
+  function remember() {
+    if (turn.holder !== remembered) memory?.save(remembered = turn.holder)
+  }
 
   const stalled = new WeakSet<ServerResponse>()
   const dropped = new WeakSet<ServerResponse>()
@@ -150,6 +160,7 @@ export async function start(controlPort = 17615, outputPort = 17616) {
   function confirmEnd(number: unknown) {
     if (!turn.mayEnd(holderGone()) || number !== pages.get(turn.holder!)!.number) throw new Refusal(409)
     turn.end()
+    remember()
     askAll()
     reportOutputs()
   }
@@ -377,6 +388,8 @@ export async function start(controlPort = 17615, outputPort = 17616) {
           const online = connectedOutputs().some(client => client.id === id)
           const { holder } = turn
           const granted = turn.ask(id!, Number(count), sound === 'on', online ? ability as Ability : 'hidden')
+          // Before the page hears that it may sound, so that not even a crash loses it.
+          remember()
           // The page that waits for this one need not wait for its own next request.
           if (holder === id && turn.holder !== id) askAll()
           res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(granted ?? {}))
@@ -404,7 +417,7 @@ export async function start(controlPort = 17615, outputPort = 17616) {
           clients.set(res, { control, id })
           if (!control) {
             const page = pages.get(id)
-            if (page) page.gone = false
+            if (page) Object.assign(page, { name: browserName(req.headers['user-agent']), gone: false })
             else pages.set(id, { number: pages.size + 1, name: browserName(req.headers['user-agent']), gone: false })
             send(res, { id }, 'client', id)
           }

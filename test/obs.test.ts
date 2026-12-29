@@ -236,12 +236,11 @@ test('時計の見積もりが途中で良くなっても、鳴っている発�
 // The rest needs a browser and a display, so it runs only on request:
 // SOULLIVE_OBS_EVIDENCE=<new directory> SOULLIVE_OBS_MODEL=<INP or INX> node --test dist/test/obs.test.js
 
-/** Turn with a hand-driven clock, after the time in which pages of an earlier service could still sound. */
+/** Turn with a hand-driven clock. */
 function turnAt() {
-  let nowMs = 0
+  let nowMs = 1000
   const turn = new Turn(() => nowMs)
   const counts = new Map<string, number>()
-  nowMs = leaseMs + guardMs + 1
   return {
     turn,
     pass: (ms: number) => { nowMs += ms },
@@ -333,15 +332,25 @@ test('遅れて届いた古い要求は、新しい許可を終わらせない',
   assert.equal(turn.state, 'waiting')
 })
 
-test('起動直後は、前のサービスが与えた許可の期限まで待つ', () => {
+test('前の起動の担当も、無音と伝えるか操作者が終了を確認するまで待つ', () => {
   let nowMs = 0
-  const turn = new Turn(() => nowMs)
-  turn.select('a')
-  assert.equal(turn.ask('a', 1, false, 'ready'), undefined)
-  nowMs = leaseMs + guardMs
-  assert.equal(turn.ask('a', 2, false, 'ready'), undefined)
-  nowMs++
-  assert(turn.ask('a', 3, false, 'ready'))
+  const early = new Turn(() => nowMs, 'old')
+  const late = new Turn(() => nowMs, 'old')
+  for (const turn of [early, late]) {
+    turn.select('a')
+    assert.equal(turn.ask('a', 1, false, 'ready'), undefined)
+    assert.equal(turn.state, 'waiting')
+    assert.equal(turn.mayEnd(true), false)
+  }
+  nowMs = 3600_000
+  assert.equal(early.ask('a', 2, false, 'ready'), undefined)
+  // Its browser runs again and connects under the same id.
+  assert.equal(early.ask('old', 9, true, 'ready'), undefined)
+  assert.equal(early.ask('old', 10, false, 'ready'), undefined)
+  assert(early.ask('a', 3, false, 'ready'))
+  assert.equal(late.mayEnd(true), true)
+  late.end()
+  assert(late.ask('a', 2, false, 'ready'))
 })
 
 test('鳴らせない理由と、応答がない出力を操作側へ伝える', () => {

@@ -24,15 +24,15 @@ export class Turn {
   /** The last request of each page. A delayed older one must not end a permission that a newer one was given. */
   #counts = new Map<string, number>()
 
-  constructor(now: () => number) {
+  /** previous is the holder that the last service left behind. It may still sound, so it has to be confirmed as well. */
+  constructor(now: () => number, previous?: string) {
     this.#now = now
-    // A page may still sound with the permission of a service that ran here a moment ago. Nobody could confirm its end.
-    this.#lease = { id: '', sinceMs: 0, untilMs: now() + leaseMs }
+    if (previous) this.#lease = { id: previous, sinceMs: 0, untilMs: now() + leaseMs }
   }
 
   get selected() { return this.#selected }
   /** Who may sound, or could not yet be shown to be silent. */
-  get holder() { return this.#lease?.id || undefined }
+  get holder() { return this.#lease?.id }
 
   select(id: string | undefined) {
     if (id === this.#selected) return
@@ -50,7 +50,7 @@ export class Turn {
     if (count <= (this.#counts.get(id) ?? 0)) return
     this.#counts.set(id, count)
     const now = this.#now()
-    if (this.#lease?.id === id && !sounding || this.#lease?.id === '' && this.#overdue) this.#lease = undefined
+    if (this.#lease?.id === id && !sounding) this.#lease = undefined
     if (id !== this.#selected) return
     this.#heardAtMs = now
     this.#ability = ability
