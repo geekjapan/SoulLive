@@ -23,6 +23,7 @@ export async function chibi(runtime: string, models: string): Promise<Chibi> {
   const { name, version } = JSON.parse(await readFile(new URL('package.json', root), 'utf8'))
   if (name !== 'chibi-runtime' || version !== pinned.runtime) throw new Error(`chibi-runtime ${pinned.runtime} が必要です。`)
   const worker = new Worker(new URL('./worker.js', import.meta.url), {
+    name: 'talk',
     workerData: { root: root.href, base: pathToFileURL(models.replace(/\/*$/, '/')).href }
   })
   const waiting = new Map<number, { resolve: (text: string) => void, reject: (error: Error) => void }>()

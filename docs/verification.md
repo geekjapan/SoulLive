@@ -75,7 +75,7 @@ npm run models
 npm run verify:talk -- "$work/stella.inx"
 ```
 
-実際のモデルと操作画面で、文字と音声の会話、履歴、worker の強制終了後の復帰、作り直せない間の手動継続、停止を確認します。マイクの代わりに、合成した日本語音声をページ内の MediaStream に流します。実機のマイクとブラウザの許可は確認しません。音声の時計を動かすため、音声出力（仮想でも可）が必要です。`npm test` の実 chibi 試験は、`SOULLIVE_CHIBI_RUNTIME=node_modules/chibi-runtime`、`SOULLIVE_CHIBI_MODELS` と `SOULLIVE_CHIBI_VOICES` に `.runtime/chibi` を指定すると動きます。
+実際のモデルと操作画面で、文字と音声の会話、履歴、worker の強制終了後の復帰、作り直せない間の手動継続、停止、声に合わせた口の動きを確認します。マイクの代わりに、合成した日本語音声をページ内の MediaStream に流します。実機のマイクとブラウザの許可は確認しません。音声の時計を動かすため、音声出力（仮想でも可）が必要です。`npm test` の実 chibi 試験は、`SOULLIVE_CHIBI_RUNTIME=node_modules/chibi-runtime`、`SOULLIVE_CHIBI_MODELS` と `SOULLIVE_CHIBI_VOICES` に `.runtime/chibi` を指定すると動きます。
 
 ## OBS で別に測る
 

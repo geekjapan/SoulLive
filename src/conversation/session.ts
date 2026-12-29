@@ -123,6 +123,17 @@ export class Conversation {
     return true
   }
 
+  /**
+   * The speech side could not make this utterance. Nobody heard it, so it alone leaves the history. False once it has
+   * started or is unknown.
+   */
+  drop(utteranceId: string): boolean {
+    if (this.#utterances.get(utteranceId) !== 'queued') return false
+    this.#utterances.delete(utteranceId)
+    this.#exchanges = this.#exchanges.filter(exchange => exchange.utteranceId !== utteranceId)
+    return true
+  }
+
   async #turn(input: string | Int16Array, epoch: number, startedAtMs: number): Promise<Turn> {
     const { engines, now, card, allowed, turns } = this.#options
     const stale = { status: 'dropped', reason: 'stale' } as const

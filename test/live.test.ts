@@ -26,6 +26,16 @@ export const load = async () => ({
     return messages.length + '件目'
   }
 })`
+// 200 ms of a tone for every line. The worker cuts nothing, so the clip is as long.
+const tts = `
+export const load = async () => ({
+  sampleRate: 24000, frameMs: 1,
+  speak(text) {
+    if (text === '声にならない') throw Error()
+    while (text === '声が終わらない') {}
+    return { audio: Float32Array.from({ length: 4800 }, (_, i) => 0.3 * Math.sin(i / 5)), sampleRate: 24000 }
+  }
+})`
 const asr = `export const load = async () => ({ recognize: samples => JSON.stringify({ sel: '音声' + samples.length }) })`
 
 async function open(t: TestContext, timeoutMs?: number) {
@@ -34,6 +44,7 @@ async function open(t: TestContext, timeoutMs?: number) {
   await writeFile(join(runtime, 'package.json'), JSON.stringify({ name: 'chibi-runtime', version: '0.6.0' }))
   await writeFile(join(runtime, 'js/llm.mjs'), llm)
   await writeFile(join(runtime, 'js/asr.mjs'), asr)
+  await writeFile(join(runtime, 'js/tts.mjs'), tts)
   const live = await start(0, 0)
   const joined = connect(live, { runtime, models: runtime, ...timeoutMs && { timeoutMs } })
   t.after(async () => {
@@ -48,17 +59,22 @@ async function open(t: TestContext, timeoutMs?: number) {
   const talk = async (text: string) => (await post('/talk', { text })).json()
   const speech: SpeechPacket[] = []
   live.onSpeech(packet => { speech.push(packet) })
-  return { ...joined, live, origin, runtime, headers, post, talk, speech }
+  /** Waits until count utterances have ended. */
+  const ended = async (count: number) => {
+    while (speech.filter(({ kind }) => kind === 'end').length < count) await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  return { ...joined, live, origin, runtime, headers, post, talk, speech, ended }
 }
 
 test('操作側だけから会話し、返答を発話として1件ずつ発行する', async t => {
-  const { live, origin, headers, post, talk, speech } = await open(t)
+  const { live, origin, headers, post, talk, speech, ended } = await open(t)
   const first = await talk(' こんにちは ')
   assert.deepEqual([first.status, first.heard, first.reply.text, first.reply.source], ['replied', 'こんにちは', '1件目', 'ai'])
   const heard = await (await post('/hear', new Uint8Array(Int16Array.of(1, -2, 3).buffer))).json()
   assert.deepEqual([heard.heard, heard.reply.text], ['音声3', '3件目'])
   const said = await (await post('/say', { text: '手動です' })).json()
-  assert.equal(said.source, 'manual')
+  assert.deepEqual([said.source, said.voice, first.voice], ['manual', 'ready', 'ready'])
+  await ended(3)
   assert.deepEqual(speech.map(({ kind, seq }) => kind + seq), ['start1', 'end2', 'start3', 'end4', 'start5', 'end6'])
   assert.deepEqual(speech.filter(packet => packet.kind === 'start').map(packet => packet.caption), ['1件目', '3件目', '手動です'])
 
@@ -80,7 +96,7 @@ test('操作側だけから会話し、返答を発話として1件ずつ発行�
 })
 
 test('worker が落ちても同じセッションと履歴のまま作り直し、次の発話へ続ける', async t => {
-  const { live, conversation, talk, speech } = await open(t)
+  const { live, conversation, talk, speech, ended } = await open(t)
   await talk('こんにちは')
   const { sessionId } = live.snapshot()
   // The request that ended the worker is asked again. The count shows that the history went with it.
@@ -89,11 +105,12 @@ test('worker が落ちても同じセッションと履歴のまま作り直し�
   assert.equal((await talk('続き')).reply.text, '5件目')
   assert.equal(conversation.history().length, 6)
   assert.equal(live.snapshot().sessionId, sessionId)
+  await ended(3)
   assert.equal(speech.filter(({ kind }) => kind === 'start').length, 3)
 })
 
 test('作り直せない間も手動の発話と操作が続き、直れば履歴ごと会話に戻る', async t => {
-  const { live, runtime, conversation, post, talk, speech } = await open(t)
+  const { live, runtime, conversation, post, talk, speech, ended } = await open(t)
   await talk('こんにちは')
   assert.deepEqual(await talk('必ず落ちる'), { status: 'disconnected', reason: 'failed' })
   await rename(join(runtime, 'package.json'), join(runtime, 'away'))
@@ -105,6 +122,7 @@ test('作り直せない間も手動の発話と操作が続き、直れば履�
   assert.equal((await post('/model/commit', { modelId })).status, 204)
   assert.equal((await post('/manual', { modelId, part: 'mouth', value: 1 })).status, 204)
   assert.equal(live.snapshot().actor?.pose.mouth?.value, 1)
+  await ended(2)
   assert.deepEqual(speech.map(({ kind }) => kind), ['start', 'end', 'start', 'end'])
 
   await rename(join(runtime, 'away'), join(runtime, 'package.json'))
@@ -120,8 +138,9 @@ test('時間切れでは止まらない推論を捨てて、次の発話に答�
 })
 
 test('停止で返答待ちを捨て、次の世代だけを通す', async t => {
-  const { live, post, talk, speech } = await open(t)
+  const { live, post, talk, speech, ended } = await open(t)
   await talk('こんにちは')
+  await ended(1)
   const pending = [talk('遅い'), talk('その次')]
   await new Promise(resolve => setTimeout(resolve, 100))
   assert.equal((await post('/stop', {})).status, 204)
@@ -129,5 +148,111 @@ test('停止で返答待ちを捨て、次の世代だけを通す', async t => 
   assert.equal(live.snapshot().speech.epoch, 1)
   const next = await talk('続き')
   assert.deepEqual([next.reply.epoch, next.reply.text], [1, '3件目'])
+  await ended(2)
   assert.deepEqual(speech.map(({ kind, epoch }) => kind + epoch), ['start0', 'end0', 'cancelAll1', 'start1', 'end1'])
+})
+
+/** What an output page is told, as it arrives. */
+async function listen(t: TestContext, url: string) {
+  const abort = new AbortController()
+  t.after(() => abort.abort())
+  const seen: { event: string, data: any }[] = []
+  const reader = (await fetch(url, { signal: abort.signal })).body!.pipeThrough(new TextDecoderStream()).getReader()
+  void (async () => {
+    let text = ''
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) return
+      const packets = (text + value).split('\n\n')
+      text = packets.pop()!
+      for (const packet of packets) {
+        seen.push({ event: packet.match(/^event: (.*)$/m)?.[1] ?? 'message', data: JSON.parse(packet.match(/^data: (.*)$/m)![1]!) })
+      }
+    }
+  })().catch(() => {})
+  const until = async (event: string, count = 1) => {
+    for (;;) {
+      const found = seen.filter(packet => packet.event === event)
+      if (found.length >= count) return found.map(({ data }) => data)
+      await new Promise(resolve => setTimeout(resolve, 2))
+    }
+  }
+  return { seen, until }
+}
+
+test('開始前に声を作れなかった発話だけを記録から外し、前後の発話と世代は変えない', async t => {
+  const { live, conversation, post, talk, speech, ended } = await open(t, 700)
+  const say = async (text: string) => (await (await post('/say', { text })).json()).voice
+  await talk('こんにちは')
+  const voices = await Promise.all(['一', '声にならない', '声が終わらない', '四'].map(say))
+  assert.deepEqual(voices, ['ready', 'failed', 'timeout', 'ready'])
+  await ended(3)
+  assert.deepEqual(speech.map(packet => packet.kind === 'start' ? packet.caption : packet.kind), ['1件目', 'end', '一', 'end', '四', 'end'])
+  assert.equal(live.snapshot().speech.epoch, 0)
+  assert.equal((await talk('続き')).reply.text, '3件目')
+  assert.equal(conversation.history().length, 4)
+})
+
+test('声にできなかった返答は、次の返答の履歴に残らない', async t => {
+  const { runtime, conversation, talk } = await open(t)
+  await rename(join(runtime, 'js/tts.mjs'), join(runtime, 'js/away'))
+  const lost = await talk('こんにちは')
+  assert.deepEqual([lost.status, lost.voice], ['replied', 'failed'])
+  assert.deepEqual(conversation.history(), [])
+  await rename(join(runtime, 'js/away'), join(runtime, 'js/tts.mjs'))
+  const next = await talk('もう一度')
+  assert.deepEqual([next.reply.text, next.voice], ['1件目', 'ready'])
+})
+
+test('予約と音声は出力側だけへ渡し、終了・取消の後は読めない', async t => {
+  const { live, origin, post, talk, ended } = await open(t)
+  const output = await listen(t, live.output + 'events')
+  const control = await listen(t, origin + '/events')
+  await talk('こんにちは')
+  const [reserved] = await output.until('reserve')
+  assert.deepEqual(Object.keys(reserved).sort(), ['audioId', 'epoch', 'sessionId', 'utteranceId'])
+  assert.deepEqual(output.seen.filter(({ event }) => event === 'speech'), [])
+  const url = live.output + 'audio/' + reserved.audioId
+  const response = await fetch(url)
+  assert.deepEqual([response.status, response.headers.get('content-type')], [200, 'audio/wav'])
+  const bytes = Buffer.from(await response.arrayBuffer())
+  assert.deepEqual([bytes.toString('latin1', 0, 4), bytes.length], ['RIFF', 44 + 9600])
+  assert.equal((await fetch(`${origin}/audio/${reserved.audioId}`)).status, 404)
+  assert.equal((await fetch(live.output + 'audio/')).status, 404)
+  assert.equal((await fetch(url, { method: 'POST' })).status, 405)
+  const [start] = await output.until('speech')
+  assert.deepEqual([start.kind, start.caption, start.audioId, start.utteranceId],
+    ['start', '1件目', reserved.audioId, reserved.utteranceId])
+  await ended(1)
+  assert.equal((await fetch(url)).status, 404)
+
+  // Cancelled while it was only reserved: it never starts, and its audio is gone.
+  await talk('次')
+  const [, second] = await output.until('reserve', 2)
+  assert.equal((await fetch(live.output + 'audio/' + second.audioId)).status, 200)
+  await post('/stop', {})
+  assert.equal((await fetch(live.output + 'audio/' + second.audioId)).status, 404)
+  await new Promise(resolve => setTimeout(resolve, 350))
+  assert.deepEqual((await output.until('speech', 3)).map(({ kind }) => kind), ['start', 'end', 'cancelAll'])
+  assert.equal(control.seen.filter(({ event }) => event === 'reserve').length, 0)
+})
+
+test('口は鳴っている発話の間だけ声に合わせて動き、終了と停止で戻る', async t => {
+  const { live, post, talk, ended } = await open(t)
+  const { modelId } = await (await post('/model/inx', header())).json()
+  await post('/model/commit', { modelId })
+  const mouths: (number | undefined)[] = []
+  const watch = setInterval(() => mouths.push(live.snapshot().actor!.pose.mouth?.value), 5)
+  t.after(() => clearInterval(watch))
+  await talk('こんにちは')
+  assert.equal(live.snapshot().actor!.pose.mouth, undefined)
+  await ended(1)
+  assert.equal(live.snapshot().actor!.pose.mouth, undefined)
+  assert(Math.max(...mouths.map(value => value ?? 0)) > 0.5)
+  await talk('次')
+  while (!live.snapshot().actor!.pose.mouth) await new Promise(resolve => setTimeout(resolve, 5))
+  await post('/stop', {})
+  assert.equal(live.snapshot().actor!.pose.mouth, undefined)
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(live.snapshot().actor!.pose.mouth, undefined)
 })
