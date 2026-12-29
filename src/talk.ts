@@ -17,6 +17,7 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
   const find = <T extends HTMLElement>(selector: string) => host.querySelector<T>(selector)!
   const line = find<HTMLInputElement>('#line')
   const record = find<HTMLButtonElement>('#record')
+  const discard = find<HTMLButtonElement>('#discard')
   const status = find('#talk-status')
   const log = find('#talk-log')
   let waiting = 0
@@ -75,26 +76,44 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
     line.value = ''
   }
 
-  // The microphone. Nothing leaves this page until the operator has pressed the button twice.
+  // The microphone. Nothing leaves this page until the operator sends the recording.
   let rate = asrRate
+  let connected = false
   let chunks: Float32Array[] | undefined
-  function finish() {
-    if (!chunks) return
-    const samples = new Float32Array(chunks.reduce((sum, { length }) => sum + length, 0))
-    let at = 0
-    for (const chunk of chunks) {
-      samples.set(chunk, at)
-      at += chunk.length
-    }
+  /** The recording is as long as it may be. It waits for the operator and no longer needs the microphone. */
+  let full = false
+  function show() {
+    record.textContent = chunks ? '話し終えて送る' : 'マイクで話す'
+    record.disabled = !connected && !chunks
+    discard.hidden = !chunks
+  }
+  /** Ends the recording and returns what was recorded. */
+  function take() {
+    const taken = chunks ?? []
     chunks = undefined
-    record.textContent = 'マイクで話す'
+    full = false
+    show()
+    return taken
+  }
+  record.onclick = () => {
+    if (!chunks) {
+      chunks = []
+      status.textContent = ''
+      return show()
+    }
+    const parts = take()
+    const samples = new Float32Array(parts.reduce((sum, { length }) => sum + length, 0))
+    let at = 0
+    for (const part of parts) {
+      samples.set(part, at)
+      at += part.length
+    }
     const pcm = toPcm16k(samples, rate).slice(0, maxSamples)
     if (pcm.length) void request<Turn>('/hear', pcm, answered)
   }
-  record.onclick = () => {
-    if (chunks) return finish()
-    chunks = []
-    record.textContent = '話し終えて送る'
+  discard.onclick = () => {
+    take()
+    status.textContent = '録音を破棄しました。送っていません。'
   }
   async function microphone() {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
@@ -106,9 +125,11 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
       await new Promise<void>(resolve => {
         node.port.onmessage = ({ data }: MessageEvent<Float32Array>) => {
           resolve()
-          if (!chunks) return
+          if (!chunks || full) return
           chunks.push(data)
-          if (chunks.length * data.length >= rate * maxSamples / asrRate) finish()
+          if (chunks.length * data.length < rate * maxSamples / asrRate) return
+          full = true
+          status.textContent = '20 秒に達したため、録音を止めました。まだ送っていません。「話し終えて送る」か「録音を破棄」を選んでください。'
         }
         context.createMediaStreamSource(stream).connect(node)
       })
@@ -117,10 +138,15 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
       void context.close()
       throw error
     }
-    record.disabled = false
+    connected = true
+    show()
     stream.getAudioTracks()[0]!.onended = () => {
-      record.disabled = true
-      finish()
+      connected = false
+      if (chunks && !full) {
+        take()
+        status.textContent = 'マイクの接続が切れたため、途中の録音は破棄しました。送っていません。'
+      }
+      show()
       void context.close()
       ended()
     }

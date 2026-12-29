@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { load } from 'chibi-runtime/tts'
 import { connect } from '../../dist/src/live.js'
 import { choose, open, until } from '../../tools/browser.mjs'
+import { microphone } from './microphone.mjs'
 
 const [model] = process.argv.slice(2)
 if (!model) throw Error('npm run verify:talk -- MODEL.inx')
@@ -32,27 +33,6 @@ const joined = connect(live, { runtime: fileURLToPath(new URL('..', import.meta.
 const spoken = []
 live.onSpeech(packet => { spoken.push(packet) })
 
-/** Runs in the page before anything else. */
-function microphone() {
-  navigator.mediaDevices.getUserMedia = async () => {
-    const context = new AudioContext()
-    const target = context.createMediaStreamDestination()
-    // A device sends samples all the time, also while nobody speaks.
-    const quiet = new ConstantSourceNode(context, { offset: 0 })
-    quiet.connect(target)
-    quiet.start()
-    window.speak = (samples, rate) => new Promise(resolve => {
-      const buffer = context.createBuffer(1, samples.length, rate)
-      buffer.copyToChannel(Float32Array.from(samples), 0)
-      const source = new AudioBufferSourceNode(context, { buffer })
-      source.connect(target)
-      source.onended = resolve
-      source.start()
-    })
-    window.unplug = () => target.stream.getAudioTracks()[0].dispatchEvent(new Event('ended'))
-    return target.stream
-  }
-}
 const letters = text => [...text.replace(/[\p{P}\p{Z}]/gu, '')]
 function distance(a, b) {
   let row = b.map((_, i) => i + 1)
@@ -164,13 +144,27 @@ try {
   assert.equal(await status(), '')
   await spokenOut(8)
 
+  // The worker ends while it is still busy with what was stopped. The next line is answered by a new one.
+  const last = joined.conversation.history()
+  await type('これも途中で止めます。長めに話してください。')()
+  await new Promise(resolve => setTimeout(resolve, 50))
+  await desk.getByText('発話を停止').click()
+  results.afterStoppedCrash = await turn(async () => {
+    await type('続けて話そう。')()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    await talkers().at(-1).terminate()
+  })
+  assert.deepEqual(joined.conversation.history().slice(0, 6), last.slice(-6))
+  assert.equal(live.snapshot().sessionId, sessionId)
+  await spokenOut(9)
+
   await desk.evaluate(() => window.unplug())
   await desk.locator('#microphone').filter({ hasText: '接続が切れました' }).waitFor()
   assert.equal(await desk.getByText('マイクで話す').isDisabled(), true)
   assert.deepEqual(session.errors, [])
   assert(seen.every(entry => entry.startsWith('GET') && !entry.includes(new URL(live.control).hash.slice(1))))
   const starts = spoken.filter(({ kind }) => kind === 'start')
-  assert.equal(starts.length, 8)
+  assert.equal(starts.length, 9)
   assert(starts.every(({ caption }) => !Object.values(results).some(({ heard }) => heard === caption)))
   console.log(JSON.stringify({ passed: true, results, starts: starts.length }))
 } finally {

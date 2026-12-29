@@ -16,6 +16,7 @@
     <p id="notice" role="alert"></p>
     <fieldset disabled>
       <legend>口の開き</legend>
+      <p>動かした値で固定します。発話中は声に合わせて動き、終わると固定した値に戻ります。</p>
       <p id="info">ParamMouthOpenY</p>
       <div><input type="range" id="mouth" step="any" aria-label="口の開き"><output for="mouth">—</output></div>
       <div>
@@ -40,7 +41,10 @@
           <button type="button" id="say">そのまま話す</button>
         </div>
       </form>
-      <button id="record" disabled>マイクで話す</button>
+      <div>
+        <button id="record" disabled>マイクで話す</button>
+        <button id="discard" hidden>録音を破棄</button>
+      </div>
       <p id="talk-status" role="status"></p>
       <ol id="talk-log" aria-live="polite"></ol>
     </section>

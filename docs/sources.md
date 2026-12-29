@@ -21,7 +21,7 @@
 
 ### 会話と音声のモデル
 
-`npm run models` が Hugging Face の [simulacra-inc](https://huggingface.co/simulacra-inc) から取得し、`.runtime/chibi/` に置きます。版、大きさ、SHA-256 は chibi-runtime の catalog で固定され、取得時と読込時の両方で照合します。手元のファイルを使う場合は `npm run models -- フォルダー` でコピーします。各モデルカードの表示は Apache-2.0 です。リポジトリには含めません。
+`npm run models` が Hugging Face の [simulacra-inc](https://huggingface.co/simulacra-inc) から取得し、`.runtime/chibi/` に置きます。版、大きさ、SHA-256 は chibi-runtime の catalog で固定され、取得時と読込時の両方で照合します。手元のファイルを使う場合は `npm run models -- フォルダー` でコピーします。利用条件は、4つのモデルとも各モデルカードの表示で Apache-2.0 です。再配布するときは LICENSE を添え、変更した場合はその旨を示します。モデルはリポジトリに含めません。
 
 | ファイル | 版 | SHA-256 |
 | --- | --- | --- |
@@ -48,5 +48,5 @@
 | [Iki d748331](https://github.com/zeikar/iki/tree/d7483319c8c7b318a41a46842418a880bf3b32b9) | 実用モデルの入力元と、直接再生に使うエンジンの版 |
 | [MediaPipe e41c6b6](https://github.com/google-ai-edge/mediapipe/tree/e41c6b6251f5a469f031e876ccd7d287568b0e2b)、[OpenSeeFace 50c0974](https://github.com/emilianavt/OpenSeeFace/tree/50c09741897010faad721a218b2bbe14ecad6251) | 顔推定、UDP 追跡の候補。手動経路から独立 |
 | [AIRI 4aa6c18](https://github.com/moeru-ai/airi/tree/4aa6c18861abc6d6bde5217b08678df059004a65)、[AITuberKit 84b8e34](https://github.com/tegnike/aituber-kit/tree/84b8e346f9be2040662719b6f0f5249c36db3b7a) | 会話連携の比較用。端末内での推論と割り込みを優先し、外部サービスには接続しない |
-| [chibi-tts 3434ee5](https://github.com/simulacra-inc/chibi-tts/tree/3434ee5d6ce0ce844a524ae7e73387c321b34867) | ローカル日本語音声合成の候補。音声モデルの条件確認と実測は別途必要 |
+| [chibi-tts 3434ee5](https://github.com/simulacra-inc/chibi-tts/tree/3434ee5d6ce0ce844a524ae7e73387c321b34867) | 採用したローカル日本語音声合成の上流。版と利用条件は[会話と音声のモデル](#会話と音声のモデル)にまとめています |
 | [OBS Browser Source](https://obsproject.com/kb/browser-source)、[OBS 1aa92f2](https://github.com/obsproject/obs-studio/tree/1aa92f2402ef4ef79c867e412a57ddc2f344e276) | 独立した OBS アプリのブラウザソースに出力 URL を設定。試験した本体は 32.2.2。OBS や CEF は同梱しない |
