@@ -1,0 +1,21 @@
+/* Readable over any picture, because the page itself stays transparent. */
+.caption {
+  position: fixed;
+  bottom: 5vh;
+  left: 50%;
+  transform: translateX(-50%);
+  box-sizing: border-box;
+  width: max-content;
+  max-width: 88vw;
+  margin: 0;
+  padding: .35em .8em;
+  border-radius: .4em;
+  background: rgb(10 14 22 / .75);
+  color: #fff;
+  font: 700 clamp(16px, 4.4vh, 64px)/1.45 system-ui, sans-serif;
+  text-align: center;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+.caption[hidden] { display: none; }
