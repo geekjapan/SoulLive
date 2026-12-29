@@ -78,6 +78,33 @@ npm run verify:microphone
 
 実際のモデルと操作画面で、文字と音声の会話、履歴、worker の強制終了後の復帰、作り直せない間の手動継続、停止、声に合わせた口の動きを確認します。マイクの代わりに、合成した日本語音声をページ内の MediaStream に流します。`verify:microphone` は、録音中の切断、破棄、20 秒での停止のそれぞれで、送信を押すまで何も送らないことを確認します。モデルは使いません。実機のマイクとブラウザの許可は確認しません。音声の時計を動かすため、音声出力（仮想でも可）が必要です。`npm test` の実 chibi 試験は、`SOULLIVE_CHIBI_RUNTIME=node_modules/chibi-runtime`、`SOULLIVE_CHIBI_MODELS` と `SOULLIVE_CHIBI_VOICES` に `.runtime/chibi` を指定すると動きます。
 
+## 配信画面の声と字幕を測る
+
+```sh
+npm run verify:obs -- "$work/stella.inx" "$work/check-obs-page" page
+npm run verify:obs -- "$work/stella.inx" "$work/check-obs-sync" sync
+npm run verify:voice -- "$work/stella.inx" "$work/check-voice-switch" switch
+npm run verify:voice -- "$work/stella.inx" "$work/check-voice-broken" broken
+npm run verify:voice -- "$work/stella.inx" "$work/check-voice-frozen" frozen
+```
+
+Firefox、X11 の画面、FFmpeg、専用の PulseAudio を使います。既存の音声設定を変えないよう、別の実行ディレクトリで `pulseaudio -n` を起動し、次のモジュールを読み込んで `PULSE_SERVER` をそのソケットに向けます。3つのブラウザの音が、1つの録音の別チャンネルに入ります。
+
+```text
+module-null-sink sink_name=all rate=48000 channels=3 channel_map=front-left,front-right,front-center
+module-remap-sink sink_name=out1 master=all channels=1 channel_map=mono master_channel_map=front-left remix=no
+module-remap-sink sink_name=out2 master=all channels=1 channel_map=mono master_channel_map=front-right remix=no
+module-remap-sink sink_name=out3 master=all channels=1 channel_map=mono master_channel_map=front-center remix=no
+```
+
+- `page` は、明暗の背景での字幕の透過、発話中の取消から次の発話まで、非表示・番組外・再読込の後に過去の発話が戻らないことを確認します。
+- `sync` は実際の合成音声を使い、画面と音を1つのファイルに録ります。字幕と声の開始差、声の大きさに対する口の遅れ、停止を押した後に残る音を測ります。`.runtime/chibi` のモデルが必要です。GPU がない環境では1回の描画に約 40 ms かかり、口がその分遅れます。
+- `switch` は、別プロファイルの3つのブラウザで4画面を同時に開き、担当なし、再生の許可、明示した切替、発話中の切替と消音、同じブラウザの2画面、再接続を確認します。
+- `broken` は、通信だけの途絶、無音の間と発話中の再読込、取消、ブラウザ全体を止めたままの強制終了、動作中の強制終了を確認します。前の出力の停止か終了を確認できるまで、次の画面が鳴らないことも見ます。
+- `frozen` は、発話中のブラウザ全体を止めて再開することを6回くり返します。再開の前後は短い発話を続けて流し、最も重なりやすい条件にします。
+
+3つとも、発話ごとに違う高さの音を使います。同時に鳴った時間が 0 ms、担当した画面での再生が1回、ほかの画面では0回であることが条件で、許容値はありません。止まったブラウザは、動き出した瞬間に合成済みの音の残りを数 ms 出すことがあります。これは `rests` に記録し、同時に鳴った時間の計算にも含めます。実際の OBS は含みません。
+
 ## OBS で別に測る
 
 1. 専用プロファイルと空のシーンを用意します。マイク、デスクトップ音声、モニタリング、配信を使いません。画像の録画先も分離します。
