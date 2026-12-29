@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
-import { request } from 'node:http'
+import { Agent, request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -57,8 +59,13 @@ async function open(t: TestContext, timeoutMs?: number) {
   })
   const { origin, hash } = new URL(live.control)
   const headers = { Origin: origin, 'X-Control-Key': hash.slice(1) }
-  const post = (path: string, body: object | Uint8Array, auth: Record<string, string> = headers) => fetch(new URL(path, origin),
-    { method: 'POST', headers: auth, body: body instanceof Uint8Array ? body as BodyInit : JSON.stringify(body) })
+  /** Asks as the control page does: a stop counts from the moment it is pressed. */
+  const page = randomUUID()
+  let stops = 0
+  const post = (path: string, body: object | Uint8Array, auth: Record<string, string> = headers) => fetch(new URL(path, origin), {
+    method: 'POST', headers: { 'X-Control-Page': `${page}.${path === '/stop' ? ++stops : stops}`, ...auth },
+    body: body instanceof Uint8Array ? body as BodyInit : JSON.stringify(body)
+  })
   const talk = async (text: string) => (await post('/talk', { text })).json()
   const speech: SpeechPacket[] = []
   live.onSpeech(packet => { speech.push(packet) })
@@ -91,7 +98,8 @@ test('操作側だけから会話し、返答を発話として1件ずつ発行�
   for (const [path, body] of [['/talk', {}], ['/say', { text: ' ' }], ['/say', { text: 1 }], ['/hear', new Uint8Array(3)]] as const) {
     assert.equal((await post(path, body)).status, 400)
   }
-  assert.equal(speech.length, 6)
+  // The refused stop did nothing by itself. The next request that is let in tells of it.
+  assert.deepEqual(speech.slice(6).map(({ kind }) => kind), ['cancelAll'])
   for (const path of ['talk.js', 'capture.js', 'conversation/audio.js']) {
     assert.equal((await fetch(`${origin}/${path}`)).status, 200)
     assert.equal((await fetch(live.output + path)).status, 404)
@@ -198,35 +206,167 @@ test('停止した依頼は、次の依頼が来る前に worker が落ちても
   assert.equal(workers.length, 2)
 })
 
-test('送信の途中で停止した録音と文章は、受け取り終えても使わず、停止の後の依頼だけに答える', async t => {
-  const { live, conversation, post, talk, headers } = await open(t)
-  /** Sends the headers and half of the body, and returns what sends the rest and reads the answer. */
-  async function begin(path: string, body: Buffer) {
-    const { port } = new URL(live.control)
-    const req = request({ host: '127.0.0.1', port, path, method: 'POST', headers: { ...headers, 'Content-Length': body.length } })
-    const answer = new Promise<any>((resolve, reject) => {
-      req.on('error', reject)
-      req.on('response', async res => {
-        let text = ''
-        for await (const chunk of res) text += chunk
-        resolve(JSON.parse(text))
-      })
+/**
+ * Sends the headers of a request on a connection of its own and returns once the service has taken them. Its 100 Continue
+ * tells that: it goes out right before the request is handled. finish sends the body and reads the answer.
+ */
+async function begin(live: { control: string }, path: string, from: string | undefined, body: Buffer, more: object = {}) {
+  const { port, origin, hash } = new URL(live.control)
+  const req = request({
+    host: '127.0.0.1', port, path, method: 'POST', agent: false, ...more, headers: {
+      Origin: origin, 'X-Control-Key': hash.slice(1), ...from && { 'X-Control-Page': from },
+      'Content-Length': body.length, Expect: '100-continue'
+    }
+  })
+  const answer = new Promise<{ status: number, json: any }>((resolve, reject) => {
+    req.on('error', reject)
+    req.on('response', async res => {
+      let text = ''
+      for await (const chunk of res) text += chunk
+      resolve({ status: res.statusCode!, json: text && JSON.parse(text) })
     })
-    await new Promise(resolve => req.write(body.subarray(0, body.length / 2), resolve))
-    await new Promise(resolve => setTimeout(resolve, 100))
-    return () => {
-      req.end(body.subarray(body.length / 2))
+  })
+  answer.catch(() => {})
+  req.flushHeaders()
+  await Promise.race([once(req, 'continue'), answer])
+  return {
+    half: () => new Promise(resolve => req.write(body.subarray(0, body.length / 2), resolve)),
+    cut: () => { req.destroy() },
+    finish(sent = 0) {
+      req.end(body.subarray(sent))
       return answer
     }
   }
-  const text = Buffer.from(JSON.stringify({ text: '停止の前' }))
-  const late = await Promise.all([begin('/hear', Buffer.alloc(640000, 1)), begin('/talk', text), begin('/say', text)])
-  assert.equal((await post('/stop', {})).status, 204)
-  const next = talk('停止の後')
-  assert.deepEqual(await Promise.all(late.map(finish => finish())),
-    [{ status: 'dropped', reason: 'stale' }, { status: 'dropped', reason: 'stale' }, { voice: 'stale' }])
-  assert.deepEqual([(await next).status, (await next).reply.text], ['replied', '1件目'])
-  assert.deepEqual(conversation.history().map(({ content }) => content), ['停止の後', '1件目'])
+}
+const line = (text: string) => Buffer.from(JSON.stringify({ text }))
+/** The three ways to ask for speech, and what each says about one that was stopped. */
+const ways = [
+  { path: '/talk', body: line('文章'), stale: { status: 'dropped', reason: 'stale' } },
+  { path: '/hear', body: Buffer.alloc(6400, 1), stale: { status: 'dropped', reason: 'stale' } },
+  { path: '/say', body: line('手動'), stale: { voice: 'stale' } }
+]
+const nothing = Buffer.from('{}')
+
+for (const { path, body, stale } of ways) {
+  test(`${path}: 停止より前の依頼は、停止より先に届いても後に届いても捨て、発話にしない`, async t => {
+    const { live, conversation, speech, ended } = await open(t)
+    const page = randomUUID()
+    const early = await begin(live, path, page + '.0', body)
+    await early.half()
+    assert.equal((await (await begin(live, '/stop', page + '.1', nothing)).finish()).status, 204)
+    const late = await begin(live, path, page + '.0', body)
+    assert.deepEqual((await early.finish(body.length / 2)).json, stale)
+    assert.deepEqual((await late.finish()).json, stale)
+    const next = (await (await begin(live, path, page + '.1', body)).finish()).json
+    assert.equal(next.voice, 'ready')
+    await ended(1)
+    assert.deepEqual(speech.map(({ kind, epoch }) => kind + epoch), ['cancelAll1', 'start1', 'end1'])
+    assert.equal(conversation.history().length, path === '/say' ? 0 : 2)
+  })
+
+  test(`${path}: 停止より後の依頼は、停止より先に届いてもその時に停止を効かせて答え、遅れた停止では消えない`, async t => {
+    const { live, speech, ended } = await open(t)
+    const page = randomUUID()
+    const before = await begin(live, path, page + '.0', body)
+    const next = await begin(live, path, page + '.1', body)
+    assert.equal(live.snapshot().speech.epoch, 1)
+    const stop = await begin(live, '/stop', page + '.1', nothing)
+    assert.equal(live.snapshot().speech.epoch, 1)
+    assert.equal((await stop.finish()).status, 204)
+    assert.deepEqual((await before.finish()).json, stale)
+    assert.equal((await next.finish()).json.voice, 'ready')
+    await ended(1)
+    assert.deepEqual(speech.map(({ kind, epoch }) => kind + epoch), ['cancelAll1', 'start1', 'end1'])
+  })
+}
+
+test('続けて押した停止が逆の順に届いても、最後の停止より後の依頼だけに答える', async t => {
+  const { live, speech, ended } = await open(t)
+  const page = randomUUID()
+  assert.equal((await (await begin(live, '/stop', page + '.3', nothing)).finish()).status, 204)
+  const kept = await begin(live, '/say', page + '.3', line('最後の停止の後'))
+  for (const count of [1, 2]) {
+    assert.equal((await (await begin(live, '/stop', `${page}.${count}`, nothing)).finish()).status, 204)
+    const between = await begin(live, '/say', `${page}.${count}`, line('停止の間'))
+    assert.deepEqual((await between.finish()).json, { voice: 'stale' })
+  }
+  assert.equal((await kept.finish()).json.voice, 'ready')
+  await ended(1)
+  assert.deepEqual(speech.map(packet => packet.kind === 'start' ? packet.caption : packet.kind + packet.epoch), ['cancelAll1', '最後の停止の後', 'end1'])
+})
+
+test('本文の途中で切れた依頼は捨て、停止の前後どちらで切れても次の依頼に答える', async t => {
+  const { live, speech, ended } = await open(t)
+  const page = randomUUID()
+  const [first, second] = [await begin(live, '/hear', page + '.0', ways[1]!.body), await begin(live, '/talk', page + '.0', ways[0]!.body)]
+  await Promise.all([first.half(), second.half()])
+  first.cut()
+  assert.equal((await (await begin(live, '/stop', page + '.1', nothing)).finish()).status, 204)
+  second.cut()
+  const next = (await (await begin(live, '/talk', page + '.1', line('次'))).finish()).json
+  assert.deepEqual([next.status, next.reply.text, next.voice], ['replied', '1件目', 'ready'])
+  await ended(1)
+  assert.deepEqual(speech.map(({ kind }) => kind), ['cancelAll', 'start', 'end'])
+})
+
+test('複数の操作画面の間では、サービスに届いた順に停止を効かせる', async t => {
+  const { live, speech, ended } = await open(t)
+  const [one, other] = [randomUUID(), randomUUID()]
+  const before = await begin(live, '/say', one + '.0', line('停止の前に届いた'))
+  assert.equal((await (await begin(live, '/stop', other + '.1', nothing)).finish()).status, 204)
+  const after = await begin(live, '/say', one + '.0', line('停止の後に届いた'))
+  assert.deepEqual((await before.finish()).json, { voice: 'stale' })
+  assert.equal((await after.finish()).json.voice, 'ready')
+  await ended(1)
+  assert.deepEqual(speech.filter(({ kind }) => kind === 'start').map(packet => packet.kind === 'start' && packet.caption), ['停止の後に届いた'])
+})
+
+test('停止は本文を待たずに効き、本文の長さと上限は他の経路と同じに調べて接続を続けて使える', async t => {
+  const { live } = await open(t)
+  const page = randomUUID()
+  const epoch = () => live.snapshot().speech.epoch
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 })
+  t.after(() => agent.destroy())
+  const stop = await begin(live, '/stop', page + '.1', nothing, { agent })
+  assert.equal(epoch(), 1)
+  assert.equal((await stop.finish()).status, 204)
+  const large = await begin(live, '/stop', page + '.2', Buffer.alloc(257, ' '), { agent })
+  assert.equal(epoch(), 2)
+  assert.equal((await large.finish()).status, 413)
+  const empty = await begin(live, '/stop', page + '.3', Buffer.alloc(0), { agent })
+  assert.equal(epoch(), 3)
+  assert.equal((await empty.finish()).status, 400)
+  const cut = await begin(live, '/stop', page + '.4', nothing)
+  await cut.half()
+  cut.cut()
+  assert.equal(epoch(), 4)
+  assert.equal((await (await begin(live, '/say', page + '.4', line('次'), { agent })).finish()).json.voice, 'ready')
+})
+
+test('操作画面の番号と停止回数を検査し、覚える画面の数を限る', async t => {
+  const { live } = await open(t)
+  const page = randomUUID()
+  const status = async (path: string, from: string | undefined) =>
+    (await (await begin(live, path, from, path === '/hear' ? ways[1]!.body : line('文章'))).finish()).status
+  for (const from of [undefined, 'x', page, page + '.', page + '.-1', page + '.1.5', page + '.1e3', page + '.1234567890', page.slice(1) + '.1', page + '.1, ' + page + '.2']) {
+    for (const path of ['/talk', '/hear', '/say', '/stop']) assert.equal(await status(path, from), 400, path + ' ' + from)
+  }
+  assert.equal(await status('/stop', page + '.0'), 400)
+  assert.equal(live.snapshot().speech.epoch, 0)
+
+  // The page that was heard from last stays known however many others there have been.
+  const other = randomUUID()
+  await status('/stop', other + '.2')
+  await status('/stop', page + '.2')
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 })
+  t.after(() => agent.destroy())
+  for (let count = 0; count < 1023; count++) await (await begin(live, '/stop', randomUUID() + '.1', nothing, { agent })).finish()
+  assert.equal(live.snapshot().speech.epoch, 1025)
+  assert.deepEqual((await (await begin(live, '/say', page + '.1', line('停止の前'))).finish()).json, { voice: 'stale' })
+  assert.equal(live.snapshot().speech.epoch, 1025)
+  // One that is no longer known is taken as new. That can only silence more, never less.
+  await status('/stop', other + '.1')
+  assert.equal(live.snapshot().speech.epoch, 1026)
 })
 
 /** What an output page is told, as it arrives. */

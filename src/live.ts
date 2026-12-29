@@ -13,6 +13,8 @@ export type Voiced = 'ready' | 'cancelled' | Failed['reason'] | Refused
 /** The outputs load the audio in this time. Later than that they start late. */
 const leadMs = 300
 const frameMs = 1000 / 60
+/** The control pages whose stops are remembered. The one that was not heard from for longest is forgotten. */
+const maxPages = 1024
 
 export interface Options {
   /** The folder of the chibi-runtime package, and one laid out as the Hugging Face repositories are. */
@@ -27,7 +29,6 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
   const engines = steady(() => chibi(runtime, models))
   const conversation = new Conversation({ sessionId, now, engines, ...timeoutMs && { timeoutMs } })
   const stopListening = live.onSpeech(packet => {
-    if (packet.kind === 'cancelAll') engines.abandon()
     conversation.onSpeech(packet, packet.sessionId)
   })
 
@@ -81,10 +82,10 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
     live.perform(model.id, {}, frame ? { ...frame, value: onAxis(model.rig.mouth, frame.mouth) } : undefined)
   }, frameMs)
 
-  async function hear(input: string | Int16Array): Promise<Turn & { voice?: Voiced }> {
+  async function hear(input: string | Int16Array, epoch: number): Promise<Turn & { voice?: Voiced }> {
     // Asking again is how the operator goes on after a failure. The history is still there.
     if (conversation.link === 'down') conversation.resume()
-    const turn = await conversation.hear(input)
+    const turn = await conversation.hear(input, epoch)
     if (turn.status === 'replied') return { ...turn, voice: await speak(turn.reply) }
     // The worker may still be busy with the answer that came too late.
     if (turn.status === 'disconnected' && turn.reason === 'timeout') engines.restart()
@@ -95,27 +96,48 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
     if (typeof text !== 'string') throw new Refusal(400)
     return text
   }
-  /** Answers a request unless everything was stopped after it had begun, also while its body was still on the way. */
-  function accept(path: string, limit: number, answer: (body: Buffer) => Promise<object>, stopped: object) {
-    live.handle(path, limit, async read => {
-      const { epoch } = conversation
+  /** How often each control page has pressed stop, as far as anything that arrived from it tells. */
+  const stops = new Map<string, number>()
+  /**
+   * Every request and every stop says from which page it comes and how often stop had been pressed there, itself
+   * included. The browser may use a connection for each, so they arrive in any order. Whatever tells of a new stop
+   * brings that stop into force at once, and the stop itself then finds nothing left to do. Returns the epoch the request
+   * belongs to, which from here on alone decides whether it is wanted, or undefined when it was sent before a stop.
+   */
+  function admit(from: string | undefined, least = 0) {
+    const [, page, digits] = from?.match(/^([0-9a-f-]{36})\.(\d{1,9})$/) ?? []
+    const count = Number(digits)
+    if (!page || count < least) throw new Refusal(400)
+    const known = stops.get(page) ?? 0
+    stops.delete(page)
+    stops.set(page, Math.max(known, count))
+    if (stops.size > maxPages) stops.delete(stops.keys().next().value!)
+    if (count > known) speech.cancelAll()
+    return count < known ? undefined : conversation.epoch
+  }
+  /** Answers a request unless everything was stopped after it was sent, also while its body was still on the way. */
+  function accept(path: string, limit: number, answer: (body: Buffer, epoch: number) => Promise<object>, stopped: object) {
+    live.handle(path, limit, async (read, from) => {
+      const epoch = admit(from)
       const body = await read()
-      return epoch === conversation.epoch ? answer(body) : stopped
+      return epoch === conversation.epoch ? answer(body, epoch) : stopped
     })
   }
   const stale: Turn = { status: 'dropped', reason: 'stale' }
-  accept('/talk', 4096, async body => hear(textOf(body)), stale)
-  accept('/hear', maxSamples * 2, async body => {
+  accept('/talk', 4096, async (body, epoch) => hear(textOf(body), epoch), stale)
+  accept('/hear', maxSamples * 2, async (body, epoch) => {
     if (body.length % 2) throw new Refusal(400)
-    return hear(new Int16Array(new Uint8Array(body).buffer))
+    return hear(new Int16Array(new Uint8Array(body).buffer), epoch)
   }, stale)
   accept('/say', 4096, async body => {
     const reply = conversation.say(textOf(body))
     if (!reply) throw new Refusal(400)
     return { ...reply, voice: await speak(reply) }
   }, { voice: 'stale' satisfies Voiced })
-  live.handle('/stop', 256, async () => {
-    speech.cancelAll()
+  live.handle('/stop', 256, async (read, from) => {
+    // Silence does not wait for the body. That is read like every other, for its size and to leave the connection usable.
+    admit(from, 1)
+    await read()
   })
 
   return {

@@ -4,10 +4,13 @@ import { clean, everything, permit, select, type Allowed, type Performance } fro
 
 export interface Message { role: 'user' | 'assistant', content: string }
 
-/** Local inference. `recognize` takes 16 kHz PCM. Neither is given anything but the audio, the card and the messages. */
+/**
+ * Local inference. `recognize` takes 16 kHz PCM. Neither is given anything but the audio, the card and the messages.
+ * `wanted` turns false once nobody waits for the answer any more.
+ */
 export interface Engines {
-  recognize?(samples: Int16Array): Promise<string>
-  reply(card: string, messages: Message[]): Promise<string>
+  recognize?(samples: Int16Array, wanted: () => boolean): Promise<string>
+  reply(card: string, messages: Message[], wanted: () => boolean): Promise<string>
 }
 
 /**
@@ -71,9 +74,11 @@ export class Conversation {
       [{ role: 'user' as const, content: user }, { role: 'assistant' as const, content: assistant }])
   }
 
-  /** A comment or recognized text, or 16 kHz PCM to recognize first. Turns run one at a time, in the order heard. */
-  hear(input: string | Int16Array): Promise<Turn> {
-    const epoch = this.#epoch
+  /**
+   * A comment or recognized text, or 16 kHz PCM to recognize first. Turns run one at a time, in the order heard. `epoch`
+   * is the one in which it was asked for, and it is dropped once that has passed.
+   */
+  hear(input: string | Int16Array, epoch = this.#epoch): Promise<Turn> {
     const startedAtMs = this.#options.now()
     const turn = this.#tail.then(() => this.#turn(input, epoch, startedAtMs))
     this.#tail = turn
@@ -140,7 +145,9 @@ export class Conversation {
   async #turn(input: string | Int16Array, epoch: number, startedAtMs: number): Promise<Turn> {
     const { engines, now, card, allowed } = this.#options
     const stale = { status: 'dropped', reason: 'stale' } as const
-    if (epoch !== this.#epoch) return stale
+    let over = false
+    const wanted = () => !over && epoch === this.#epoch
+    if (!wanted()) return stale
     if (this.#link === 'down') return { status: 'disconnected', reason: 'offline' }
     try {
       let heard = input
@@ -148,14 +155,14 @@ export class Conversation {
         if (!heard.length) return { status: 'dropped', reason: 'empty' }
         if (heard.length > maxSamples) return { status: 'dropped', reason: 'too-long' }
         if (!engines.recognize) throw new Error('no recognizer')
-        heard = await this.#within(engines.recognize(heard))
-        if (epoch !== this.#epoch) return stale
+        heard = await this.#within(engines.recognize(heard, wanted))
+        if (!wanted()) return stale
       }
       heard = clean(heard)
       if (!heard) return { status: 'dropped', reason: 'empty' }
       const heardAtMs = now()
-      const answer = await this.#within(engines.reply(card, [...this.history(), { role: 'user', content: heard }]))
-      if (epoch !== this.#epoch) return stale
+      const answer = await this.#within(engines.reply(card, [...this.history(), { role: 'user', content: heard }], wanted))
+      if (!wanted()) return stale
       const { text, performance } = select(answer, allowed)
       if (!text) return { status: 'dropped', reason: 'empty' }
       const reply = this.#emit('ai', text, performance)
@@ -165,6 +172,8 @@ export class Conversation {
       if (error === cancelled) return stale
       this.#link = 'down'
       return { status: 'disconnected', reason: error === late ? 'timeout' : 'failed' }
+    } finally {
+      over = true
     }
   }
 

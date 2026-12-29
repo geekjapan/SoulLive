@@ -45,7 +45,7 @@ export class Refusal extends Error {
   constructor(readonly status: number) { super() }
 }
 
-type Action = (body: () => Promise<Buffer>) => Promise<object | void>
+type Action = (body: () => Promise<Buffer>, page: string | undefined) => Promise<object | void>
 
 async function body(req: IncomingMessage, limit: number) {
   const length = Number(req.headers['content-length'])
@@ -469,7 +469,8 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
           res.writeHead(204).end()
         } else if (actions.has(url)) {
           const { limit, run } = actions.get(url)!
-          const result = await run(() => body(req, limit))
+          const page = req.headers['x-control-page']
+          const result = await run(() => body(req, limit), typeof page === 'string' ? page : undefined)
           if (result) res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result))
           else res.writeHead(204).end()
         } else fail(404)
@@ -503,7 +504,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
       /**
        * Answers POST on the control side only. limit is the size of the body in bytes. What run returns is sent as
        * JSON to the page that asked and to nobody else. It may throw a Refusal. run is called when the request begins,
-       * which can be long before its body is there.
+       * which can be long before its body is there. page is what the control page says about itself, not checked.
        */
       handle: (path: string, limit: number, run: Action) => { actions.set(path, { limit, run }) },
       /**

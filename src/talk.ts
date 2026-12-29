@@ -3,7 +3,7 @@ import type { Reply, Turn } from './conversation/session.js'
 import type { Voiced } from './live.js'
 
 /** Sends an authenticated request. Throws what the operator should read. */
-export type Ask = (path: string, body: BodyInit) => Promise<Response>
+export type Ask = (path: string, body: BodyInit, signal: AbortSignal) => Promise<Response>
 
 const kept = 20
 const lost = {
@@ -20,7 +20,10 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
   const discard = find<HTMLButtonElement>('#discard')
   const status = find('#talk-status')
   const log = find('#talk-log')
-  let waiting = 0
+  /** What the operator reads about each request, and about the microphone. None of them can hide another. */
+  const lines = new Map<object, string>()
+  const waiting = new Map<object, AbortController>()
+  const microphoneLine = {}
 
   function note(who: string, text: string) {
     const item = document.createElement('li')
@@ -28,17 +31,38 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
     log.append(item)
     if (log.childElementCount > kept) log.firstElementChild!.remove()
   }
-  /** Shows the wait and what went wrong. Several requests may be on their way. */
+  function tell(about: object, text: string) {
+    if (text) lines.set(about, text)
+    else lines.delete(about)
+    status.replaceChildren(...[...new Set(lines.values())].map(text => {
+      const row = document.createElement('span')
+      row.textContent = text
+      return row
+    }))
+  }
+  /** Shows the wait and what went wrong, each request for itself. What was already answered makes room for a new one. */
   async function request<T>(path: string, body: BodyInit, done: (result: T) => string) {
-    waiting++
-    status.textContent = '返答を待っています…'
+    for (const about of lines.keys()) if (!waiting.has(about)) lines.delete(about)
+    const id = {}
+    const control = new AbortController()
+    waiting.set(id, control)
+    tell(id, '返答を待っています…')
     let text: string
     try {
-      text = done(await (await ask(path, body)).json())
+      text = done(await (await ask(path, body, control.signal)).json())
     } catch (error) {
       text = error instanceof Error ? error.message : '送れませんでした。'
     }
-    status.textContent = --waiting && !text ? '返答を待っています…' : text
+    // Once stopped it has said so, and that line may be gone again.
+    if (waiting.delete(id)) tell(id, text)
+  }
+  /** Gives up every request that still waits. The service drops them by itself when the stop arrives. */
+  function stop() {
+    for (const [id, control] of waiting) {
+      waiting.delete(id)
+      tell(id, lost.stale)
+      control.abort()
+    }
   }
   /** Why a line will not be heard, or nothing. */
   function silent(voice: Voiced | undefined) {
@@ -100,7 +124,7 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
   record.onclick = () => {
     if (!recording) {
       recording = { chunks: [], rate }
-      status.textContent = ''
+      tell(microphoneLine, '')
       return show()
     }
     const { chunks, rate: recordedRate } = take()!
@@ -115,7 +139,7 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
   }
   discard.onclick = () => {
     take()
-    status.textContent = '録音を破棄しました。送っていません。'
+    tell(microphoneLine, '録音を破棄しました。送っていません。')
   }
   async function microphone() {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
@@ -131,7 +155,7 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
           recording.chunks.push(data)
           if (recording.chunks.length * data.length < recording.rate * maxSamples / asrRate) return
           full = true
-          status.textContent = '20 秒に達したため、録音を止めました。まだ送っていません。「話し終えて送る」か「録音を破棄」を選んでください。'
+          tell(microphoneLine, '20 秒に達したため、録音を止めました。まだ送っていません。「話し終えて送る」か「録音を破棄」を選んでください。')
         }
         context.createMediaStreamSource(stream).connect(node)
       })
@@ -146,12 +170,12 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
       connected = false
       if (recording && !full) {
         take()
-        status.textContent = 'マイクの接続が切れたため、途中の録音は破棄しました。送っていません。'
+        tell(microphoneLine, 'マイクの接続が切れたため、途中の録音は破棄しました。送っていません。')
       }
       show()
       void context.close()
       ended()
     }
   }
-  return { microphone }
+  return { microphone, stop }
 }

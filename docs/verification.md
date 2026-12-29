@@ -75,9 +75,10 @@ Chromium はサンドボックスを有効にして起動します。使えな�
 npm run models
 npm run verify:talk -- "$work/stella.inx"
 npm run verify:microphone
+npm run verify:stop
 ```
 
-実際のモデルと操作画面で、文字と音声の会話、履歴、worker の強制終了後の復帰、作り直せない間の手動継続、停止、声に合わせた口の動きを確認します。マイクの代わりに、合成した日本語音声をページ内の MediaStream に流します。`verify:microphone` は、録音中の切断、破棄、20 秒での停止のそれぞれで、送信を押すまで何も送らないことを確認します。モデルは使いません。実機のマイクとブラウザの許可は確認しません。音声の時計を動かすため、音声出力（仮想でも可）が必要です。`npm test` の実 chibi 試験は、`SOULLIVE_CHIBI_RUNTIME=node_modules/chibi-runtime`、`SOULLIVE_CHIBI_MODELS` と `SOULLIVE_CHIBI_VOICES` に `.runtime/chibi` を指定すると動きます。
+実際のモデルと操作画面で、文字と音声の会話、履歴、worker の強制終了後の復帰、作り直せない間の手動継続、停止、声に合わせた口の動きを確認します。マイクの代わりに、合成した日本語音声をページ内の MediaStream に流します。`verify:microphone` は、録音中の切断、破棄、20 秒での停止のそれぞれで、送信を押すまで何も送らないことを確認します。モデルは使いません。実機のマイクとブラウザの許可は確認しません。`verify:stop` は、返答待ちが多い時の停止の到達、送信と停止の順序の入れ替え、遅れた応答が次の依頼の待機とエラーの表示を消さないことを、実際の操作画面で確認します。推論と声は代役です。音声の時計を動かすため、音声出力（仮想でも可）が必要です。`npm test` の実 chibi 試験は、`SOULLIVE_CHIBI_RUNTIME=node_modules/chibi-runtime`、`SOULLIVE_CHIBI_MODELS` と `SOULLIVE_CHIBI_VOICES` に `.runtime/chibi` を指定すると動きます。
 
 ## 配信画面の声と字幕を測る
 

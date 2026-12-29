@@ -513,9 +513,9 @@ const rows = said.map((one, i) => {
 })
 // How long nothing at all was heard before each start.
 const all = tracks.flat()
-for (const row of rows) if (row.times) {
-  row.silentBeforeMs = row.startMs + offset + said[rows.indexOf(row)].at -
-    Math.max(...all.filter(run => run.from < row.startMs + offset + said[rows.indexOf(row)].at).map(run => run.to))
+for (const [i, row] of rows.entries()) if (row.times) {
+  const at = row.startMs + offset + said[i].at
+  row.silentBeforeMs = at - Math.max(...all.filter(run => run.tone !== i && run.from < at).map(run => run.to))
 }
 const result = {
   passed: false, time: new Date().toISOString(), leaseMs, guardMs, overlapMs, sharedMs, rests,

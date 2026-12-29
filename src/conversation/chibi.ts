@@ -1,13 +1,14 @@
 import { readFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
-import type { Engines } from './session.js'
+import type { Message } from './session.js'
 
 /** What the adapter loads. The runtime's catalog pins each model's revision, size and SHA-256 and checks them on load. */
 export const pinned = { runtime: '0.6.0', asr: 'chibi-asr:int4', llm: 'chibi-llm:int4', max: 48 } as const
 
-export interface Chibi extends Engines {
+export interface Chibi {
   recognize(samples: Int16Array): Promise<string>
+  reply(card: string, messages: Message[]): Promise<string>
   /** False once the worker has ended. It does not come back, see steady.ts. */
   alive(): boolean
   close(): Promise<void>

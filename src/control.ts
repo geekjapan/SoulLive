@@ -5,6 +5,13 @@ import { mountOperator } from './operator/panel.js'
 import { mountTalk } from './talk.js'
 
 const key = location.hash.slice(1)
+/**
+ * This page and how often stop was pressed in it. Every request carries both, because the browser may send each on a
+ * connection of its own, and the service must still know what was asked before a stop and what after it.
+ */
+const page = crypto.randomUUID()
+let stops = 0
+const headers = () => ({ 'X-Control-Key': key, 'X-Control-Page': `${page}.${stops}` })
 const input = document.querySelector<HTMLInputElement>('#file')!
 const slider = document.querySelector<HTMLInputElement>('#mouth')!
 const controls = document.querySelector('fieldset')!
@@ -26,8 +33,8 @@ if (!key) {
 const tooLarge = 'ファイルの上限は 32 MiB です。'
 const unreachable = 'サービスに接続できません。SoulLive が起動しているか確認し、もう一度操作してください。'
 const unsaved = '音声の担当を記録できないため、出力先を変えていません。ディスクの空き容量と、SoulLive のフォルダーに書き込めるかを確かめてください。'
-async function send(path: string, body: BodyInit) {
-  const response = await fetch(path, { method: 'POST', headers: { 'X-Control-Key': key }, body })
+async function send(path: string, body: BodyInit, signal?: AbortSignal) {
+  const response = await fetch(path, { method: 'POST', headers: headers(), body, signal: signal ?? null })
     .catch(() => { throw Error(unreachable) })
   if (response.status === 403) throw Error('起動時の新しい操作用 URL を開いてください。')
   if (response.status === 413) throw Error(tooLarge)
@@ -174,8 +181,8 @@ function showMouth() {
   result.value = value.toFixed(2)
 }
 const outcome = ({ ok, status }: Pick<Response, 'ok' | 'status'>) => ok ? 'ok' : status === 403 ? 'forbidden' : 'failed'
-const talk = mountTalk(document.querySelector<HTMLElement>('#talk')!, async (path, body) => {
-  const response = await send(path, body)
+const talk = mountTalk(document.querySelector<HTMLElement>('#talk')!, async (path, body, signal) => {
+  const response = await send(path, body, signal)
   if (!response.ok) throw Error('送れませんでした。もう一度お試しください。')
   return response
 }, () => operator.device('microphone', 'ended'))
@@ -185,7 +192,12 @@ const operator = mountOperator(document.querySelector<HTMLElement>('#operator')!
     return outcome(await fetch('/scene',
       { method: 'POST', headers: { 'X-Control-Key': key }, body: JSON.stringify(placement) }))
   },
-  stop: async () => outcome(await fetch('/stop', { method: 'POST', headers: { 'X-Control-Key': key }, body: '{}' })),
+  async stop() {
+    stops++
+    // The browser opens only a few connections at a time. What waits for an answer would keep the stop waiting too.
+    talk.stop()
+    return outcome(await fetch('/stop', { method: 'POST', headers: headers(), body: '{}' }))
+  },
   devices: { microphone: talk.microphone }
 })
 window.addEventListener('snapshot', event => {
