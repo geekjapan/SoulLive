@@ -112,7 +112,7 @@ export interface ManualCommand {
 export interface OutputStatus {
   connected: number
   failed: number
-  /** Whether POST /model/restore has an earlier model to return to. */
+  /** Whether POST /model/restore has another model to return to, one that the outputs proved to show. */
   restorable: boolean
 }
 

@@ -114,6 +114,8 @@ try {
   // A covered window may stop its animation frames.
   await output.bringToFront()
   assert.equal(await post('/physics', { enabled: true }), 204)
+  // Physics starts at rest in the first pose it is given. That has to be the pose before the head turns.
+  await shown(output, 5)
   assert.equal(await post('/manual', { modelId: id, part: 'yaw', value: 20 }), 204)
   await shown(output, 6)
   const early = await read(output)

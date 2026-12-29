@@ -237,6 +237,7 @@ test('通知先が次の発話を登録しても順序を保ち、例外で他�
   assert.deepEqual(last, [1, 2, 3])
   // Someone who starts to listen gets only what is issued afterwards.
   assert.deepEqual(late, [])
+  await new Promise(setImmediate)
   assert.equal(logged.mock.callCount(), 4)
   stop()
   assert(say('u3'))
@@ -245,27 +246,77 @@ test('通知先が次の発話を登録しても順序を保ち、例外で他�
   assert.equal(logged.mock.callCount(), 4)
 })
 
-test('出力の表示失敗は購読を切らずに操作側だけへ件数で伝わり、再読込の指示で試行番号が変わる', async t => {
-  const { live, origin, post, load, listen } = await open(t)
+test('非同期の通知先が拒否・取消・解除しても、順序と他の通知先と発行元を保つ', async t => {
+  const { live } = await open(t)
+  const logged = t.mock.method(console, 'error', () => {})
+  const unhandled: unknown[] = []
+  const caught = (error: unknown) => unhandled.push(error)
+  process.on('unhandledRejection', caught)
+  t.after(() => process.off('unhandledRejection', caught))
+  const say = (utteranceId: string, epoch: number) =>
+    live.publishSpeech(live.sessionId, { kind: 'start', utteranceId, epoch, atMs: live.now() })
+  const first: string[] = [], last: string[] = []
+  const stopFirst = live.onSpeech(async ({ kind, seq }) => {
+    first.push(kind + seq)
+    // Cancels while the others still wait for this very start, and stops listening right after.
+    if (seq === 1) {
+      live.publishSpeech(live.sessionId, { kind: 'cancelAll', epoch: 1, atMs: live.now() })
+      stopFirst()
+    }
+    await null
+    throw Error('injected')
+  })
+  live.onSpeech(() => Promise.reject(Error('every time')))
+  live.onSpeech(({ kind, seq }) => { last.push(kind + seq) })
+  assert.equal(say('u1', 0)?.seq, 1)
+  assert.equal(say('u2', 0), null)
+  assert.equal(say('u2', 1)?.seq, 3)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(first, ['start1'])
+  assert.deepEqual(last, ['start1', 'cancelAll2', 'start3'])
+  assert.deepEqual(unhandled, [])
+  assert.equal(logged.mock.callCount(), 4)
+})
+
+type Desk = Awaited<ReturnType<typeof open>>
+/** An output as the service sees it: one subscription and what it reports about the loads it was given. */
+async function screen({ live, listen }: Desk) {
+  const page = await listen(live.output + 'events')
+  const { id } = await page.until<{ id: string }>('client')
+  const load = () => {
+    const { sessionId, actor } = live.snapshot()
+    return { client: id, session: sessionId, model: actor!.model.id as string, attempt: String(actor!.loadRevision) }
+  }
+  const send = async (fields: object, headers = {}) =>
+    (await fetch(live.output + 'report?' + new URLSearchParams({ ...fields }).toString().replace('%3A', ':'), { headers })).status
+  return { ...page, id, load, send, says: (result: 'shown' | 'failed', fields: object = load()) => send({ ...fields, result }) }
+}
+
+test('出力の報告は購読を切らずに操作側だけへ件数で伝わり、現在の接続・セッション・試行だけを受理する', async t => {
+  const desk = await open(t)
+  const { live, origin, post, load, listen } = desk
   const bytes = header()
   await load(bytes)
   const control = await listen(origin + '/events')
   const status = () => control.until<OutputStatus>('outputs')
   assert.deepEqual(await status(), { connected: 0, failed: 0, restorable: false })
-  const output = await listen(live.output + 'events')
-  const { id } = await output.until<{ id: string }>('client')
+  const output = await screen(desk)
   const before = await output.state()
   assert.equal(before.revision, 1)
   assert.deepEqual(await status(), { connected: 1, failed: 0, restorable: false })
-  const report = async (path: string, headers = {}) => (await fetch(live.output + path, { headers })).status
-  const failed = `report?client=${id}&failed=`
-  assert.equal(await report(failed + idOf(bytes), { 'Sec-Fetch-Site': 'cross-site' }), 403)
-  assert.equal(await report(failed + 'anything'), 404)
-  assert.equal(await report(`report?client=${crypto.randomUUID()}&failed=${idOf(bytes)}`), 404)
-  assert.equal((await fetch(`${origin}/${failed}${idOf(bytes)}`)).status, 404)
-  assert.equal(await post(live.output + failed + idOf(bytes), {}), 405)
-  assert.equal(await report(failed + idOf(bytes)), 204)
+  const fields = { ...output.load(), result: 'failed' }
+  assert.equal(await output.send(fields, { 'Sec-Fetch-Site': 'cross-site' }), 403)
+  for (const [change, code] of [
+    [{ client: crypto.randomUUID() }, 404], [{ client: 'anything' }, 404], [{ result: 'fine' }, 404], [{ attempt: '-1' }, 404],
+    [{ session: crypto.randomUUID() }, 409], [{ model: idOf(header(3)) }, 409], [{ attempt: '2' }, 409], [{ attempt: '0' }, 409]
+  ] as const) assert.equal(await output.send({ ...fields, ...change }), code, JSON.stringify(change))
+  const path = 'report?' + new URLSearchParams(fields).toString().replace('%3A', ':')
+  assert.equal((await fetch(origin + '/' + path)).status, 404)
+  assert.equal(await post(live.output + path, {}), 405)
+  assert.equal(await output.send(fields), 204)
+  // None of the refused ones was counted, so this is the first news.
   assert.deepEqual(await status(), { connected: 1, failed: 1, restorable: false })
+  assert.equal(live.snapshot().revision, 1)
   // The same subscription goes on: no second Snapshot, and speech issued now arrives next.
   live.publishSpeech(live.sessionId, { kind: 'start', utteranceId: 'u1', epoch: 0, atMs: live.now() })
   assert.equal((await output.next()).event, 'speech')
@@ -275,15 +326,17 @@ test('出力の表示失敗は購読を切らずに操作側だけへ件数で�
   const next = await output.next()
   assert.equal(next.event, 'message')
   assert.equal(next.data.actor.loadRevision, before.actor!.loadRevision + 2)
-  assert.equal(await report(failed), 204)
+  assert.equal(await output.send({ ...fields, result: 'shown' }), 409)
+  assert.equal(await output.says('shown'), 204)
   assert.deepEqual(await status(), { connected: 1, failed: 0, restorable: false })
   output.close()
   assert.deepEqual(await status(), { connected: 0, failed: 0, restorable: false })
 })
 
-test('出力で表示できたモデルを1件だけ残し、操作側の1回の要求で戻す', async t => {
-  const { live, origin, key, post, load, listen } = await open(t)
-  const [good, bad, worse, other] = [header(2), header(3), header(4), header(5)]
+test('出力で確認できたモデルを1件だけ残し、操作側の1回の要求で戻す', async t => {
+  const desk = await open(t)
+  const { live, origin, key, post, load, listen } = desk
+  const [good, bad, worse] = [header(2), header(3), header(4)]
   const restore = (bytes: Buffer, path = '/model/restore') => post(path, { modelId: idOf(bytes) })
   const current = () => live.snapshot().actor?.model.id
   assert.equal(await restore(good), 409)
@@ -291,28 +344,23 @@ test('出力で表示できたモデルを1件だけ残し、操作側の1回の
   assert.equal(await restore(good), 409)
   assert.equal(await post('/manual', { modelId: idOf(good), part: 'mouth', value: 1 }), 204)
   assert.equal(await post('/scene', { x: 0.5, y: 0, scale: 1 }), 204)
-
+  const output = await screen(desk)
+  assert.equal(await output.says('shown'), 204)
   const control = await listen(origin + '/events')
-  const status = () => control.until<OutputStatus>('outputs')
+  const status = async () => (await control.until<OutputStatus>('outputs'))
   await status()
-  const output = await listen(live.output + 'events')
-  const { id } = await output.until<{ id: string }>('client')
-  await status()
-  const failing = async (bytes: Buffer) => {
-    await load(bytes)
-    await status()
-    assert.equal((await fetch(`${live.output}report?client=${id}&failed=${idOf(bytes)}`)).status, 204)
-    assert.deepEqual(await status(), { connected: 1, failed: 1, restorable: true })
+  await load(bad)
+  assert.deepEqual(await status(), { connected: 1, failed: 0, restorable: true })
+  // Neither another try nor the same file again nor the next failure takes the place of the good one.
+  for (const again of [() => {}, () => post('/output/reload', { modelId: idOf(bad) }), () => load(bad), () => load(worse)]) {
+    await again()
+    assert.equal(await output.says('failed'), 204)
   }
-  // A model that the outputs could not show never takes the place of the one that they could.
-  await failing(bad)
-  await failing(worse)
   assert.equal(await restore(worse, live.output + 'model/restore'), 405)
   assert.equal(await post('/model/restore', { modelId: idOf(worse) }, { Origin: origin, 'X-Control-Key': key + '0' }), 403)
   assert.equal(await restore(bad), 409)
   assert.equal(current(), idOf(worse))
   assert.deepEqual((await Promise.all([restore(worse), restore(worse)])).sort(), [204, 409])
-  assert.deepEqual(await status(), { connected: 1, failed: 0, restorable: false })
   const { actor, scene } = live.snapshot()
   assert.equal(actor?.model.id, idOf(good))
   assert.deepEqual([actor?.manual, actor?.pose, scene.x], [{}, {}, 0.5])
@@ -320,21 +368,111 @@ test('出力で表示できたモデルを1件だけ残し、操作側の1回の
   assert.equal((await fetch(live.output + 'model/' + idOf(worse))).status, 404)
   assert.equal(await restore(good), 409)
   assert.equal(await post('/manual', { modelId: idOf(good), part: 'mouth', value: 1 }), 204)
-
-  // Closing the output that failed does not make its model good. A later output that shows it does.
-  await failing(bad)
-  output.close()
-  assert.deepEqual(await status(), { connected: 0, failed: 0, restorable: true })
-  await load(other)
-  assert.equal(await restore(other), 204)
-  assert.equal(current(), idOf(good))
-  await load(other)
-  const next = await listen(live.output + 'events')
-  const { id: nextId } = await next.until<{ id: string }>('client')
-  for (const failed of [idOf(other), '']) {
-    assert.equal((await fetch(`${live.output}report?client=${nextId}&failed=${failed}`)).status, 204)
-  }
+  // It stays the one to return to, although nothing has shown it since.
   await load(bad)
   assert.equal(await restore(bad), 204)
-  assert.equal(current(), idOf(other))
+  assert.equal(current(), idOf(good))
+})
+
+// Every case starts with A on both screens and ends on D, which nobody shows. a and b are the screens.
+type Screens = Record<'a' | 'b', Awaited<ReturnType<typeof screen>>>
+const [A, B, C, D] = [header(2), header(3), header(4), header(5)]
+/** Closes a subscription and waits until the service has noticed. A wrong session is refused without any effect. */
+async function closed(page: Screens['a']) {
+  page.close()
+  const probe = { ...page.load(), session: crypto.randomUUID(), result: 'shown' }
+  while (await page.send(probe) !== 404) await new Promise(resolve => setTimeout(resolve, 5))
+}
+const histories: Record<string, [Buffer, (desk: Desk, screens: Screens) => Promise<unknown>]> = {
+  '報告がないまま確定を重ねる': [A, async ({ load }) => { await load(B); await load(C) }],
+  '出力を閉じて確定を重ねる': [A, async (desk, { a, b }) => {
+    await Promise.all([closed(a), closed(b)])
+    await desk.load(B)
+    await desk.load(C)
+  }],
+  '全出力の成功': [B, async ({ load }, { a, b }) => { await load(B); await a.says('shown'); await b.says('shown') }],
+  '成功の後に失敗': [A, async ({ load }, { a, b }) => { await load(B); await a.says('shown'); await b.says('failed') }],
+  '失敗の後に成功': [A, async ({ load }, { a, b }) => { await load(B); await b.says('failed'); await a.says('shown') }],
+  '片方が未着': [A, async ({ load }, { a }) => { await load(B); await a.says('shown') }],
+  '未着の出力が切断': [A, async (desk, { a, b }) => { await desk.load(B); await a.says('shown'); await closed(b) }],
+  '失敗した出力が切断': [A, async (desk, { a, b }) => {
+    await desk.load(B)
+    await b.says('failed')
+    await a.says('shown')
+    await closed(b)
+  }],
+  '失敗した出力が再接続して再び失敗': [A, async (desk, { a, b }) => {
+    await desk.load(B)
+    await b.says('failed')
+    await closed(b)
+    const again = await screen(desk)
+    await a.says('shown')
+    await again.says('failed')
+  }],
+  '失敗した出力が再接続して成功': [B, async (desk, { a, b }) => {
+    await desk.load(B)
+    await b.says('failed')
+    await a.says('shown')
+    await closed(b)
+    await (await screen(desk)).says('shown')
+  }],
+  '切断した出力からの成功': [A, async (desk, { a, b }) => {
+    await desk.load(B)
+    await b.says('shown')
+    await closed(a)
+    await closed(b)
+    assert.equal(await a.says('shown'), 404)
+  }],
+  '前の試行への遅れた成功と失敗': [A, async ({ load, post }, { a, b }) => {
+    await load(B)
+    const old = a.load()
+    await load(C)
+    for (const result of ['shown', 'failed'] as const) assert.equal(await a.says(result, old), 409)
+    await load(B)
+    // The same model again is another try.
+    assert.equal(await a.says('shown', old), 409)
+    await b.says('shown')
+    await post('/output/reload', { modelId: idOf(B) })
+    await a.says('shown')
+  }],
+  '読み直しで全出力が成功': [B, async ({ load, post }, { a, b }) => {
+    await load(B)
+    await a.says('failed')
+    await b.says('shown')
+    await post('/output/reload', { modelId: idOf(B) })
+    await b.says('shown')
+    await a.says('shown')
+  }],
+  '確認済みの後の読み直し・遅い参加・失敗': [B, async (desk, { a, b }) => {
+    await desk.load(B)
+    await b.says('shown')
+    await a.says('shown')
+    await desk.post('/output/reload', { modelId: idOf(B) })
+    await (await screen(desk)).says('failed')
+  }]
+}
+for (const [name, [expected, run]] of Object.entries(histories)) {
+  test('復元先: ' + name, async t => {
+    const desk = await open(t)
+    const { live, post, load } = desk
+    const screens = { a: await screen(desk), b: await screen(desk) }
+    await load(A)
+    for (const page of Object.values(screens)) assert.equal(await page.says('shown'), 204)
+    await run(desk, screens)
+    await load(D)
+    assert.equal(await post('/model/restore', { modelId: idOf(D) }), 204)
+    assert.equal(live.snapshot().actor?.model.id, idOf(expected))
+  })
+}
+
+test('出力で一度も確認できていないモデルには戻さない', async t => {
+  const desk = await open(t)
+  const { live, post, load } = desk
+  const output = await screen(desk)
+  for (const bytes of [A, B, C]) {
+    await load(bytes)
+    await output.says('failed')
+    assert.equal(await post('/model/restore', { modelId: idOf(bytes) }), 409)
+    assert.equal(live.snapshot().actor?.model.id, idOf(bytes))
+  }
 })

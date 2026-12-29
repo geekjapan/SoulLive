@@ -12,7 +12,7 @@ let shown: Shown | undefined
 let failedLoad: { attempt: string, text: string } | undefined
 /** This page's own subscription, and what the service last heard about it. */
 let client: string | undefined
-let failedModel: string | undefined
+let outcome: string | undefined
 let reported: string | undefined
 let reporting = false
 let loading = false
@@ -33,7 +33,7 @@ function connect() {
   events.addEventListener('client', event => {
     client = JSON.parse(event.data).id
     reported = undefined
-    if (failedModel !== undefined) void report(failedModel)
+    void report()
   })
   events.onmessage = event => {
     latest = JSON.parse(event.data)
@@ -50,19 +50,23 @@ function message(text: string) {
   if (status) status.textContent = text
 }
 
+function settle({ sessionId, actor }: Shown, result: 'shown' | 'failed') {
+  outcome = `session=${sessionId}&model=${actor.model.id}&attempt=${actor.loadRevision}&result=${result}`
+  void report()
+}
+
 /**
- * An output has no place for text and no right to write, so it names the failed model, or none once the current one
- * is on screen, beside its subscription. The subscription stays open, because speech reaches the page only there.
+ * An output has no place for text and no right to write, so it says beside its subscription whether the load it was
+ * given is on screen. The subscription stays open, because speech reaches the page only there.
  */
-async function report(failed: string) {
-  failedModel = failed
+async function report() {
   if (status || reporting) return
   reporting = true
   // One request at a time, so that the last one to arrive is the newest.
-  while (client && reported !== failedModel) {
-    reported = failedModel
+  while (client && reported !== outcome) {
+    reported = outcome
     try {
-      await fetch(`/report?client=${client}&failed=${reported}`)
+      await fetch(`/report?client=${client}&${reported}`)
     } catch (error) {
       // The next subscription reports again.
       console.error('表示の結果を伝えられません。', error)
@@ -86,18 +90,19 @@ function paint(target: Player, state: Shown) {
 }
 
 const attemptOf = (state: Snapshot | undefined) => state?.sessionId + ':' + state?.actor?.loadRevision
+const hasActor = (state: Snapshot | undefined): state is Shown => !!state?.actor
 
-function fail(error: unknown, id: string) {
+function fail(error: unknown, state: Shown) {
   const text = error instanceof Error ? error.message : '描画できません。'
   message(text)
   console.error(error)
-  void report(id)
+  settle(state, 'failed')
   return text
 }
 
 /** The picture on screen stopped. It may belong to an older model, but the current one is what is not shown. */
 function stopped(error: unknown) {
-  if (latest?.actor) fail(error, latest.actor.model.id)
+  if (hasActor(latest)) fail(error, latest)
 }
 
 function tick() {
@@ -116,7 +121,7 @@ function tick() {
 
 async function display() {
   if (loading || !latest) return
-  if (!latest.actor) {
+  if (!hasActor(latest)) {
     release(player)
     player = shown = failedLoad = undefined
     mount.querySelector('canvas')?.remove()
@@ -124,8 +129,9 @@ async function display() {
     message('モデルを選択してください。')
     return
   }
-  const { model } = latest.actor
-  const attempt = attemptOf(latest)
+  const asked = latest
+  const { model } = asked.actor
+  const attempt = attemptOf(asked)
   const usable = player && shown?.actor.model.id === model.id && !player.canvas.getContext('webgl2')?.isContextLost()
   // A model that failed is read again only after the operator asks for it.
   if (!usable && failedLoad?.attempt === attempt) return message(failedLoad.text)
@@ -153,13 +159,13 @@ async function display() {
     }
     window.dispatchEvent(new CustomEvent('pose', { detail: shown }))
     message('')
-    void report('')
+    settle(shown, 'shown')
     if (shown.physics && !ticking) {
       ticking = true
       requestAnimationFrame(tick)
     }
   } catch (error) {
-    const text = fail(error, model.id)
+    const text = fail(error, asked)
     if (!usable) failedLoad = { attempt, text }
   } finally {
     release(next)

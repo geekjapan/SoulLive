@@ -35,6 +35,8 @@ function faults() {
     return texImage2D.apply(this, args)
   }
 }
+const told = (message, hash, result) => message.url().includes('/report?') && message.url().includes(hash) &&
+  message.url().endsWith('result=' + result)
 const fault = (page, name) => page.evaluate(name => { window.fault = name }, name)
 const model = (page, id) => until(page, id => document.querySelector('canvas')?.dataset.model === id, id, 20000)
 const alert = desk => desk.locator('#output-alert')
@@ -67,12 +69,17 @@ const broken = {
   image: undecodable(files[1]),
   invisible: edited(files[1], doc => withoutTextures(doc.nodes))
 }
+const third = { name: 'third.inx', mimeType: 'application/octet-stream', buffer: edited(files[1], doc => { doc.meta.name = 'third' }) }
+const thirdId = 'sha256:' + sha(third.buffer)
 
 async function ready(session) {
   const output = await session.output({ init: faults })
   const desk = await session.desk({ init: faults })
+  // Only a model that the service heard about can be the one to return to.
+  const heard = output.waitForResponse(response => response.url().includes('/report?'))
   assert.equal(await choose(desk, first), '')
   await model(output, firstId)
+  assert.equal((await heard).status(), 204)
   await desk.getByText('開く', { exact: true }).click()
   await until(output, () => document.querySelector('canvas').dataset.revision === '2')
   return { output, desk, before: await read(output), state: session.live.snapshot() }
@@ -100,6 +107,39 @@ async function rejected(session, page, expected, attempt) {
   assert.equal(await choose(page.desk, second), '')
   await model(page.output, secondId)
   return notices
+}
+
+/** Goes back with one click. Pages that stayed open and a new one must then show and follow the first model alike. */
+async function goBack(session, desk, open, from) {
+  for (const page of open) await fault(page, '')
+  assert.equal(session.live.snapshot().actor.model.id, from)
+  await desk.getByText('前のモデルに戻す').click()
+  const pages = [...open, await session.output({ init: faults })]
+  for (const page of [...pages, desk]) await model(page, firstId)
+  await outputs(desk, true)
+  assert.deepEqual(session.live.snapshot().actor.manual, {})
+  async function follow(path, body) {
+    assert.equal(await session.post(path, body), 204)
+    const { revision } = session.live.snapshot()
+    const digests = await Promise.all(pages.map(async page => {
+      await until(page, r => Number(document.querySelector('canvas').dataset.revision) >= r, revision)
+      return (await read(page)).digest
+    }))
+    assert.equal(new Set(digests).size, 1)
+    return digests[0]
+  }
+  const hold = value => follow('/manual', { modelId: firstId, part: 'mouth', value })
+  const [closed, opened] = [await hold(0), await hold(1)]
+  assert.notEqual(closed, opened)
+  assert.notEqual(await follow('/scene', { x: 0, y: 0, scale: 0.5 }), opened)
+  assert.equal(await follow('/scene', { x: 0, y: 0, scale: 1 }), opened)
+  return { pages: pages.length, closed, opened }
+}
+/** Does something and waits until the service has answered the page's report about the model. */
+async function reports(page, hash, result, act) {
+  const response = page.waitForResponse(response => told(response, hash.slice(7), result))
+  await act()
+  return (await response).status()
 }
 
 async function outputFault(session, name) {
@@ -154,7 +194,7 @@ const cases = {
     const page = await ready(session)
     // A direct client can confirm without drawing. The picture still has to survive.
     for (const bytes of Object.values(broken)) {
-      const failed = page.output.waitForRequest(request => request.url().endsWith('&failed=sha256:' + sha(bytes)))
+      const failed = page.output.waitForRequest(request => told(request, sha(bytes), 'failed'))
       assert.equal(await session.post('/model/inx', bytes), 202)
       assert.equal(await session.post('/model/commit', { modelId: 'sha256:' + sha(bytes) }), 204)
       await failed
@@ -209,38 +249,6 @@ const cases = {
     assert.deepEqual(session.live.snapshot().actor.manual, {})
   },
 
-  async 'an output-only failure goes back to the previous model with one click'(session) {
-    const { output, desk } = await ready(session)
-    await fault(output, 'upload')
-    assert.equal(await choose(desk, second), '')
-    await outputs(desk, false)
-    // This one never showed the good model, so nothing it draws can be a leftover.
-    const fresh = await session.output({ init: `(${faults})(); window.fault = 'upload'` })
-    await until(desk, () => /2 件のうち 2 件/.test(document.querySelector('#output-alert p').textContent))
-    assert.equal(await fresh.locator('canvas').count(), 0)
-    for (const page of [output, fresh]) await fault(page, '')
-    await desk.getByText('前のモデルに戻す').click()
-    for (const page of [output, fresh, desk]) await model(page, firstId)
-    await outputs(desk, true)
-    assert.deepEqual(session.live.snapshot().actor.manual, {})
-    const follow = async (path, body) => {
-      assert.equal(await session.post(path, body), 204)
-      const { revision } = session.live.snapshot()
-      const digests = []
-      for (const page of [output, fresh]) {
-        await until(page, r => Number(document.querySelector('canvas').dataset.revision) >= r, revision)
-        digests.push((await read(page)).digest)
-      }
-      assert.equal(digests[0], digests[1])
-      return digests[0]
-    }
-    const hold = value => follow('/manual', { modelId: firstId, part: 'mouth', value })
-    const [closed, opened] = [await hold(0), await hold(1)]
-    assert.notEqual(closed, opened)
-    assert.notEqual(await follow('/scene', { x: 0, y: 0, scale: 0.5 }), opened)
-    assert.equal(await follow('/scene', { x: 0, y: 0, scale: 1 }), opened)
-  },
-
   async 'reload reaches the current model while the control page cannot draw it'(session) {
     const page = await ready(session)
     const id = 'sha256:' + sha(broken.nodes)
@@ -292,7 +300,7 @@ const cases = {
     const { live } = session
     const sent = []
     // Whatever carries the report takes a while. Nothing may be missed in the meantime.
-    await output.route(/failed=/, async route => {
+    await output.route(/result=failed/, async route => {
       await new Promise(resolve => setTimeout(resolve, 300))
       await route.continue()
     })
@@ -361,6 +369,95 @@ const cases = {
     }
     assert(counts.every(({ updates, draws }) => draws && draws < updates), JSON.stringify(counts))
     return { ms, desk: counts[0], output: counts[1] }
+  },
+
+  async 'failed tries, the same file again and another failure still lead back to the model that was shown'(session) {
+    const { output, desk } = await ready(session)
+    await fault(output, 'upload')
+    assert.equal(await reports(output, secondId, 'failed', () => choose(desk, second)), 204)
+    await outputs(desk, false)
+    assert.equal(await reports(output, secondId, 'failed', () => desk.getByText('出力を読み直す').click()), 204)
+    for (const _ of [1, 2]) assert.equal(await reports(output, thirdId, 'failed', () => choose(desk, third)), 204)
+    // This one never showed the good model, so nothing it draws can be a leftover.
+    const fresh = await session.output({ init: `(${faults})(); window.fault = 'upload'` })
+    await until(desk, () => /2 件のうち 2 件/.test(document.querySelector('#output-alert p').textContent))
+    assert.equal(await fresh.locator('canvas').count(), 0)
+    return goBack(session, desk, [output, fresh], thirdId)
+  },
+
+  async 'models chosen while no output is open do not replace the one that was shown'(session) {
+    const { output, desk } = await ready(session)
+    await output.close()
+    for (const file of [second, third]) assert.equal(await choose(desk, file), '')
+    const again = await session.output({ init: `(${faults})(); window.fault = 'upload'` })
+    await outputs(desk, false)
+    return goBack(session, desk, [again], thirdId)
+  },
+
+  async 'late results of an earlier load change nothing'(session) {
+    const { output, desk } = await ready(session)
+    const statuses = []
+    output.on('response', response => {
+      if (response.url().includes('/report?')) statuses.push(response.url().match(/model=(.*?)&/)[1] + response.status())
+    })
+    const hold = async pattern => {
+      let release
+      const gate = new Promise(resolve => { release = resolve })
+      const reached = output.waitForRequest(pattern)
+      await output.route(pattern, async route => { await gate; await route.continue() }, { times: 1 })
+      return { reached, release }
+    }
+    await fault(output, 'upload')
+    // Second is still loading when third becomes current. Its failure is no news about third.
+    const loading = await hold(new RegExp('/model/' + secondId))
+    assert.equal(await choose(desk, second), '')
+    await loading.reached
+    assert.equal(await choose(desk, third), '')
+    assert.equal(await reports(output, thirdId, 'failed', loading.release), 204)
+    // Second fails on the output, but the news arrives when the first model is current again.
+    const failure = await hold(/\/report\?.*result=failed/)
+    assert.equal(await choose(desk, second), '')
+    await failure.reached
+    await fault(output, '')
+    assert.equal(await choose(desk, first), '')
+    await until(output, r => Number(document.querySelector('canvas').dataset.revision) >= r, session.live.snapshot().revision)
+    assert.equal(await reports(output, firstId, 'shown', failure.release), 204)
+    assert.equal(await alert(desk).isVisible(), false)
+    // Second is shown, but the news arrives when third is current. Third fails.
+    const success = await hold(/\/report\?.*result=shown/)
+    assert.equal(await choose(desk, second), '')
+    await success.reached
+    await fault(output, 'upload')
+    assert.equal(await choose(desk, third), '')
+    assert.equal(await reports(output, thirdId, 'failed', success.release), 204)
+    await outputs(desk, false)
+    assert.deepEqual(statuses, [secondId + 409, thirdId + 204, secondId + 409, firstId + 204, secondId + 409, thirdId + 204])
+    return goBack(session, desk, [output], thirdId)
+  },
+
+  async 'one failing output keeps the model back, also after it reconnects'(session) {
+    const { output, desk } = await ready(session)
+    const other = await session.output({ init: `(${faults})(); window.fault = 'upload'` })
+    await outputs(desk, false)
+    const results = [reports(output, secondId, 'shown', () => {}), reports(other, secondId, 'failed', () => {})]
+    assert.equal(await choose(desk, second), '')
+    assert.deepEqual(await Promise.all(results), [204, 204])
+    assert.equal(await reports(other, secondId, 'failed', () => other.reload()), 204)
+    await fault(output, 'upload')
+    assert.equal(await reports(output, thirdId, 'failed', () => choose(desk, third)), 204)
+    return goBack(session, desk, [output, other], thirdId)
+  },
+
+  async 'without a model that was shown there is nothing to go back to'(session) {
+    const output = await session.output({ init: `(${faults})(); window.fault = 'upload'` })
+    const desk = await session.desk({ init: faults })
+    for (const [file, id] of [[first, firstId], [second, secondId]]) {
+      assert.equal(await reports(output, id, 'failed', () => choose(desk, file)), 204)
+      await outputs(desk, false)
+      assert.equal(await desk.getByText('前のモデルに戻す').isVisible(), false)
+      assert.equal(await session.post('/model/restore', { modelId: id }), 409)
+      assert.equal(session.live.snapshot().actor.model.id, id)
+    }
   }
 }
 

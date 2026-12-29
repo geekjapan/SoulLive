@@ -27,6 +27,11 @@ const contentTypes: Record<string, string> = {
 }
 const uploads: Record<string, Format> = { '/model/inx': 'inx', '/model/inp': 'inp', '/model/iki': 'iki' }
 
+/** What an output says about one load: the model and its loadRevision, and whether it is on that screen. */
+interface Report { modelId: string, attempt: number, shown: boolean }
+const reportUrl =
+  /^\/report\?client=([0-9a-f-]{36})&session=([0-9a-f-]{36})&model=(sha256:[0-9a-f]{64})&attempt=(\d{1,15})&result=(shown|failed)$/
+
 class Refusal extends Error {
   constructor(readonly status: number) { super() }
 }
@@ -49,31 +54,50 @@ export async function start(controlPort = 17615, outputPort = 17616) {
     scene: defaultScene, physics: false, speech: { epoch: 0, seq: 0 }, actor: null
   }
   let bytes: Buffer | undefined
-  // The last model before the current one that the outputs could show. It is kept until it is restored or replaced.
+  // The last model that the outputs proved to show, apart from the current one. Only another proven model replaces it.
   let previous: { model: Model, bytes: Buffer } | undefined
-  // Whether an output could not show the current model. Closing that output does not make the model good.
-  let reported = false
+  // Whether the outputs proved to show the current model. Only their reports change this, see hear().
+  let proven = false
   // An uploaded model waits here until the control page confirms that it could draw it.
   let candidate: { model: Model, bytes: Buffer } | undefined
   let inputs: Omit<Inputs, 'manual'> = {}
   let speech: SpeechState = syncSpeech(undefined, { ...state, sentAtMs: 0 })
   let speechMouth: number | undefined
   const utterances = new Set<string>()
-  const clients = new Map<ServerResponse, { control: boolean, id: string, failed?: string }>()
+  // Every open subscription. An output also has the last result it reported.
+  const clients = new Map<ServerResponse, { control: boolean, id: string, last?: Report }>()
 
   function send(client: ServerResponse, data: object, event?: string) {
     const name = event ? 'event: ' + event + '\n' : ''
     if (!client.write(name + 'data: ' + JSON.stringify(data) + '\n\n')) client.destroy()
   }
   const snapshot = (): Snapshot => ({ ...state, sentAtMs: now() })
+  const connectedOutputs = () => [...clients.values()].filter(client => !client.control)
   function outputStatus(): OutputStatus {
-    const outputs = [...clients.values()].filter(client => !client.control)
+    const outputs = connectedOutputs()
     const id = state.actor?.model.id
     return {
       connected: outputs.length,
-      failed: outputs.filter(client => id && client.failed === id).length,
-      restorable: !!previous
+      // While an output tries the same model again, its failure stands until it reports the new result.
+      failed: outputs.filter(({ last }) => last && !last.shown && last.modelId === id).length,
+      restorable: !!previous && previous.model.id !== id
     }
+  }
+  /**
+   * Takes an output's result for one load. A success proves the model only when every output connected now has shown
+   * this same load, so the order in which they report does not matter. Later failures do not undo the proof: the model
+   * was on screen, and giving it up could leave nothing to return to.
+   */
+  function hear(id: string, sessionId: string, report: Report) {
+    const outputs = connectedOutputs()
+    const client = outputs.find(output => output.id === id)
+    if (!client) return 404
+    const { actor } = state
+    if (sessionId !== state.sessionId || report.modelId !== actor?.model.id || report.attempt !== actor.loadRevision) return 409
+    client.last = report
+    if (outputs.every(({ last }) => last?.shown && last.attempt === report.attempt)) proven = true
+    reportOutputs()
+    return 204
   }
   function reportOutputs() {
     for (const [client, { control }] of clients) if (control) send(client, outputStatus(), 'outputs')
@@ -121,7 +145,7 @@ export async function start(controlPort = 17615, outputPort = 17616) {
     return true
   }
 
-  type Listener = (packet: SpeechPacket) => void
+  type Listener = (packet: SpeechPacket) => unknown
   const listeners = new Set<Listener>()
   const outbox: { packet: SpeechPacket, to: Listener[] }[] = []
   let telling = false
@@ -133,12 +157,8 @@ export async function start(controlPort = 17615, outputPort = 17616) {
     for (let next = outbox.shift(); next; next = outbox.shift()) {
       for (const listener of next.to) {
         if (!listeners.has(listener)) continue
-        try {
-          listener(next.packet)
-        } catch (error) {
-          // The event is already issued, so neither the publisher nor the other listeners may miss it.
-          console.error('発話の通知先で失敗しました。', error)
-        }
+        // The event is already issued, so a throw or a rejection must not reach the publisher or the other listeners.
+        void (async () => listener(next.packet))().catch(error => console.error('発話の通知先で失敗しました。', error))
       }
     }
     telling = false
@@ -178,8 +198,8 @@ export async function start(controlPort = 17615, outputPort = 17616) {
     return packet
   }
   /**
-   * For modules in this process. They see the same packets as the pages, in the same order. What a listener throws
-   * is logged. Returns the function that stops it.
+   * For modules in this process. They see the same packets as the pages, in the same order. Nobody waits for the
+   * promise of a listener. What it throws or rejects with is logged. Returns the function that stops it.
    */
   function onSpeech(listener: Listener) {
     listeners.add(listener)
@@ -187,9 +207,13 @@ export async function start(controlPort = 17615, outputPort = 17616) {
   }
 
   function show(next: { model: Model, bytes: Buffer }) {
+    const { actor } = state
+    if (actor?.model.id !== next.model.id) {
+      if (actor && proven) previous = { model: actor.model, bytes: bytes! }
+      proven = false
+    }
     state.actor = { model: next.model, loadRevision: state.revision + 1, manual: {}, pose: {} }
     bytes = next.bytes
-    reported = false
     inputs = {}
     speechMouth = undefined
   }
@@ -198,15 +222,12 @@ export async function start(controlPort = 17615, outputPort = 17616) {
     const { actor } = state
     if (url === '/model/commit') {
       if (!candidate || modelId !== candidate.model.id) throw new Refusal(409)
-      if (actor && !reported && actor.model.id !== modelId) previous = { model: actor.model, bytes: bytes! }
-      if (previous?.model.id === modelId) previous = undefined
       show(candidate)
       candidate = undefined
     } else if (url === '/model/restore') {
       // modelId is the model to leave, so a repeated or late request cannot undo anything newer.
-      if (!previous || modelId !== actor?.model.id) throw new Refusal(409)
+      if (!previous || modelId !== actor?.model.id || modelId === previous.model.id) throw new Refusal(409)
       show(previous)
-      previous = undefined
     } else if (url === '/scene') {
       const { offset, minScale, maxScale } = sceneLimits
       if (![x, y, scale].every(Number.isFinite) || Math.max(Math.abs(x), Math.abs(y)) > offset ||
@@ -219,7 +240,6 @@ export async function start(controlPort = 17615, outputPort = 17616) {
       if (!actor || modelId !== actor.model.id) throw new Refusal(409)
       if (url === '/output/reload') {
         actor.loadRevision = state.revision + 1
-        reported = false
       } else {
         const name = parts.find(known => known === part)
         const axis = name && actor.model.rig[name]
@@ -262,18 +282,14 @@ export async function start(controlPort = 17615, outputPort = 17616) {
           res.writeHead(200, { 'Content-Type': 'text/plain' }).end(output.url)
           return
         }
-        // An output says which model it could not show, or none, under the id of its own subscription. The report
-        // ends with that subscription, changes no state and is refused when another page's script sends it.
-        const report = control ? null : url.match(/^\/report\?client=([0-9a-f-]{36})&failed=(sha256:[0-9a-f]{64})?$/)
+        // An output says under the id of its own subscription whether it shows the load it was given. This never
+        // changes the Snapshot, and it is refused when another page's script sends it.
+        const report = control ? null : url.match(reportUrl)
         if (report) {
           const site = req.headers['sec-fetch-site']
           if (site && site !== 'same-origin') return fail(403)
-          const client = [...clients.values()].find(({ control, id }) => !control && id === report[1])
-          if (!client) return fail(404)
-          client.failed = report[2]
-          reported = outputStatus().failed > 0
-          res.writeHead(204).end()
-          reportOutputs()
+          const [, id, session, modelId, attempt, result] = report
+          res.writeHead(hear(id!, session!, { modelId: modelId!, attempt: Number(attempt), shown: result === 'shown' })).end()
           return
         }
         if (url === '/events') {
