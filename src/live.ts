@@ -26,7 +26,10 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
   const { sessionId, now } = live
   const engines = steady(() => chibi(runtime, models))
   const conversation = new Conversation({ sessionId, now, engines, ...timeoutMs && { timeoutMs } })
-  const stopListening = live.onSpeech(packet => { conversation.onSpeech(packet, packet.sessionId) })
+  const stopListening = live.onSpeech(packet => {
+    if (packet.kind === 'cancelAll') engines.abandon()
+    conversation.onSpeech(packet, packet.sessionId)
+  })
 
   let voice: Promise<Voice> | undefined
   const synthesize: Synthesize = async (text, signal) => {

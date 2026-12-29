@@ -122,18 +122,21 @@ function stopped(error: unknown) {
   // The browser tells about the loss, and the next drawing finds it too.
   if (!player || !isLost(player) || lost === player) return
   lost = player
-  // A model that failed by itself stays with the operator.
-  if (failedLoad?.attempt !== attemptOf(latest)) retry(latest)
+  // Also when the current model has just failed by itself: the same trouble may have stopped both, and this is told later.
+  retry(latest)
 }
 
-/** Opens the current model again later. Until then no state does, so the waits hold also while the mouth moves. */
-function retry(state: Shown) {
+/**
+ * Opens the current model again later. Until then no state does, so the waits hold also while the mouth moves. reason is
+ * what the operator reads in the end when the model itself could not be opened.
+ */
+function retry(state: Shown, reason?: string) {
   const attempt = attemptOf(state)
   if (retries.attempt !== attempt) retries = { attempt, atMs: [] }
   const now = performance.now()
   const atMs = retries.atMs = retries.atMs.filter(at => now - at < 60000)
   const wait = retryMs[atMs.length]
-  const text = wait === undefined ? '描画が続けて中断したため、自動の描き直しを止めました。このページを再読み込みしてください。'
+  const text = wait === undefined ? reason ?? '描画が続けて中断したため、自動の描き直しを止めました。このページを再読み込みしてください。'
     : '描画が中断しました。自動で描き直しています。'
   const failed = failedLoad = { attempt, text }
   message(text)
@@ -210,8 +213,8 @@ async function display() {
   } catch (error) {
     const text = fail(error, asked)
     if (usable) stopped(error)
-    // A picture that was there before is worth another try. A model that this page never showed is not.
-    else if (retries.attempt === attempt && attempt === attemptOf(latest)) retry(asked)
+    // A picture that was lost, there or while it opened, is worth another try. A model that fails by itself is not.
+    else if (attempt === attemptOf(latest) && (retries.attempt === attempt || (error as { lost?: boolean }).lost)) retry(asked, text)
     else failedLoad = { attempt, text }
   } finally {
     release(next)
