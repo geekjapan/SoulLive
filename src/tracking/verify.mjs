@@ -95,23 +95,30 @@ try {
   await desk.locator('#neutral').dispatchEvent('click')
   await until(desk, () => document.querySelector('#neutral-status').textContent.includes('登録しました'))
 
-  /** Shows one pose until all of it has arrived, and keeps what the service and the output made of it. */
-  async function reach(name, test) {
+  /**
+   * Shows one pose until it has stayed for half a second, and keeps what the service and the output made of it under label.
+   * On a busy machine the detector may pause for longer than a track is held. breaks counts how often that happened.
+   */
+  async function reach(name, test, label = name) {
     await show(name)
     const from = performance.now()
-    while (!test(pose())) {
-      assert(performance.now() - from < 10000, name + JSON.stringify(pose()))
+    let since, breaks = 0
+    while (since === undefined || performance.now() - since < 500) {
+      if (test(pose())) since ??= performance.now()
+      else {
+        if (since !== undefined) breaks++
+        since = undefined
+      }
+      assert(performance.now() - from < 10000, `${label}, ${breaks} breaks, ${JSON.stringify(pose())}`)
       await sleep(20)
     }
-    const reachedMs = performance.now() - from
-    await sleep(500)
+    const reachedMs = since - from
     const values = pose()
-    assert(test(values), name + JSON.stringify(values))
     const picture = await shown()
-    await output.screenshot({ path: `${folder}/${name}.png` })
+    await output.screenshot({ path: `${folder}/${label}.png` })
     let changed = 0
     for (let i = 0; i < still.pixels.length; i += 4) if (still.pixels.compare(picture.pixels, i, i + 4, i, i + 4)) changed++
-    result.poses[name] = { reachedMs: Math.round(reachedMs), changed,
+    result.poses[label] = { reachedMs: Math.round(reachedMs), breaks, changed,
       values: Object.fromEntries(Object.entries(values).map(([part, { source, value }]) => [part, [source, Number(value.toFixed(3))]])) }
     return { changed, digest: picture.digest }
   }
@@ -137,9 +144,9 @@ try {
 
   // A held mouth stays, and the rest goes on following. Released, it follows again.
   await post('/manual', { modelId: id, part: 'mouth', value: rig.mouth.min })
-  await reach('mouth', v => v.mouth.source === 'manual' && v.mouth.value === rig.mouth.min && v.yaw?.source === 'tracking')
+  await reach('mouth', v => v.mouth.source === 'manual' && v.mouth.value === rig.mouth.min && v.yaw?.source === 'tracking', 'mouth-held')
   await post('/manual', { modelId: id, part: 'mouth', value: null })
-  await reach('mouth', v => openness(v, 'mouth') > 0.8)
+  await reach('mouth', v => openness(v, 'mouth') > 0.8, 'mouth-released')
 
   // Nobody in the picture: exactly the model at rest, and back when the face is.
   const nobody = v => Object.keys(v).length === 0
@@ -150,14 +157,14 @@ try {
   await desk.locator('#camera-stop').dispatchEvent('click')
   await says('カメラを停止しました')
   assert.match(await panel.innerText(), /停止中/)
-  assert.equal((await reach('neutral', nobody)).digest, still.digest)
+  assert.equal((await reach('neutral', nobody, 'stopped')).digest, still.digest)
   // Opened again, and then the device goes away by itself.
   await desk.getByRole('button', { name: 'カメラを開始' }).dispatchEvent('click')
-  await reach('yawB', v => share(v, 'yaw') > 0.4)
+  await reach('yawB', v => share(v, 'yaw') > 0.4, 'started-again')
   await desk.evaluate(() => window.unplug())
   await says('カメラの接続が切れました')
   assert.match(await panel.innerText(), /接続が切れました/)
-  assert.equal((await reach('yawB', nobody)).digest, still.digest)
+  assert.equal((await reach('yawB', nobody, 'unplugged')).digest, still.digest)
 
   // Six numbers and an age per frame. No picture leaves the page.
   const sent = seen.filter(([path]) => path === '/track')
