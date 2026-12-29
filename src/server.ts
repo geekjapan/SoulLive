@@ -24,7 +24,7 @@ const shared = new Map([
   ['/style.css', 'web/style.css']
 ])
 const contentTypes: Record<string, string> = {
-  html: 'text/html', js: 'text/javascript', css: 'text/css', wasm: 'application/wasm'
+  html: 'text/html', js: 'text/javascript', mjs: 'text/javascript', css: 'text/css', wasm: 'application/wasm'
 }
 const uploads: Record<string, Format> = { '/model/inx': 'inx', '/model/inp': 'inp', '/model/iki': 'iki' }
 
@@ -352,6 +352,13 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
       routes.set('/capture.js', 'web/capture.js')
       routes.set('/conversation/audio.js', 'dist/src/conversation/audio.js')
       routes.set('/model/inspect.js', 'dist/src/model/inspect.js')
+      routes.set('/camera.js', 'dist/src/camera.js')
+      routes.set('/tracking/face.js', 'dist/src/tracking/face.js')
+      routes.set('/mediapipe/face_landmarker.task', '.runtime/face/face_landmarker.task')
+      for (const name of ['vision_bundle.mjs', ...['', '_nosimd'].flatMap(kind =>
+        ['js', 'wasm'].map(type => `wasm/vision_wasm${kind}_internal.${type}`))]) {
+        routes.set('/mediapipe/' + name, 'node_modules/@mediapipe/tasks-vision/' + name)
+      }
     } else {
       for (const name of ['output', 'obs/page', 'obs/receiver', 'obs/turn', 'obs/voice']) {
         routes.set(`/${name}.js`, `dist/src/${name}.js`)

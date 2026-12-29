@@ -11,6 +11,7 @@
   "scripts": {
     "runtime": "node tools/runtime.mjs",
     "models": "node tools/models.mjs",
+    "face": "node tools/face.mjs",
     "build": "tsc && node src/model/prepare-iki.mjs",
     "start": "node tools/runtime.mjs --check && node dist/src/main.js",
     "test": "npm run build && node --test dist/test/*.test.js",
@@ -22,11 +23,13 @@
     "verify:obs": "node tools/runtime.mjs --check && node src/obs/verify.mjs",
     "verify:voice": "node tools/runtime.mjs --check && node src/obs/verify-voice.mjs",
     "verify:talk": "node tools/runtime.mjs --check && node src/conversation/verify.mjs",
-    "verify:microphone": "node tools/runtime.mjs --check && node src/conversation/verify-microphone.mjs"
+    "verify:microphone": "node tools/runtime.mjs --check && node src/conversation/verify-microphone.mjs",
+    "verify:tracking": "node tools/runtime.mjs --check && node src/tracking/verify.mjs"
   },
   "dependencies": {
     "@ikijs/engine": "0.17.2",
     "@ikijs/format": "0.18.0",
+    "@mediapipe/tasks-vision": "0.10.21",
     "chibi-runtime": "0.6.0"
   },
   "devDependencies": {

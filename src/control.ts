@@ -1,6 +1,7 @@
 import { maxBytes, type ManualCommand, type OutputStatus, type Snapshot, type VoiceState } from './contract.js'
 import { inspectModel } from './model/inspect.js'
 import { openPlayer } from './model/player.js'
+import { mountCamera } from './camera.js'
 import { mountOperator } from './operator/panel.js'
 import { mountTalk } from './talk.js'
 
@@ -178,6 +179,7 @@ const talk = mountTalk(document.querySelector<HTMLElement>('#talk')!, async (pat
   if (!response.ok) throw Error('送れませんでした。もう一度お試しください。')
   return response
 }, () => operator.device('microphone', 'ended'))
+const face = mountCamera(document.querySelector<HTMLElement>('#face')!, post, event => operator.device('camera', event))
 const operator = mountOperator(document.querySelector<HTMLElement>('#operator')!, {
   outputUrl: async () => (await fetch('/output-url')).text(),
   async applyScene(placement) {
@@ -185,7 +187,7 @@ const operator = mountOperator(document.querySelector<HTMLElement>('#operator')!
       { method: 'POST', headers: { 'X-Control-Key': key }, body: JSON.stringify(placement) }))
   },
   stop: async () => outcome(await fetch('/stop', { method: 'POST', headers: { 'X-Control-Key': key }, body: '{}' })),
-  devices: { microphone: talk.microphone }
+  devices: { camera: face.camera, microphone: talk.microphone }
 })
 window.addEventListener('snapshot', event => {
   const { detail } = event as CustomEvent<Snapshot>
