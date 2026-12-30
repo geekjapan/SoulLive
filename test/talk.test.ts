@@ -342,3 +342,257 @@ export const load = async () => ({
   assert.equal(sayResults.length, 1)
   assert.equal(sayResults[0]!.voice, 'ready', `post-stop /say must not be falsely rejected as stale: ${JSON.stringify(sayResults[0])}`)
 })
+
+test('talk.ts は AudioContext 生成・addModule・close 失敗時にトラックを解放し未処理例外を出さず再試行できる', async t => {
+  const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const saved = {
+    document: globalThis.document,
+    AudioContext: globalThis.AudioContext,
+    AudioWorkletNode: globalThis.AudioWorkletNode
+  }
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason) }
+  process.on('unhandledRejection', onUnhandled)
+  t.after(() => {
+    process.off('unhandledRejection', onUnhandled)
+    if (navDesc) Object.defineProperty(globalThis, 'navigator', navDesc)
+    Object.assign(globalThis, saved)
+  })
+  globalThis.document = { createElement: (tag: string) => fakeElement(tag) } as unknown as Document
+
+  class FakeTrack extends EventTarget {
+    readyState: 'live' | 'ended' = 'live'
+    stopped = false
+    onended: (() => void) | null = null
+    stop() { this.stopped = true; this.readyState = 'ended' }
+    endFromOs() {
+      this.readyState = 'ended'
+      this.dispatchEvent(new Event('ended'))
+      this.onended?.()
+    }
+  }
+  let currentTrack!: FakeTrack
+  let currentNode!: { port: { onmessage: ((e: { data: Float32Array }) => void) | null } }
+  let ctorError: Error | null = null
+  let addModuleError: Error | null = null
+  let closeBehavior: 'ok' | 'reject' | 'throw' = 'ok'
+
+  class FakeAudioContext extends EventTarget {
+    state: 'running' | 'closed' = 'running'
+    sampleRate = 16000
+    audioWorklet = {
+      addModule: async () => {
+        if (addModuleError) throw addModuleError
+      }
+    }
+    constructor() {
+      super()
+      if (ctorError) throw ctorError
+    }
+    createMediaStreamSource() { return { connect() {} } }
+    async resume() {}
+    close() {
+      this.state = 'closed'
+      if (closeBehavior === 'throw') throw Error('sync close failure')
+      if (closeBehavior === 'reject') return Promise.reject(Error('async close failure'))
+      return Promise.resolve()
+    }
+  }
+  class FakeWorkletNode {
+    port = { onmessage: null as ((e: { data: Float32Array }) => void) | null }
+    constructor() { currentNode = this }
+  }
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        async getUserMedia() {
+          currentTrack = new FakeTrack()
+          return { getTracks: () => [currentTrack], getAudioTracks: () => [currentTrack] }
+        }
+      }
+    }
+  })
+  Object.assign(globalThis, { AudioContext: FakeAudioContext, AudioWorkletNode: FakeWorkletNode })
+
+  const { host, bySelector } = makeTalkHost()
+  let endedCount = 0
+  const talk = mountTalk(host, async () => new Response('{}'), () => { endedCount++ })
+
+  // 1. AudioContext constructor throws -> stream tracks must be stopped immediately (no leak).
+  ctorError = Error('AudioContext limit')
+  await assert.rejects(() => talk.microphone(), /AudioContext limit/)
+  assert.equal(currentTrack.stopped, true, 'stream track must be stopped when new AudioContext() throws')
+  ctorError = null
+
+  // 2. addModule rejects AND context.close() rejects -> no unhandled rejection, track stopped, original error propagated.
+  addModuleError = Error('worklet load failed')
+  closeBehavior = 'reject'
+  await assert.rejects(() => talk.microphone(), /worklet load failed/)
+  assert.equal(currentTrack.stopped, true)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(unhandled, [], 'rejected context.close() on startup failure must not cause unhandledRejection')
+
+  // 3. addModule rejects AND context.close() throws synchronously -> original error propagated, track stopped.
+  closeBehavior = 'throw'
+  await assert.rejects(() => talk.microphone(), /worklet load failed/)
+  assert.equal(currentTrack.stopped, true)
+  addModuleError = null
+
+  // 4. After startup succeeds, track ends while context.close() rejects or throws -> ended() still fires, no unhandled rejection, retry works.
+  for (const mode of ['reject', 'throw'] as const) {
+    closeBehavior = mode
+    const beforeEnded = endedCount
+    const start = talk.microphone()
+    await new Promise(resolve => setTimeout(resolve, 10))
+    currentNode.port.onmessage?.({ data: new Float32Array(128) })
+    await start
+    assert.equal(bySelector.get('#record')!.disabled, false)
+    currentTrack.endFromOs()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(endedCount, beforeEnded + 1, `ended() must still fire when close() does ${mode}`)
+    assert.equal(currentTrack.stopped, true)
+    assert.deepEqual(unhandled, [], `close() ${mode} in finish() must not cause unhandledRejection`)
+  }
+
+  // 5. Retry after all failures succeeds cleanly.
+  closeBehavior = 'ok'
+  const retry = talk.microphone()
+  await new Promise(resolve => setTimeout(resolve, 10))
+  currentNode.port.onmessage?.({ data: new Float32Array(128) })
+  await retry
+  assert.equal(bySelector.get('#record')!.disabled, false)
+})
+
+test('control.ts は初回 /page 採番前に停止を 2 回押しても直後の発話を誤って stale 棄却しない', async t => {
+  const runtime = await mkdtemp(join(tmpdir(), 'soullive-ctrl-page2-'))
+  await mkdir(join(runtime, 'js'))
+  await writeFile(join(runtime, 'package.json'), JSON.stringify({ name: 'chibi-runtime', version: '0.6.0' }))
+  await writeFile(join(runtime, 'js/llm.mjs'), 'export const load = async () => ({ reply: () => "ok" })')
+  await writeFile(join(runtime, 'js/asr.mjs'), 'export const load = async () => ({ recognize: () => "{}" })')
+  await writeFile(join(runtime, 'js/tts.mjs'), `
+export const load = async () => ({
+  sampleRate: 24000, frameMs: 1,
+  speak() { return { audio: Float32Array.from({ length: 2400 }, (_, i) => 0.3 * Math.sin(i / 5)), sampleRate: 24000 } }
+})`)
+  const live = await start(0, 0)
+  const joined = connect(live, { runtime, models: runtime })
+  t.after(async () => {
+    joined.close()
+    live.close()
+    await rm(runtime, { recursive: true })
+  })
+
+  const { origin, hash } = new URL(live.control)
+  const realFetch = globalThis.fetch
+  const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const saved = {
+    window: globalThis.window,
+    document: globalThis.document,
+    location: globalThis.location,
+    fetch: globalThis.fetch,
+    localStorage: globalThis.localStorage,
+    EventSource: globalThis.EventSource
+  }
+  t.after(() => {
+    if (navDesc) Object.defineProperty(globalThis, 'navigator', navDesc)
+    Object.assign(globalThis, saved)
+    delete (globalThis as Record<string, unknown>).__controlTestSend
+  })
+
+  const win = new EventTarget()
+  const buttons: ReturnType<typeof fakeElement>[] = []
+  const talkHost = makeTalkHost()
+  const operatorRoot = fakeElement('div')
+  const outputAlert = fakeElement('div')
+  outputAlert.querySelector = () => fakeElement('button')
+  const elements = new Map<string, ReturnType<typeof fakeElement>>([
+    ['#file', fakeElement('input')],
+    ['#mouth', fakeElement('input')],
+    ['fieldset', fakeElement('fieldset')],
+    ['#notice', fakeElement('p')],
+    ['output', fakeElement('output')],
+    ['#output-alert', outputAlert],
+    ['#voice-output', fakeElement('select')],
+    ['#show-number', fakeElement('button')],
+    ['#voice-status', fakeElement('p')],
+    ['#info', fakeElement('p')],
+    ['#face', fakeElement('section')],
+    ['#talk', talkHost.host as unknown as ReturnType<typeof fakeElement>],
+    ['#operator', operatorRoot]
+  ])
+  const doc = {
+    querySelector: (selector: string) => elements.get(selector) ?? fakeElement(),
+    createElement: (tag: string) => {
+      const el = fakeElement(tag)
+      if (tag === 'button') buttons.push(el)
+      return el
+    }
+  }
+  let releaseFirstPage!: () => void
+  const firstPageGate = new Promise<void>(r => { releaseFirstPage = r })
+  let pageCalls = 0
+  const sayResults: { voice?: string }[] = []
+  const fakeFetch = async (input: string | URL | Request, init?: RequestInit) => {
+    const raw = String(input)
+    const url = raw.startsWith('/') ? origin + raw : raw
+    const reqInit: RequestInit = init?.method === 'POST'
+      ? { ...init, headers: { Origin: origin, ...(init.headers as Record<string, string> | undefined) } }
+      : { ...init }
+    if (raw === '/page' && ++pageCalls === 1) {
+      const res = await realFetch(url, reqInit)
+      await firstPageGate
+      return res
+    }
+    const res = await realFetch(url, reqInit)
+    if (raw === '/say') {
+      const clone = res.clone()
+      sayResults.push(await clone.json())
+    }
+    return res
+  }
+
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: { writeText: async () => {} } } })
+  Object.assign(globalThis, {
+    window: win,
+    document: doc,
+    location: { hash, origin, reload() {} },
+    fetch: fakeFetch,
+    localStorage: { getItem: () => null, setItem() {} },
+    EventSource: { CLOSED: 2 },
+    __controlTestSend: () => false
+  })
+
+  const controlSpec = '../src/control.js?unit=prepage-double-stop'
+  await import(controlSpec)
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(pageCalls, 1)
+
+  const stopBtn = buttons.find(b => (b.children as unknown[]).includes('発話を停止'))!
+  // Stop #1 fires while /page is held; WS delivers cancelAll epoch=1.
+  ;(stopBtn.dispatch as (name: string) => void)('click')
+  for (const end = Date.now() + 2000; live.snapshot().speech.epoch < 1 && Date.now() < end;) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  win.dispatchEvent(new CustomEvent('speech', { detail: { kind: 'cancelAll', epoch: 1, atMs: 1, sessionId: live.sessionId, seq: 1 } }))
+
+  // Stop #2 fires BEFORE /page resolves; WS cancelAll epoch=2 has NOT arrived yet!
+  ;(stopBtn.dispatch as (name: string) => void)('click')
+  for (const end = Date.now() + 2000; live.snapshot().speech.epoch < 2 && Date.now() < end;) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.equal(live.snapshot().speech.epoch, 2)
+
+  // Release the stale initial /page response (epoch=0) now.
+  releaseFirstPage()
+  await new Promise(resolve => setTimeout(resolve, 40))
+
+  // Immediately speak via /say: must succeed (voice === 'ready'), NOT falsely drop as 'stale'!
+  talkHost.bySelector.get('#line')!.value = '二回停止後の発話'
+  ;(talkHost.bySelector.get('#say')!.onclick as () => void)()
+  for (const end = Date.now() + 2000; sayResults.length === 0 && Date.now() < end;) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.equal(sayResults.length, 1)
+  assert.equal(sayResults[0]!.voice, 'ready', `double pre-page stop must not cause false stale: ${JSON.stringify(sayResults[0])}`)
+})

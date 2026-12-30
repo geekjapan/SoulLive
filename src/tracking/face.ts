@@ -41,6 +41,7 @@ export function faceBindings(rig: Rig, neutral: Channels = {}, tuning: FaceTunin
       channel,
       sensitivity: tuning.sensitivity,
       inverted: Boolean(tuning.inverted[part]) !== inverted,
+      ...score && { unipolar: true },
       // Neutral face mouth is closed regardless of model rest value.
       ...part === 'mouth' && { neutral: axis.min },
       calibration: score ? { min: 0, rest, max: Math.max(reach, rest + 0.2) } : { min: rest - reach, rest, max: rest + reach }
@@ -62,10 +63,15 @@ export function readChannels(input: unknown): Channels | undefined {
   return input as Channels
 }
 
+export interface FaceTuningPatch extends Partial<FaceTuning> {
+  seq?: number
+  client?: string
+}
+
 /** Validates sensitivity and per-part inversion updates from the control page. */
-export function readTuning(input: unknown): Partial<FaceTuning> | undefined {
+export function readTuning(input: unknown): FaceTuningPatch | undefined {
   if (typeof input !== 'object' || input === null || Array.isArray(input)) return undefined
-  const out: Partial<FaceTuning> = {}
+  const out: FaceTuningPatch = {}
   for (const [key, value] of Object.entries(input)) {
     if (key === 'sensitivity') {
       if (typeof value !== 'number' || !Number.isFinite(value) || value < sensitivityLimits.min || value > sensitivityLimits.max) {
@@ -80,6 +86,12 @@ export function readTuning(input: unknown): Partial<FaceTuning> | undefined {
         flags[part as Part] = flag
       }
       out.inverted = flags
+    } else if (key === 'seq') {
+      if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) return undefined
+      out.seq = value
+    } else if (key === 'client') {
+      if (typeof value !== 'string' || value.length === 0 || value.length > 64) return undefined
+      out.client = value
     } else {
       return undefined
     }

@@ -14,8 +14,10 @@ export interface Binding {
   neutral?: number
   /** Scale factor applied around neutral before clamping to the model axis range. */
   sensitivity?: number
-  /** Reverse displacement around neutral. */
+  /** Reverse displacement around neutral, or swap endpoints for one-sided channels. */
   inverted?: boolean
+  /** One-sided score channels (such as blink and jawOpen) map progress from rest..max across the axis span. */
+  unipolar?: boolean
 }
 export type Bindings = Partial<Record<Part, Binding>>
 export type Channels = Readonly<Partial<Record<string, number>>>
@@ -34,6 +36,7 @@ export interface Frame {
 
 interface Track {
   sampleAtMs: number
+  raw: number
   target: number
   acquireAtMs: number
   acquireFrom: number
@@ -46,8 +49,15 @@ const clamp = (value: number, min: number, max: number) => Math.max(min, Math.mi
 const lerp = (from: number, to: number, share: number) => share === 1 ? to : from + (to - from) * share
 
 /** Maps one raw tracking sample to the model axis using neutral calibration, sensitivity, and inversion. */
-function onAxis(raw: number, { axis, neutral = axis.rest, calibration: { min, rest, max }, sensitivity = 1, inverted }: Binding) {
+function onAxis(raw: number, { axis, neutral = axis.rest, calibration: { min, rest, max }, sensitivity = 1, inverted, unipolar }: Binding) {
   const sample = clamp(raw, min, max)
+  if (unipolar) {
+    const span = max - rest
+    const progress = span > 0 ? clamp(Math.max(0, sample - rest) / span * sensitivity, 0, 1) : 0
+    const low = axis.min
+    const high = neutral > axis.min ? neutral : axis.max
+    return inverted ? lerp(high, low, progress) : lerp(low, high, progress)
+  }
   if (sample === rest) return neutral
   const share = sample < rest ? (sample - rest) / (rest - min) : (sample - rest) / (max - rest)
   const offset = clamp(share * sensitivity * (inverted ? -1 : 1), -1, 1)
@@ -73,14 +83,26 @@ export function createTracker({ timeoutMs = 500, returnMs = 250, acquireMs = 120
   }
 
   return {
-    /** Rebinds to a model or calibration/tuning update. Prior tracks do not carry over across models. */
-    bind(next: Bindings) {
+    /** Rebinds to a model or calibration/tuning update. Prior tracks drop on model change and stay on tuning updates. */
+    bind(next: Bindings, keepTracks = false) {
       for (const [part, { axis, calibration, sensitivity = 1 }] of Object.entries(next)) {
         if (!validRange(axis) || !validRange(calibration) || !Number.isFinite(sensitivity) || sensitivity < 0) {
           throw RangeError('Invalid tracking binding: ' + part)
         }
       }
       bindings = structuredClone(next)
+      if (!keepTracks) {
+        tracks = {}
+        return
+      }
+      for (const part of Object.keys(tracks) as Part[]) {
+        const binding = bindings[part]
+        if (!binding) delete tracks[part]
+        else tracks[part]!.target = onAxis(tracks[part]!.raw, binding)
+      }
+    },
+    /** Drops active tracked parts immediately while keeping bindings. */
+    clear() {
       tracks = {}
     },
     /**
@@ -102,8 +124,8 @@ export function createTracker({ timeoutMs = 500, returnMs = 250, acquireMs = 120
         if (fresh && Number.isFinite(sample)) {
           const target = onAxis(sample!, binding)
           track = tracks[part] = track && atMs - track.sampleAtMs < timeoutMs
-            ? { ...track, sampleAtMs: fresh.atMs, target }
-            : { sampleAtMs: fresh.atMs, target, acquireAtMs: atMs, acquireFrom: (track && valueOf(track, atMs, back)) ?? back }
+            ? { ...track, sampleAtMs: fresh.atMs, raw: sample!, target }
+            : { sampleAtMs: fresh.atMs, raw: sample!, target, acquireAtMs: atMs, acquireFrom: (track && valueOf(track, atMs, back)) ?? back }
         }
         const value = track && valueOf(track, atMs, back)
         if (value !== undefined) values[part] = value

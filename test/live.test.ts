@@ -809,7 +809,7 @@ test('手動・追跡・AI モード切替、校正・感度・反転、喪失�
   // 3. Tracking mode applies calibration, sensitivity, inversion, and per-part priority (manual > tracking > idle; speech mouth wins during speech).
   assert.equal((await post('/mode', { mode: 'tracking' })).status, 204)
   assert.equal((await post('/track/neutral', { channels: { yaw: 10, pitch: 0, roll: 0, jawOpen: 0, eyeBlinkLeft: 0, eyeBlinkRight: 0 } })).status, 204)
-  assert.equal((await post('/track/tuning', { sensitivity: 1.5, inverted: { yaw: true } })).status, 204)
+  assert.equal((await post('/track/tuning', { sensitivity: 1.5, inverted: { yaw: true } })).status, 200)
   assert.equal((await post('/manual', { modelId, part: 'leftEye', value: 0.25 })).status, 204)
   assert.equal((await post('/track', { channels: { yaw: 20, pitch: 0, roll: 0, jawOpen: 0.5, eyeBlinkLeft: 0, eyeBlinkRight: 0 }, ageMs: 0 })).status, 204)
   await waitPose(() => {
@@ -832,4 +832,118 @@ test('手動・追跡・AI モード切替、校正・感度・反転、喪失�
     const p = snap().actor!.pose
     return p.yaw?.source !== 'tracking' && p.mouth?.source !== 'tracking' && p.leftEye?.source === 'manual'
   }, 2000)
+})
+
+test('調整設定の取得・部分更新・逆順POST保護・WS同期、変更時の非初期化、モード切替時の即時姿勢消去', async t => {
+  const runtime2 = await mkdtemp(join(tmpdir(), 'soullive-tuning-'))
+  await mkdir(join(runtime2, 'js'))
+  await writeFile(join(runtime2, 'package.json'), JSON.stringify({ name: 'chibi-runtime', version: '0.6.0' }))
+  await writeFile(join(runtime2, 'js/asr.mjs'), asr)
+  await writeFile(join(runtime2, 'js/llm.mjs'), 'export const load = async () => ({ reply: (_c, m) => m.at(-1).content })')
+  await writeFile(join(runtime2, 'js/tts.mjs'), `
+export const load = async () => ({
+  sampleRate: 24000, frameMs: 1,
+  speak() { return { audio: Float32Array.from({ length: 24000 }, (_, i) => 0.3 * Math.sin(i / 5)), sampleRate: 24000 } }
+})`)
+  const live = await start(0, 0)
+  const joined = connect(live, { runtime: runtime2, models: runtime2 })
+  t.after(async () => { joined.close(); live.close(); await rm(runtime2, { recursive: true }) })
+  const { origin, hash } = new URL(live.control)
+  const h = { Origin: origin, 'X-Control-Key': hash.slice(1) }
+  const page = (await (await fetch(origin + '/page', { method: 'POST', headers: h, body: '{}' })).json()).page as string
+  let stops2 = 0
+  const post2 = (path: string, body: object | Uint8Array) => fetch(new URL(path, origin), {
+    method: 'POST',
+    headers: { 'X-Control-Page': `${page}.${path === '/stop' ? ++stops2 : stops2}.${live.snapshot().speech.epoch}`, ...h },
+    body: body instanceof Uint8Array ? body as BodyInit : JSON.stringify(body)
+  })
+  const inx = header(1, 16, [
+    { name: 'ParamEyeLOpen', uuid: 2, min: [0, 0], max: [1, 1], defaults: [1, 0], bindings: [{}] },
+    { name: 'ParamEyeROpen', uuid: 3, min: [0, 0], max: [1, 1], defaults: [1, 0], bindings: [{}] },
+    { name: 'ParamAngleX', uuid: 4, min: [-30, 0], max: [30, 1], defaults: [0, 0], bindings: [{}] },
+    { name: 'ParamAngleY', uuid: 5, min: [-30, 0], max: [30, 1], defaults: [0, 0], bindings: [{}] },
+    { name: 'ParamAngleZ', uuid: 6, min: [-30, 0], max: [30, 1], defaults: [0, 0], bindings: [{}] }
+  ])
+  const { modelId } = await (await post2('/model/inx', inx)).json()
+  assert.equal((await post2('/model/commit', { modelId })).status, 204)
+
+  // Read current tuning, partial merge across tabs, and out-of-order seq protection.
+  const initRes = await post2('/track/tuning', {})
+  assert.equal(initRes.status, 200, 'POST /track/tuning {} must return current tuning JSON')
+  assert.deepEqual(await initRes.json(), { sensitivity: 1, inverted: {} })
+
+  const rA = await post2('/track/tuning', { client: 'tabA', seq: 1, sensitivity: 1.8 })
+  assert.equal(rA.status, 200)
+  assert.deepEqual(await rA.json(), { sensitivity: 1.8, inverted: {} })
+
+  // Tab B sets inverted.mouth without touching sensitivity.
+  const rB = await post2('/track/tuning', { client: 'tabB', seq: 1, inverted: { mouth: true } })
+  assert.equal(rB.status, 200)
+  assert.deepEqual(await rB.json(), { sensitivity: 1.8, inverted: { mouth: true } })
+
+  // Out-of-order POST from tabA: seq 3 arrives BEFORE seq 2 -> seq 2 must be ignored!
+  const r3 = await post2('/track/tuning', { client: 'tabA', seq: 3, sensitivity: 2.2 })
+  assert.deepEqual(await r3.json(), { sensitivity: 2.2, inverted: { mouth: true } })
+  const r2 = await post2('/track/tuning', { client: 'tabA', seq: 2, sensitivity: 0.4 })
+  assert.deepEqual(await r2.json(), { sensitivity: 2.2, inverted: { mouth: true } }, 'stale lower seq must not overwrite newer intent')
+
+  // WebSocket control client receives current 'tuning' on connect and on update.
+  const ws = new WebSocket(origin.replace('http', 'ws') + '/events', { headers: { Origin: origin } } as never)
+  t.after(() => ws.close())
+  const wsEvents: { name: string, data: unknown }[] = []
+  ws.addEventListener('message', ({ data }) => {
+    const m = String(data).match(/^(?:event: (.*)\n)?(?:id: .*\n)?data: (.*)\n\n$/)
+    if (m) wsEvents.push({ name: m[1] ?? 'message', data: JSON.parse(m[2]!) })
+  })
+  const wait = async (pred: () => boolean, ms = 2000, msg = 'timeout') => {
+    for (const end = Date.now() + ms; Date.now() < end;) {
+      if (pred()) return
+      await new Promise(r => setTimeout(r, 10))
+    }
+    assert.fail(msg + ': ' + JSON.stringify(live.snapshot().actor?.pose))
+  }
+  await wait(() => wsEvents.some(e => e.name === 'tuning'), 1500, 'WS must send tuning on connect')
+  assert.deepEqual(wsEvents.find(e => e.name === 'tuning')!.data, { sensitivity: 2.2, inverted: { mouth: true } })
+  await post2('/track/tuning', { client: 'tabB', seq: 2, inverted: { yaw: true } })
+  await wait(() => wsEvents.filter(e => e.name === 'tuning').length >= 2, 1500, 'WS must broadcast tuning updates')
+  assert.deepEqual(wsEvents.filter(e => e.name === 'tuning').at(-1)!.data, { sensitivity: 2.2, inverted: { mouth: true, yaw: true } })
+
+  // Tuning/neutral update during AI utterance must not reset active AI performance.
+  await post2('/track/tuning', { sensitivity: 1, inverted: { mouth: false, yaw: false } })
+  await post2('/talk', { text: '[smile][left]ずっと左を見るよ' })
+  await wait(() => { const y = live.snapshot().actor!.pose.yaw; return y?.source === 'ai' && y.value < -5 }, 2500, 'AI yaw active')
+  await post2('/track/tuning', { sensitivity: 1.5 })
+  await post2('/track/neutral', { channels: { yaw: 0, pitch: 0, roll: 0, jawOpen: 0, eyeBlinkLeft: 0, eyeBlinkRight: 0 } })
+  await new Promise(r => setTimeout(r, 40))
+  assert.equal(live.snapshot().actor!.pose.yaw?.source, 'ai', 'tuning/neutral update must not reset active AI performance')
+  assert(live.snapshot().actor!.pose.yaw!.value < -5, 'AI yaw must not be reset to 0 on tuning/neutral change')
+
+  // Switching AI -> manual clears AI pose within <= 100 ms.
+  assert.equal((await post2('/mode', { mode: 'manual' })).status, 204)
+  await wait(() => live.snapshot().actor!.pose.yaw === undefined, 100, 'switching ai -> manual must clear AI pose within 100ms')
+  assert.equal((await post2('/stop', {})).status, 204)
+
+  // Tracking tuning rebind and immediate mode-switch clear.
+  assert.equal((await post2('/mode', { mode: 'tracking' })).status, 204)
+  assert.equal((await post2('/track', { channels: { yaw: 20, pitch: 0, roll: 0, jawOpen: 0.5, eyeBlinkLeft: 0, eyeBlinkRight: 0 }, ageMs: 0 })).status, 204)
+  await wait(() => { const y = live.snapshot().actor!.pose.yaw; return y?.source === 'tracking' && y.value > 5 }, 1000, 'tracking active')
+
+  // Tuning change while tracking must NOT drop tracking state before next frame.
+  await post2('/track/tuning', { inverted: { yaw: true } })
+  await new Promise(r => setTimeout(r, 35))
+  assert.equal(live.snapshot().actor!.pose.yaw?.source, 'tracking', 'tuning update must not wipe active tracking state')
+  assert(live.snapshot().actor!.pose.yaw!.value < -5, 'tuning update should re-evaluate kept tracking state immediately')
+
+  // Switching tracking -> manual clears tracking pose within <= 100 ms.
+  assert.equal((await post2('/mode', { mode: 'manual' })).status, 204)
+  await wait(() => live.snapshot().actor!.pose.yaw === undefined && live.snapshot().actor!.pose.mouth === undefined, 100,
+    'switching tracking -> manual must clear tracking pose within 100ms')
+
+  // Switching tracking -> ai clears tracking pose within <= 100 ms.
+  assert.equal((await post2('/mode', { mode: 'tracking' })).status, 204)
+  assert.equal((await post2('/track', { channels: { yaw: 20, pitch: 0, roll: 0, jawOpen: 0.5, eyeBlinkLeft: 0, eyeBlinkRight: 0 }, ageMs: 0 })).status, 204)
+  await wait(() => live.snapshot().actor!.pose.yaw?.source === 'tracking', 1000, 'tracking active again')
+  assert.equal((await post2('/mode', { mode: 'ai' })).status, 204)
+  await wait(() => live.snapshot().actor!.pose.yaw?.source !== 'tracking' && live.snapshot().actor!.pose.mouth?.source !== 'tracking', 100,
+    'switching tracking -> ai must clear tracking pose within 100ms')
 })

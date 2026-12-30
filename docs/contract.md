@@ -21,7 +21,7 @@
 | loadRevision | モデルの確定と「出力を読み直す」で変わります。読込に失敗した画面は、この値が変わるまで同じモデルを読み直しません。例外は、[描画の中断からの描き直し](#出力からの報告)だけです。 |
 | manual / pose | 手動固定の値と、優先判定後の値および入力元です。pose にない部位はモデルの rest に戻します。 |
 
-部位と軸の対応は、口 `ParamMouthOpenY`、左右の目 `ParamEyeLOpen`・`ParamEyeROpen`、顔 `ParamAngleX`（yaw）・`ParamAngleY`（pitch）・`ParamAngleZ`（roll）です。左右はキャラクター自身から見た向きです。検出器ごとの反転や校正は演技側で済ませ、実軸の値を渡します。
+部位と軸の対応は、口 `ParamMouthOpenY`、左右の目 `ParamEyeLOpen`・`ParamEyeROpen`、顔 `ParamAngleX`（yaw）・`ParamAngleY`（pitch）・`ParamAngleZ`（roll）です。左右の目（`leftEye`・`rightEye`）はキャラクター自身から見た左右です。一方、顔の横向き（`ParamAngleX` / `yaw`）と会話演技の視線 `left`・`right` は画面（視聴者）から見た左右（負が画面左、正が画面右）です。検出器ごとの反転や校正は演技側で済ませ、実軸の値を渡します。
 
 ### 入力の優先順
 

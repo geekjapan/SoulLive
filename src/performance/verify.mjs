@@ -91,7 +91,8 @@ try {
     right: ['[right]こっち', () => share('yaw') > 0.35],
     nod: ['[nod]そうだね', () => share('pitch') < -0.3],
     shake: ['[shake]ちがうよ', () => share('yaw') < -0.25],
-    tilt: ['[tilt]なあに', () => share('roll') > 0.35]
+    tilt: ['[tilt]なあに', () => share('roll') > 0.35],
+    wave: ['[wave]こんにちは', () => Math.abs(share('roll')) > 0.2 && share('pitch') > 0.05]
   }
   let count = 0
   const pictures = {}

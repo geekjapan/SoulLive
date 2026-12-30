@@ -275,7 +275,7 @@ export function mountOperator(host: HTMLElement, ports: Ports): Operator {
         // The owner may already have reported that the track ended.
         if (deviceRows.get(kind)!.state === 'waiting') device(kind, 'ready')
       } catch (error) {
-        device(kind, { error })
+        if (deviceRows.get(kind)!.state === 'waiting') device(kind, { error })
       }
     })
     deviceRows.set(kind, { state: 'off', text, button })

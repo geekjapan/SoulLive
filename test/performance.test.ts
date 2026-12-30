@@ -52,3 +52,51 @@ test('createActor は許可済み表情・視線・動作をモデル実軸へ�
   const minimal: Rig = { mouth: rig.mouth }
   assert.deepEqual(actor2.update(2048, minimal, { performance: { expression: 'smile', gaze: 'left', gesture: 'tilt' }, positionMs: 100 }), {})
 })
+
+test('createActor の wave は実際に動き、left/right の画面視点と境界クランプ・非対称軸・時刻境界を正しく扱う', () => {
+  // 1. wave gesture visibly animates roll and pitch during 0..1000ms and settles to {} after beatMs.
+  const actor = createActor()
+  actor.update(0, rig)
+  const wavePeak = actor.update(125, rig, { performance: { expression: 'neutral', gaze: 'center', gesture: 'wave' }, positionMs: 125 })
+  assert(wavePeak.roll !== undefined && Math.abs(wavePeak.roll) > 3, `wave must animate roll, got ${JSON.stringify(wavePeak)}`)
+  assert(wavePeak.pitch !== undefined && wavePeak.pitch > 0.5, `wave must animate pitch, got ${JSON.stringify(wavePeak)}`)
+  assert.equal(wavePeak.mouth, undefined)
+  let waveAfter = wavePeak
+  for (let t = 1000; t <= 2000; t += 16) {
+    waveAfter = actor.update(t, rig, { performance: { expression: 'neutral', gaze: 'center', gesture: 'wave' }, positionMs: t })
+  }
+  assert.deepEqual(waveAfter, {})
+
+  // 2. Gaze left/right uses screen/viewer perspective matching ParamAngleX: left -> yaw < rest, right -> yaw > rest.
+  const gazeActor = createActor()
+  let leftPose = {} as ReturnType<typeof gazeActor.update>
+  for (let t = 0; t <= 600; t += 16) {
+    leftPose = gazeActor.update(t, rig, { performance: { expression: 'neutral', gaze: 'left', gesture: 'none' }, positionMs: t })
+  }
+  assert(leftPose.yaw !== undefined && leftPose.yaw < rig.yaw!.rest, 'gaze left must turn yaw negative (screen left)')
+  let rightPose = {} as ReturnType<typeof gazeActor.update>
+  for (let t = 616; t <= 1400; t += 16) {
+    rightPose = gazeActor.update(t, rig, { performance: { expression: 'neutral', gaze: 'right', gesture: 'none' }, positionMs: t - 616 })
+  }
+  assert(rightPose.yaw !== undefined && rightPose.yaw > rig.yaw!.rest, 'gaze right must turn yaw positive (screen right)')
+
+  // 3. Combined shares exceeding [-1, 1] clamp strictly within asymmetric [min, max], and negative/backward times stay safe.
+  const asymRig: Rig = {
+    mouth: rig.mouth,
+    leftEye: rig.leftEye,
+    rightEye: rig.rightEye,
+    yaw: { uuid: 4, name: 'ParamAngleX', min: -10, max: 30, rest: 0 },
+    pitch: { uuid: 5, name: 'ParamAngleY', min: -10, max: 30, rest: 0 },
+    roll: rig.roll
+  }
+  const clampActor = createActor()
+  let clamped = {} as ReturnType<typeof clampActor.update>
+  // sad (-0.4) + down (-0.4) + nod (-0.6) = -1.4 -> clamped to -1.0 -> min (-10).
+  for (let t = 0; t <= 800; t += 16) {
+    clamped = clampActor.update(t, asymRig, { performance: { expression: 'sad', gaze: 'down', gesture: 'nod' }, positionMs: 125 })
+  }
+  assert(clamped.pitch !== undefined && clamped.pitch >= asymRig.pitch!.min && Math.abs(clamped.pitch - asymRig.pitch!.min) < 0.1)
+  // Negative positionMs and backward atMs must produce finite in-range values.
+  const safe = clampActor.update(100, asymRig, { performance: { expression: 'surprised', gaze: 'up', gesture: 'wave' }, positionMs: -50 })
+  for (const val of Object.values(safe)) assert(Number.isFinite(val))
+})

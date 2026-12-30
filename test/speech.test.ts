@@ -520,3 +520,22 @@ test('Speech は許可済みの表情・視線・動作を声・口・字幕と�
   speech.cancelAll()
   assert.equal(speech.update(), null)
 })
+
+test('toPcm16 の特殊値境界（±Infinity・NaN・-0・空配列）と Speech の開始/終了境界を正しく扱う', async t => {
+  const { toPcm16 } = await import('../src/speech/clip.js')
+  assert.deepEqual(
+    Array.from(toPcm16([Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NaN, -0, 0, 1, -1])),
+    [32767, -32768, 0, 0, 0, 32767, -32767]
+  )
+  assert.equal(toPcm16([]).length, 0)
+
+  const { speech, asked, move } = stage(t)
+  assert.equal(speech.add({ sessionId: 's1', utteranceId: 'b1', epoch: 0, text: '境界' }), null)
+  move(100)
+  await asked[0]!.answer(second)
+  const atStart = move(100)
+  assert(atStart && atStart.positionMs === 0)
+  const beforeEnd = move(1099)
+  assert(beforeEnd && beforeEnd.positionMs === 999)
+  assert.equal(move(1100), null)
+})

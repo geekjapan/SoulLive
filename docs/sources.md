@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | [@ikijs/engine 0.17.2](https://www.npmjs.com/package/@ikijs/engine/v/0.17.2)、[@ikijs/format 0.18.0](https://www.npmjs.com/package/@ikijs/format/v/0.18.0) | Iki v1 の検査と WebGL 2 描画 | MIT、Copyright (c) 2026 Zeikar。複製・配布時に著作権表示と本文を残します。ビルドで作る2ファイルの先頭に全文を入れています。LICENSE の SHA-256 は `37aa85d1101b357d8140be03cccc00db752bb5e07f4f651194d30bae2ca423f0` |
 | [chibi-runtime 0.6.0](https://www.npmjs.com/package/chibi-runtime/v/0.6.0) | 音声認識、会話、音声合成の実行 | Apache-2.0。配布時に LICENSE を添え、変更した場合はその旨を示します。LICENSE の SHA-256 は `36dbd4235ba07efde1f88e70f553403b04a0d964892d21afbcdb28f41bcd3bd8` で、上流の v0.6.0 と同じです |
-| [@mediapipe/tasks-vision 0.10.21](https://www.npmjs.com/package/@mediapipe/tasks-vision/v/0.10.21) | 操作画面での顔検出 | Apache-2.0。パッケージに LICENSE が入っていないため、再配布するときは[上流 v0.10.21 の本文](https://github.com/google-ai-edge/mediapipe/blob/v0.10.21/LICENSE)を添えます |
+| [@mediapipe/tasks-vision 0.10.21](https://www.npmjs.com/package/@mediapipe/tasks-vision/v/0.10.21) | 操作画面での顔検出 | `package.json` と[上流 v0.10.21 の LICENSE](https://github.com/google-ai-edge/mediapipe/blob/v0.10.21/LICENSE) は Apache-2.0。ただし npm パッケージ本体には `LICENSE` / `NOTICE` / `THIRD_PARTY_NOTICES` が含まれず、`wasm/vision_wasm_internal.wasm`（SHA-256 `f00ec4731faa23b3e714d00e88d4d10e2df5c0a427d3a2b4ae6e3526fdd14ef7`）および `wasm/vision_wasm_nosimd_internal.wasm`（SHA-256 `3821ea9b1f7fb8c549ef2a064ef5c85750bf375c545a49fd6eea0df44a95f1f4`）の内部文字列に静的リンクされた第三者ライブラリ（OpenCV 4.10.0、Eigen 3.4.0、Protobuf 3.19.1、ZLib 1.3、libpng 1.6.42、libjpeg ver 62、JPEG 2000 2.5.0、Abseil、TensorFlow Lite / XNNPACK 等）の痕跡がある。上流 `mediapipe/tasks/web/vision/BUILD` も配布済み WASM に対する網羅的な第三者告知一覧を添付していないため、WASM 内の全第三者コンポーネントの完全一覧と必要告知文はパッケージ・上流リポジトリ単体では**未確認**。そのため SoulLive は `@mediapipe/tasks-vision` および `.wasm` をリポジトリへ同梱しない（利用者が `npm ci --ignore-scripts` で取得）。バイナリや WASM を再配布する場合は、Apache-2.0 本文に加えて上流ビルド定義から第三者告知（MPL-2.0 / BSD / zlib / IJG 等を含む）を個別確認すること |
 
 ### 会話と音声のモデル
 
@@ -34,9 +34,14 @@
 
 ### 顔検出のモデル
 
-`npm run face` が [face_landmarker.task（float16、版 1）](https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task) を Google の配布元から取得し、`.runtime/face/` に置きます。SHA-256 が `64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff` と違えば保存しません。手元のファイルは `npm run face -- ファイル` で使えます。リポジトリには含めません。
+`npm run face` が [face_landmarker.task（float16、版 1）](https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task) を Google の配布元から取得し、`.runtime/face/` に置きます。SHA-256 が `64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff`（3,758,596 bytes）と違えば保存しません。手元のファイルは `npm run face -- ファイル` で使えます。リポジトリには含めません。
 
-中の3つのモデルは、公式のモデルカード（[顔検出](https://storage.googleapis.com/mediapipe-assets/MediaPipe%20BlazeFace%20Model%20Card%20(Short%20Range).pdf)、[顔の形](https://storage.googleapis.com/mediapipe-assets/Model%20Card%20MediaPipe%20Face%20Mesh%20V2.pdf)、[表情の係数](https://storage.googleapis.com/mediapipe-assets/Model%20Card%20Blendshape%20V2.pdf)）がどれも Apache License 2.0 としています。まとめたファイル自体には利用条件の表示がありません。
+一次資料と実配布物の確認範囲および未確認点は次のとおりです。
+
+- **確認済み（公式ページ・統合モデルカード）**: [Google AI Edge 公式 Face Landmarker ドキュメント](https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker) が参照する [litert-community/MediaPipe-FaceLandmarker](https://huggingface.co/litert-community/MediaPipe-FaceLandmarker) の `face_landmarker.task` は本プロジェクトと同一の SHA-256（`64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff`、3,758,596 bytes）であり、同モデルカードのメタデータに `license: apache-2.0` と明記されている。
+- **確認済み（構成 3 モデルの公式モデルカード PDF）**: [BlazeFace Short Range](https://storage.googleapis.com/mediapipe-assets/MediaPipe%20BlazeFace%20Model%20Card%20(Short%20Range).pdf)、[MediaPipe Face Mesh V2](https://storage.googleapis.com/mediapipe-assets/Model%20Card%20MediaPipe%20Face%20Mesh%20V2.pdf)、[Blendshape V2](https://storage.googleapis.com/mediapipe-assets/Model%20Card%20Blendshape%20V2.pdf) の各 PDF はいずれも `LICENSED UNDER: Apache License, Version 2.0` と明記している。
+- **確認済み（実配布物 `.task` ZIP の内容）**: `.task` は 4 ファイル（`face_detector.tflite` 229,746 B、`face_landmarks_detector.tflite` 2,553,590 B、`face_blendshapes.tflite` 955,312 B、`geometry_pipeline_metadata_landmarks.binarypb` 19,376 B）の ZIP であり、アーカイブ内には `LICENSE` / `NOTICE` ファイルや利用条件メタデータは埋め込まれていない。
+- **未確認点**: `storage.googleapis.com` の配布 URL 自体には `LICENSE` ファイルや利用条件ヘッダーが併置されておらず、`geometry_pipeline_metadata_landmarks.binarypb` 単体の個別ライセンス表示および 3 枚の PDF モデルカードと `.task` バイナリを機械的に結び付けるハッシュ記載は配布物単体からは確認できない。そのため SoulLive は `.task` をリポジトリに同梱せず、再配布する場合は Apache-2.0 本文の添付と各モデルカードの適用外用途（out-of-scope uses）の個別確認を求める。
 
 ## 素材
 

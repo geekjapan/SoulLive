@@ -138,9 +138,25 @@ try {
     mouth: v => openness(v, 'mouth') > 0.8 && calm(v, 'yaw', 'pitch', 'roll')
   })) assert((await reach(name, test)).changed > 100, name)
 
-  // Inversion & sensitivity tuning from the UI flips yaw direction cleanly.
+  // Inversion & sensitivity tuning from the UI flips yaw, mouth, and eyes cleanly and syncs to another control tab.
   await desk.locator('input[data-invert="yaw"]').click()
   await reach('yawA', v => share(v, 'yaw') > 0.4, 'yawA-inverted')
+  await desk.locator('input[data-invert="mouth"]').click()
+  await reach('neutral', v => openness(v, 'mouth') > 0.85, 'mouth-inverted-neutral')
+  await reach('mouth', v => openness(v, 'mouth') < 0.15, 'mouth-inverted-open')
+  await desk.locator('input[data-invert="leftEye"]').click()
+  await reach('neutral', v => openness(v, 'leftEye') < 0.15, 'leftEye-inverted-neutral')
+  await reach('left', v => openness(v, 'leftEye') > 0.7, 'leftEye-inverted-blink')
+
+  const secondDesk = await session.desk()
+  await until(secondDesk, () =>
+    document.querySelector('input[data-invert="yaw"]').checked &&
+    document.querySelector('input[data-invert="mouth"]').checked &&
+    document.querySelector('input[data-invert="leftEye"]').checked)
+  await secondDesk.context().close()
+
+  await desk.locator('input[data-invert="leftEye"]').click()
+  await desk.locator('input[data-invert="mouth"]').click()
   await desk.locator('input[data-invert="yaw"]').click()
 
   // Manual mouth hold stays fixed while remaining parts keep tracking; releasing resumes tracking.

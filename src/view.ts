@@ -57,7 +57,7 @@ function listen(events: EventSource | SocketEvents) {
   const on = (name: string, run: (data: string) => void) =>
     events.addEventListener(name, event => run((event as MessageEvent<string>).data))
   // The pages have more to do with these. See output.ts and control.ts.
-  for (const name of ['client', 'outputs', 'speech', 'reserve', 'begin', 'voice', 'number', 'stopped']) on(name, data => {
+  for (const name of ['client', 'outputs', 'speech', 'reserve', 'begin', 'voice', 'number', 'stopped', 'tuning']) on(name, data => {
     if (name === 'speech') speechFirst()
     window.dispatchEvent(new CustomEvent(name, { detail: JSON.parse(data) }))
   })

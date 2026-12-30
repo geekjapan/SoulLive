@@ -89,7 +89,7 @@ npm run verify:performance -- "$work/stella.inx" "$work/check-performance-inx"
 ```
 
 - `verify:tracking` は操作画面内で実 MediaPipe 検出器を動かし、合成顔動画（`face.webm`）を仮想カメラとして流します。正面校正、左右・上下・傾き・左右まばたき・口の画素変化、反転設定、口の手動固定優先、顔喪失時の待機動作への自然復帰、カメラ停止・再開始・切断、送信ペイロードが数値のみ（300 バイト未満）であることを INX・INP・Iki の3形式で検証します。物理カメラ実機は未確認です。
-- `verify:performance` は許可リストの表情・視線・動作（smile、sad、left、right、nod、shake、tilt）が発話時計と字幕・口に同期して実モデル画素を動かすこと、手動・AI モード切替、待機呼吸、終了・停止・次発話で AI 演技が残留しないことを INX・INP・Iki の3形式で検証します。
+- `verify:performance` は許可リストの表情・視線・動作（smile、sad、left、right、nod、shake、tilt、wave；left/right は画面左/右の `yaw` 符号と画素差を含む）が発話時計と字幕・口に同期して実モデル画素を動かすこと、手動・AI モード切替、待機呼吸、終了・停止・次発話で AI 演技が残留しないことを INX・INP・Iki の3形式で検証します。
 
 ## 配信画面の声と字幕を測る
 

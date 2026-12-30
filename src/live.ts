@@ -1,3 +1,4 @@
+import type { Mode } from './contract.js'
 import { maxSamples } from './conversation/audio.js'
 import { chibi } from './conversation/chibi.js'
 import { Conversation, type Reply, type Turn } from './conversation/session.js'
@@ -52,21 +53,41 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
   const tracker = createTracker()
   let neutral: Channels = {}
   let tuning: FaceTuning = { sensitivity: defaultTuning.sensitivity, inverted: {} }
-  let bound: string | undefined
+  const tuningSeq = new Map<string, number>()
+  const currentTuning = (): FaceTuning => ({ sensitivity: tuning.sensitivity, inverted: { ...tuning.inverted } })
+  live.controlEvent('tuning', currentTuning())
+  let boundModel: string | undefined
+  let rebind = false
+  let lastMode: Mode | undefined
   let sample: TrackingFrame | undefined
   const lines = new Map<string, { text: string, settle: (voiced: Voiced) => void }>()
   function applyTick(frame: ReturnType<Speech['update']>) {
     const snap = live.snapshot()
     const model = snap.actor?.model
     if (!model) {
-      bound = undefined
+      boundModel = undefined
+      rebind = false
+      lastMode = undefined
+      tracker.clear()
       actor.reset()
       return
     }
-    if (bound !== model.id) {
-      tracker.bind(faceBindings(model.rig, neutral, tuning))
+    if (boundModel !== model.id) {
+      tracker.bind(faceBindings(model.rig, neutral, tuning), false)
       actor.reset()
-      bound = model.id
+      boundModel = model.id
+      rebind = false
+    } else if (rebind) {
+      tracker.bind(faceBindings(model.rig, neutral, tuning), true)
+      rebind = false
+    }
+    if (lastMode !== snap.mode) {
+      if (snap.mode !== 'tracking') {
+        tracker.clear()
+        sample = undefined
+      }
+      if (snap.mode !== 'ai') actor.reset()
+      lastMode = snap.mode
     }
     const t = now()
     const idle = snap.mode === 'manual' ? {} : idler.update(t, model.rig)
@@ -214,16 +235,28 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
   })
   live.handle('/track/neutral', 512, async read => {
     neutral = channelsIn(JSON.parse((await read()).toString()).channels)
-    bound = undefined
+    rebind = true
   })
-  live.handle('/track/tuning', 512, async read => {
+  live.handle('/track/tuning', 512, async (read, from) => {
     const parsed = readTuning(JSON.parse((await read()).toString()))
     if (!parsed) throw new Refusal(400)
+    if (parsed.sensitivity === undefined && parsed.inverted === undefined) return currentTuning()
+    if (parsed.seq !== undefined) {
+      const key = parsed.client ?? (from?.split('.').slice(0, 2).join('.') || 'default')
+      const known = tuningSeq.get(key) ?? 0
+      if (parsed.seq <= known) return currentTuning()
+      tuningSeq.delete(key)
+      tuningSeq.set(key, parsed.seq)
+      if (tuningSeq.size > maxPages) tuningSeq.delete(tuningSeq.keys().next().value!)
+    }
     tuning = {
       sensitivity: parsed.sensitivity ?? tuning.sensitivity,
       inverted: parsed.inverted ? { ...tuning.inverted, ...parsed.inverted } : tuning.inverted
     }
-    bound = undefined
+    rebind = true
+    const next = currentTuning()
+    live.controlEvent('tuning', next)
+    return next
   })
 
   return {

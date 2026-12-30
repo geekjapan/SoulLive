@@ -1,4 +1,5 @@
 import { maxBytes, type ManualCommand, type Missed, type OutputStatus, type Snapshot, type SpeechPacket, type VoiceState } from './contract.js'
+import type { FaceTuning } from './tracking/face.js'
 import { mountCamera } from './camera.js'
 import { inspectModel } from './model/inspect.js'
 import { openPlayer } from './model/player.js'
@@ -70,11 +71,12 @@ function numbered(): Promise<void> {
       const response = await post('/page', '{}', '送れませんでした。もう一度お試しください。')
       const issued = await response.json()
       learn(issued)
-      if (unnumberedStops === before || epoch > issued.epoch) {
+      const added = unnumberedStops - before
+      if (added === 0 || epoch >= issued.epoch + added) {
         page = issued.page
         return
       }
-      // An unnumbered stop ran while /page was in flight and no newer epoch has arrived yet.
+      // One or more unnumbered stops ran while /page was in flight and not all of their epochs have arrived yet.
       await waitStop
     }
   })().catch(error => {
@@ -286,6 +288,7 @@ window.addEventListener('disconnect', () => {
   for (const settle of pending) settle()
 })
 window.addEventListener('speech', event => learn((event as CustomEvent<SpeechPacket>).detail))
+window.addEventListener('tuning', event => face.applyTuning((event as CustomEvent<FaceTuning>).detail))
 window.addEventListener('snapshot', event => {
   const { detail } = event as CustomEvent<Snapshot>
   learn(detail.speech)

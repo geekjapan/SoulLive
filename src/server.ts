@@ -143,8 +143,10 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
         if (!client.write(format(ack, 'stopped'))) return park(client)
       }
       send(client, snapshot())
-      if (about.control) send(client, outputStatus(), 'outputs')
-      else send(client, {}, 'voice')
+      if (about.control) {
+        send(client, outputStatus(), 'outputs')
+        for (const [event, data] of controlState) send(client, data, event)
+      } else send(client, {}, 'voice')
     })
   }
   function send(client: Client, data: object, event?: string, id?: string) {
@@ -217,9 +219,17 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
     told = JSON.stringify(status)
     for (const [client, { control }] of clients) if (control) send(client, status, 'outputs')
   }
+  const controlState = new Map<string, object>()
+  function controlEvent(event: string, data: object) {
+    controlState.set(event, data)
+    for (const [client, { control }] of clients) if (control) send(client, data, event)
+  }
   function tellNow(client: Client) {
     send(client, snapshot())
     reportOutputs()
+    if (clients.get(client)?.control) {
+      for (const [event, data] of controlState) send(client, data, event)
+    }
   }
   // The state of the voice also changes when nothing arrives any more. The page that has to be waited for may be gone too,
   // so what the disk refused is tried again from here.
@@ -682,6 +692,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
       perform,
       publishSpeech,
       onSpeech,
+      controlEvent,
       /** Announces audio to the outputs. serveAudio says what they may read: nothing that has ended or was cancelled. */
       reserve,
       begin,

@@ -4,7 +4,8 @@ import { rest, type Performance } from '../conversation/performance.js'
 /** Displacement from the rest value of a part toward an axis end: -1 is min, 1 is max. */
 type Shares = Partial<Record<Part, number>>
 
-// Only parts present in the contract are moved. Positive pitch tilts up; positive yaw turns right.
+// Only parts present in the contract are moved. Positive pitch tilts up; ParamAngleX (yaw) uses screen/viewer
+// perspective (negative turns toward screen left, positive turns toward screen right), matching real model rigs.
 const faces: Record<Performance['expression'], Shares> = {
   neutral: {},
   smile: { leftEye: -0.2, rightEye: -0.2, roll: 0.15 },
@@ -13,7 +14,7 @@ const faces: Record<Performance['expression'], Shares> = {
   angry: { leftEye: -0.25, rightEye: -0.25, pitch: -0.2 },
   thinking: { roll: -0.35 }
 }
-// Eyes have no gaze axis in the contract, so the head turns toward the gaze direction.
+// Eyes have no gaze axis in the contract, so the head turns in viewer/screen coordinates (left = screen left).
 const gazes: Record<Performance['gaze'], Shares> = {
   center: {},
   left: { yaw: -0.4 },
@@ -29,8 +30,8 @@ const gestures: Record<Performance['gesture'], (positionMs: number) => Shares> =
   nod: positionMs => ({ pitch: -0.6 * Math.abs(swing(positionMs)) }),
   shake: positionMs => ({ yaw: 0.6 * swing(positionMs) }),
   tilt: () => ({ roll: 0.4 }),
-  // The contract has no arm part.
-  wave: () => ({})
+  // Without an arm axis in the contract, wave performs a rhythmic greeting head sway and gentle upbeat lift.
+  wave: positionMs => ({ roll: 0.45 * swing(positionMs), pitch: 0.15 * Math.abs(swing(positionMs)) })
 }
 
 /** Performance currently synchronized to the active utterance clock. */
