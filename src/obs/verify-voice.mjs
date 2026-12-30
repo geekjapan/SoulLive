@@ -31,13 +31,23 @@ const origin = new URL(live.control).origin
  * Stands between the outputs of the first browser and the service. While cut it keeps connections and moves nothing. said
  * is what its pages told about their sound. The answers to one of them wait while slow holds its id and a promise.
  */
-const link = { cut: false, open: new Set(), streams: new Set(), said: [], slow: undefined }
-const proxy = createServer((req, res) => {
+const link = { cut: false, failVoice: 0, onVoiceFail: undefined, holdEvents: undefined, onEventsHeld: undefined, open: new Set(), streams: new Set(), said: [], slow: undefined }
+const proxy = createServer(async (req, res) => {
   link.open.add(res)
   res.on('close', () => link.open.delete(res))
   const asked = req.url.match(/^\/voice\?client=([^&]*).*&sound=(on|off|closing)&state=(\w+)/)
   if (asked) link.said.push({ at: wall(), client: asked[1], sound: asked[2], state: asked[3] })
   if (link.cut) return
+  if (asked && link.failVoice) {
+    res.writeHead(link.failVoice).end()
+    link.onVoiceFail?.(wall(), asked[1])
+    return
+  }
+  if (req.url === '/events' && link.holdEvents) {
+    link.onEventsHeld?.()
+    await link.holdEvents
+    if (res.destroyed) return
+  }
   const { host } = new URL(live.output)
   const onward = request(live.output.slice(0, -1) + req.url, { headers: { ...req.headers, host } }, async reply => {
     if (asked && asked[1] === link.slow?.client) await link.slow.until
@@ -468,6 +478,44 @@ try {
     await rm(folder + '/voice-holder.new', { recursive: true })
     note('記録の復旧', { waitedMs: -wall() + await reaches('ready') })
     await speak('記録の復旧の次', 1)
+
+    // Hidden while /voice returns 503: sound=off fails, then same-session SSE reconnect right after a 503 poll resets the 500ms timer
+    // must immediately re-send sound=off (< 250ms, proving it is not passing by 500ms periodic polling coincidence).
+    await ready(a1)
+    await a1.mouse.click(5, 5)
+    number = await numberOf(a1)
+    const hiddenClient = await a1.evaluate(() => probe.client)
+    await select(number)
+    await reaches('ready')
+    link.failVoice = 503
+    await hidden(true)
+    await select(3)
+    await reaches('waiting')
+    const eventsHeld = Promise.withResolvers()
+    const releaseEvents = Promise.withResolvers()
+    link.holdEvents = releaseEvents.promise
+    link.onEventsHeld = () => eventsHeld.resolve()
+    for (const res of link.streams) res.destroy()
+    await eventsHeld.promise
+    // Wait for one 503 /voice poll from a1 so its 500ms askVoice() timer has just been reset.
+    const nextFail = Promise.withResolvers()
+    link.onVoiceFail = (at, client) => { if (client === hiddenClient) nextFail.resolve(at) }
+    const lastFailAt = await nextFail.promise
+    link.onVoiceFail = undefined
+    link.failVoice = 0
+    const reconnectFrom = link.said.length
+    const hiddenReconnected = wall()
+    link.holdEvents = undefined
+    link.onEventsHeld = undefined
+    releaseEvents.resolve()
+    await reaches('ready')
+    const immediateOff = link.said.slice(reconnectFrom).find(s => s.client === hiddenClient && s.sound === 'off')
+    assert(immediateOff, '非表示同セッション再接続で sound=off が再送されない')
+    const sinceFailMs = immediateOff.at - lastFailAt
+    assert(sinceFailMs < 250, `定期問合せ(500ms)ではなく再接続契機で即再送されるべき: ${sinceFailMs.toFixed(1)}ms`)
+    note('非表示同セッション再接続', { waitedMs: wall() - hiddenReconnected, sinceFailMs })
+    await speak('非表示再接続の次', 1)
+    await hidden(false)
 
     // Normal tab close while speaking: audio thread proves full drain and sends sound=off before the next output speaks.
     const closingOk = await A.open(viaProxy)

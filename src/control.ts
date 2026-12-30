@@ -249,9 +249,15 @@ async function halt(): Promise<Outcome> {
 }
 window.addEventListener('stopped', event => {
   const { id, outcome } = (event as CustomEvent<{ id: number, outcome: Outcome }>).detail
-  halting.get(id)?.(outcome)
+  const settle = halting.get(id)
+  halting.delete(id)
+  settle?.(outcome)
 })
-window.addEventListener('disconnect', () => { for (const settle of halting.values()) settle() })
+window.addEventListener('disconnect', () => {
+  const pending = [...halting.values()]
+  halting.clear()
+  for (const settle of pending) settle()
+})
 window.addEventListener('speech', event => learn((event as CustomEvent<SpeechPacket>).detail))
 window.addEventListener('snapshot', event => {
   const { detail } = event as CustomEvent<Snapshot>

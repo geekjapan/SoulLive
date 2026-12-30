@@ -23,7 +23,7 @@ const memory = (length: number) => new Int32Array(shares ? new SharedArrayBuffer
 const positive = (value: number | undefined) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
 
 /** state is shared with gate.js. */
-interface Sounding { source: AudioScheduledSourceNode, gain: GainNode, gate: AudioWorkletNode, state: Int32Array, stopped: boolean }
+interface Sounding { source: AudioScheduledSourceNode, gain: GainNode, gate: AudioWorkletNode, state: Int32Array, stopped: boolean, ended: boolean }
 
 /**
  * The page's only way to the speakers. It is silent without a lease, and the audio thread itself ends each one. Only that
@@ -69,7 +69,10 @@ export class PageVoice implements Voice<AudioBuffer> {
     for (const one of this.#playing) {
       const silentAt = Atomics.load(one.state, 1)
       if (!silentAt || now < silentAt + blocks) continue
-      one.source.stop()
+      if (!one.ended) {
+        one.ended = true
+        try { one.source.stop() } catch {}
+      }
       one.gate.disconnect()
       this.#playing.delete(one)
     }
@@ -91,7 +94,7 @@ export class PageVoice implements Voice<AudioBuffer> {
     this.#untilMs = now < untilMs ? untilMs : 0
     if (!this.#untilMs || lapsed) this.quiet()
     if (!this.#untilMs) return
-    for (const { gate } of this.#playing) gate.port.postMessage(this.#until())
+    for (const one of this.#playing) if (!one.stopped) one.gate.port.postMessage(this.#until())
     this.#lapse = setTimeout(() => this.hold(), this.#untilMs - now)
   }
 
@@ -136,10 +139,10 @@ export class PageVoice implements Voice<AudioBuffer> {
     const gate = new AudioWorkletNode(context, 'gate', { processorOptions: { state, until: this.#until() } })
     source.connect(gain).connect(gate).connect(context.destination)
     source.start(at)
-    const one = { source, gain, gate, state, stopped: false }
+    const one = { source, gain, gate, state, stopped: false, ended: false }
     this.#playing.add(one)
     gate.port.onmessage = ({ data }: MessageEvent<number>) => { Atomics.store(state, 1, data) }
-    source.onended = () => this.#cut(one)
+    source.onended = () => { one.ended = true; this.#cut(one) }
     return one
   }
 
@@ -164,6 +167,15 @@ export class PageVoice implements Voice<AudioBuffer> {
     one.stopped = true
     Atomics.store(one.state, 0, 1)
     one.gate.port.postMessage(null)
+    if (!one.ended) {
+      one.ended = true
+      try {
+        const now = this.#context.currentTime
+        one.gain.gain.cancelScheduledValues(now)
+        one.gain.gain.setValueAtTime(0, now)
+        one.source.stop()
+      } catch {}
+    }
   }
 
   /**

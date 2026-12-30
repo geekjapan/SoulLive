@@ -6,6 +6,7 @@ import type { Voiced } from './live.js'
 export type Ask = (path: string, body: BodyInit, signal: AbortSignal) => Promise<Response>
 
 const kept = 20
+const confirmMs = 1000
 const lost = {
   empty: '聞き取れる言葉がありませんでした。',
   'too-long': '20 秒以内に区切って話してください。',
@@ -65,7 +66,11 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
       waiting.delete(id)
       tell(id, '停止を送りました。確認を待っています…')
       control.abort()
+      const late = setTimeout(() => {
+        if (lines.has(id)) tell(id, '停止を確認できないため、この返答が話されることがあります。')
+      }, confirmMs)
       void confirmed.then(ok => {
+        clearTimeout(late)
         if (!ok) tell(id, '停止を確認できないため、この返答が話されることがあります。')
         else if (lines.has(id)) tell(id, lost.stale)
       })

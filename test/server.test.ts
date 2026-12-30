@@ -1068,3 +1068,105 @@ test('sound=closing や切断・時間経過だけでは担当を外さず保留
   await voice(({ holder, state }) => holder === 1 && state === 'waiting')
   assert.deepEqual(await second.ask(), { granted: false })
 })
+
+test('操作側 WebSocket が送信詰まり中でも停止は即実行し、drain 後に stopped 確認を順序どおり重複なく返す', async t => {
+  const { createConnection } = await import('node:net')
+  const { live, origin, key } = await open(t)
+  let runs = 0
+  live.handle('/stop', 256, async read => {
+    const n = ++runs
+    await read()
+    if (n === 3) throw Error('stop handler failure')
+  })
+  const ctrl = new URL(origin)
+  const sock = createConnection(Number(ctrl.port), '127.0.0.1')
+  t.after(() => sock.destroy())
+  await new Promise(r => sock.once('connect', r))
+  sock.write(`GET /events HTTP/1.1\r\nHost: ${ctrl.host}\r\nOrigin: ${ctrl.origin}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`)
+  let buf = Buffer.alloc(0)
+  await new Promise<void>(resolve => {
+    const onHead = (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk])
+      if (!buf.includes('\r\n\r\n')) return
+      sock.off('data', onHead)
+      sock.pause()
+      resolve()
+    }
+    sock.on('data', onHead)
+  })
+  // Fill the TCP buffer so the server marks this control client as stalled.
+  for (let i = 0; i < 60000; i++) live.publishSpeech(live.sessionId, { kind: 'cancelAll', epoch: i + 1, atMs: i })
+  const maskFrame = (opcode: number, payload: Buffer) => {
+    const mask = Buffer.from([1, 2, 3, 4])
+    const hdr = Buffer.from([0x80 | opcode, 0x80 | payload.length])
+    const masked = Buffer.from(payload)
+    for (let i = 0; i < masked.length; i++) masked[i]! ^= mask[i % 4]!
+    return Buffer.concat([hdr, mask, masked])
+  }
+  sock.write(maskFrame(1, Buffer.from(JSON.stringify({ stop: 1, key }))))
+  sock.write(maskFrame(1, Buffer.from(JSON.stringify({ stop: 2, key: 'wrong' }))))
+  sock.write(maskFrame(1, Buffer.from(JSON.stringify({ stop: 3, key }))))
+  sock.write(maskFrame(1, Buffer.from(JSON.stringify({ stop: 4, key }))))
+  // Stop must run immediately even while outbound writes are stalled.
+  for (const end = Date.now() + 2000; runs < 3 && Date.now() < end;) await new Promise(r => setTimeout(r, 10))
+  assert.equal(runs, 3)
+  // Resume reading and verify all 4 stopped acks arrive in exact order with no duplicates (including handler exception -> failed).
+  let all = ''
+  sock.on('data', chunk => { all += chunk.toString('latin1') })
+  sock.resume()
+  const expected = [
+    'event: stopped\ndata: {"id":1,"outcome":"ok"}',
+    'event: stopped\ndata: {"id":2,"outcome":"forbidden"}',
+    'event: stopped\ndata: {"id":3,"outcome":"ok"}',
+    'event: stopped\ndata: {"id":4,"outcome":"failed"}'
+  ]
+  for (const end = Date.now() + 3000; Date.now() < end;) {
+    const matches = all.match(/event: stopped\ndata: \{[^\n]+\}/g) ?? []
+    if (matches.length >= 4) break
+    await new Promise(r => setTimeout(r, 20))
+  }
+  await new Promise(r => setTimeout(r, 100))
+  assert.deepEqual(all.match(/event: stopped\ndata: \{[^\n]+\}/g) ?? [], expected)
+})
+
+test('WebSocket は 125 バイト超の制御フレーム、1 バイト Close、Close 後の後続フレームを拒否する', async () => {
+  const { EventEmitter } = await import('node:events')
+  const { openSocket } = await import('../src/socket.js')
+  const clientFrame = (opcode: number, payload: Buffer) => {
+    const mask = Buffer.from([1, 2, 3, 4])
+    const len = payload.length
+    const hdr = len < 126 ? Buffer.from([0x80 | opcode, 0x80 | len]) : Buffer.from([0x80 | opcode, 0x80 | 126, len >> 8, len & 0xff])
+    const masked = Buffer.from(payload)
+    for (let i = 0; i < len; i++) masked[i]! ^= mask[i % 4]!
+    return Buffer.concat([hdr, mask, masked])
+  }
+  class MockSocket extends EventEmitter {
+    writes: Buffer[] = []
+    destroyed = false
+    ended = false
+    write(b: Buffer) { this.writes.push(b); return true }
+    end(b?: Buffer) { if (b) this.writes.push(b); this.ended = true }
+    destroy() { this.destroyed = true }
+  }
+  const req = { headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13' } } as unknown as import('node:http').IncomingMessage
+  // Ping > 125 bytes must be destroyed without Pong.
+  const s1 = new MockSocket()
+  openSocket(req, s1 as unknown as import('node:stream').Duplex, Buffer.alloc(0), () => {})
+  s1.emit('data', clientFrame(9, Buffer.alloc(130, 0x41)))
+  assert.equal(s1.destroyed, true)
+  assert.equal(s1.writes.length, 1) // Only 101 handshake.
+  // 1-byte Close frame must be destroyed.
+  const s2 = new MockSocket()
+  openSocket(req, s2 as unknown as import('node:stream').Duplex, Buffer.alloc(0), () => {})
+  s2.emit('data', clientFrame(8, Buffer.from([0x03])))
+  assert.equal(s2.destroyed, true)
+  // Valid Close ignores all subsequent frames and stops outbound writes.
+  const s3 = new MockSocket()
+  const got: string[] = []
+  const c3 = openSocket(req, s3 as unknown as import('node:stream').Duplex, Buffer.alloc(0), text => got.push(text))!
+  s3.emit('data', clientFrame(8, Buffer.from([0x03, 0xe8])))
+  assert.equal(s3.ended, true)
+  s3.emit('data', clientFrame(1, Buffer.from('{"stop":99}')))
+  assert.deepEqual(got, [])
+  assert.equal(c3.write('event: stopped\ndata: {}\n\n'), false)
+})

@@ -85,20 +85,24 @@ export function openOutput({ parent, load, ask, began }: PageOptions) {
    * A page that closes may only learn that it is hidden, and nothing of it runs later. So it is silent now and says so.
    * One that cannot tell says nothing. If it stays open, it goes on asking and tells as soon as it can.
    */
-  function leave(ending = false, persisted = false) {
+  function leave(ending = false) {
     if (ending && leaving) return
     if (ending) {
       leaving = true
       shown = false
       clearTimeout(next)
-      if (persisted) receiver.show(false)
+      receiver.show(false)
     }
     left++
     if (!voice.finish()) {
       if (!ending) void askVoice()
       return
     }
-    ask({ count: ++count, sound: 'off', ability: 'hidden' }, AbortSignal.timeout(leaseMs)).catch(() => {})
+    ask({ count: ++count, sound: 'off', ability: 'hidden' }, AbortSignal.timeout(leaseMs))
+      .then(
+        () => { if (!ending && !leaving && !shown && !asking) { clearTimeout(next); next = setTimeout(() => void askVoice(), askEveryMs) } },
+        () => { if (!ending && !leaving) void askVoice() }
+      )
   }
   document.addEventListener('visibilitychange', update)
   window.addEventListener('obsSourceActiveChanged', event => {
@@ -107,7 +111,7 @@ export function openOutput({ parent, load, ask, began }: PageOptions) {
   })
   document.addEventListener('click', () => voice.wake())
   // What ends without this leaves everyone silent, because nobody can tell whether it is.
-  window.addEventListener('pagehide', event => leave(true, (event as PageTransitionEvent).persisted))
+  window.addEventListener('pagehide', () => leave(true))
   // A page restored from the browser's back-forward cache resumes asking for the voice.
   window.addEventListener('pageshow', event => {
     if (!(event as PageTransitionEvent).persisted && !leaving) return

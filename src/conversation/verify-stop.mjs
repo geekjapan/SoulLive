@@ -197,6 +197,7 @@ const checks = {
     assert.deepEqual(await status(), ['停止を送りました。確認を待っています…'])
     // It takes too long, and then it arrives after all.
     await told('停止を確認できません。声が続いているときは、OBS で')
+    await reads('停止を確認できないため、この返答が話されることがあります。')
     assert.equal(epoch(), next - 1)
     await late.release()
     await told('停止しました。')

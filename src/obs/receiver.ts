@@ -73,7 +73,7 @@ export class Receiver<Sound> {
   #reserved = new Map<string, Loading<Sound>>()
   #active: Utterance | undefined
   /** What was begun: sounding, or due after the one that sounds. */
-  #voices = new Map<string, { playing: Playing, offsetMs: number }>()
+  #voices = new Map<string, { playing: Playing, offsetMs: number, end?: NodeJS.Timeout }>()
   #begun = new Set<string>()
 
   constructor(options: Options<Sound>) {
@@ -167,12 +167,16 @@ export class Receiver<Sound> {
     if (packet.kind !== 'cancelAll') this.#unload(packet.utteranceId)
     if (packet.kind === 'start') this.#start(packet, session)
     if (packet.kind === 'end') {
+      const voice = this.#voices.get(packet.utteranceId)
+      if (voice) {
+        clearTimeout(voice.end)
+        const wait = packet.atMs + voice.offsetMs - this.#options.now()
+        if (wait > 0) voice.end = setTimeout(() => this.#silence(packet.utteranceId), wait)
+        else this.#silence(packet.utteranceId)
+      }
       const ended = this.#active
       if (ended?.utteranceId === packet.utteranceId) {
-        this.#at(ended, packet.atMs, () => {
-          this.#silence(packet.utteranceId)
-          this.#clearCaption()
-        })
+        this.#at(ended, packet.atMs, () => this.#clearCaption())
       }
     }
   }
@@ -227,7 +231,10 @@ export class Receiver<Sound> {
   }
 
   #silence(utteranceId: string) {
-    this.#voices.get(utteranceId)?.playing.stop()
+    const voice = this.#voices.get(utteranceId)
+    if (!voice) return
+    clearTimeout(voice.end)
+    voice.playing.stop()
     this.#voices.delete(utteranceId)
   }
 
@@ -239,6 +246,7 @@ export class Receiver<Sound> {
 
   /** Ends everything that is heard, seen or due. */
   #drop() {
+    for (const voice of this.#voices.values()) clearTimeout(voice.end)
     this.#options.voice.quiet()
     this.#voices.clear()
     this.#clearCaption()

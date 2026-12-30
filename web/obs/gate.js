@@ -6,12 +6,20 @@ registerProcessor('gate', class extends AudioWorkletProcessor {
     super()
     this.state = state
     this.until = until
-    this.port.onmessage = ({ data }) => { this.until = data }
+    this.cut = false
+    this.port.onmessage = ({ data }) => {
+      if (!data) {
+        this.cut = true
+        this.until = null
+      } else if (!this.cut && !this.closed) {
+        this.until = data
+      }
+    }
   }
 
   // Both clocks count. The audio clock stands still while the process is stopped, and the other one does not.
   process([input], [output]) {
-    if (!this.closed && (!this.until || Atomics.load(this.state, 0) || currentTime >= this.until.audio || Date.now() >= this.until.wall)) {
+    if (!this.closed && (this.cut || !this.until || Atomics.load(this.state, 0) || currentTime >= this.until.audio || Date.now() >= this.until.wall)) {
       this.closed = true
       const block = currentFrame / 128 + 1
       Atomics.store(this.state, 1, block)

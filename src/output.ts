@@ -4,6 +4,7 @@ import { openOutput } from './obs/page.js'
 // Only the output page loads this. view.ts has the one subscription and passes on what arrives.
 let client = ''
 let sessionId = ''
+let disconnected = false
 const { receiver, askVoice } = openOutput({
   parent: document.body,
   async load(audioId, signal) {
@@ -15,6 +16,7 @@ const { receiver, askVoice } = openOutput({
     if (!sessionId) return false
     const response = await fetch(`/voice?client=${client}&session=${sessionId}&count=${count}&sound=${sound}&state=${ability}`,
       { signal, keepalive: true })
+    if (response.status >= 500) throw Error('音声の問い合わせに失敗しました。')
     // keepalive lets the last request of a closing page arrive. A page the service does not know has no permission.
     return response.ok && (await response.json()).granted
   },
@@ -43,12 +45,16 @@ on('number', () => {
 })
 on<Snapshot>('snapshot', snapshot => {
   receiver.sync(snapshot)
-  if (sessionId === snapshot.sessionId) return
+  if (sessionId === snapshot.sessionId && !disconnected) return
   sessionId = snapshot.sessionId
+  disconnected = false
   void askVoice()
 })
 on<SpeechPacket>('speech', packet => receiver.receive(packet))
 on<Reserved>('reserve', reserved => receiver.reserve(reserved))
 on<Begin>('begin', begin => void receiver.begin(begin))
 on('voice', () => void askVoice())
-on('disconnect', () => receiver.disconnect())
+on('disconnect', () => {
+  disconnected = true
+  receiver.disconnect()
+})

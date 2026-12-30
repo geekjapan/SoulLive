@@ -87,7 +87,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
   let speechMouth: number | undefined
   const utterances = new Set<string>()
   // Every open subscription. An output also has the last result it reported.
-  const clients = new Map<Client, { control: boolean, id: string, last?: Report }>()
+  const clients = new Map<Client, { control: boolean, id: string, last?: Report, stopped?: { id: number, outcome: string }[] }>()
   // Every output page of this session by the id of its subscription, which it keeps when it connects again.
   const pages = new Map<string, { number: number, name: string }>()
   let lastNumber = 0
@@ -128,20 +128,40 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
   recall()
 
   const stalled = new WeakSet<Client>()
-  function send(client: Client, data: object, event?: string, id?: string) {
-    const name = (event ? 'event: ' + event + '\n' : '') + (id ? 'id: ' + id + '\n' : '')
-    if (stalled.has(client) || client.write(name + 'data: ' + JSON.stringify(data) + '\n\n')) return
-    // It does not read. It gets nothing more until it does, and then the state of that time. Its connection stays, because
-    // a page that sounds has to say when it is silent.
+  const format = (data: object, event?: string, id?: string) =>
+    (event ? 'event: ' + event + '\n' : '') + (id ? 'id: ' + id + '\n' : '') + 'data: ' + JSON.stringify(data) + '\n\n'
+  function park(client: Client) {
     stalled.add(client)
     client.once('drain', () => {
       stalled.delete(client)
       const about = clients.get(client)
       if (!about) return
+      while (about.stopped?.length) {
+        const ack = about.stopped.shift()!
+        if (!client.write(format(ack, 'stopped'))) return park(client)
+      }
       send(client, snapshot())
       if (about.control) send(client, outputStatus(), 'outputs')
       else send(client, {}, 'voice')
     })
+  }
+  function send(client: Client, data: object, event?: string, id?: string) {
+    if (stalled.has(client) || client.write(format(data, event, id))) return
+    // It does not read. It gets nothing more until it does, and then the state of that time. Its connection stays, because
+    // a page that sounds has to say when it is silent.
+    park(client)
+  }
+  /** Stop confirmations are never dropped while stalled: they flush in order on drain, or disconnect if unbounded. */
+  function sendStopped(client: Client, ack: { id: number, outcome: string }) {
+    const about = clients.get(client)
+    if (!about) return
+    if (stalled.has(client)) {
+      const queue = about.stopped ??= []
+      if (queue.length >= 1024) return void client.destroy()
+      queue.push(ack)
+      return
+    }
+    if (!client.write(format(ack, 'stopped'))) park(client)
   }
   const snapshot = (): Snapshot => ({ ...state, sentAtMs: now() })
   const connectedOutputs = () => [...clients.values()].filter(client => !client.control)
@@ -600,8 +620,15 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
         const { stop: id, key: given, page } = said ?? {}
         if (!Number.isSafeInteger(id)) return client!.destroy()
         const right = given === key, action = actions.get('/stop')
-        if (right) await action?.run(async () => Buffer.alloc(0), typeof page === 'string' ? page : undefined)
-        send(client!, { id, outcome: !right ? 'forbidden' : action ? 'ok' : 'failed' }, 'stopped')
+        let outcome: 'ok' | 'forbidden' | 'failed' = !right ? 'forbidden' : action ? 'ok' : 'failed'
+        if (right && action) {
+          try {
+            await action.run(async () => Buffer.alloc(0), typeof page === 'string' ? page : undefined)
+          } catch {
+            outcome = 'failed'
+          }
+        }
+        sendStopped(client!, { id, outcome })
       })
       if (!client) return
       clients.set(client, { control, id: randomUUID() })

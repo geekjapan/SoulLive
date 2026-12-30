@@ -24,12 +24,25 @@ let outcome: string | undefined
 let reported: string | undefined
 let reporting = false
 let loading = false
+let redraw = false
 let ticking = false
 let waiting = false
+let waitingFast = false
 let soonTimer: ReturnType<typeof setTimeout> | undefined
+let soonFrame: number | undefined
 let yielding = false
 let offline = false
 let notice = ''
+
+function clearSoon() {
+  clearTimeout(soonTimer)
+  soonTimer = undefined
+  if (soonFrame !== undefined) {
+    cancelAnimationFrame(soonFrame)
+    soonFrame = undefined
+  }
+  waitingFast = false
+}
 
 function release(old: Player | undefined) {
   try {
@@ -157,7 +170,7 @@ function tick() {
   if (!latest?.physics || !player || !shown) {
     ticking = false
     if (waiting && !yielding) {
-      clearTimeout(soonTimer)
+      clearSoon()
       waiting = false
       void display()
     }
@@ -166,7 +179,7 @@ function tick() {
   try {
     if (!yielding) {
       if (waiting && !loading && hasActor(latest) && shown.actor.model.id === latest.actor.model.id && !isLost(player)) {
-        clearTimeout(soonTimer)
+        clearSoon()
         waiting = false
         shown = drawLatest(player)
         window.dispatchEvent(new CustomEvent('pose', { detail: shown }))
@@ -184,7 +197,11 @@ function tick() {
 }
 
 async function display() {
-  if (loading || !latest) return
+  if (!latest) return
+  if (loading) {
+    redraw = true
+    return
+  }
   if (!hasActor(latest)) {
     release(player)
     player = shown = failedLoad = undefined
@@ -201,6 +218,7 @@ async function display() {
   // A model that failed is read again only after the operator asks for it.
   if (!usable && failedLoad?.attempt === attempt) return message(failedLoad.text)
   loading = true
+  redraw = false
   let next: Player | undefined
   try {
     if (!usable) {
@@ -238,7 +256,10 @@ async function display() {
   } finally {
     release(next)
     loading = false
+    const pending = redraw
+    redraw = false
     if (attemptOf(latest) !== attempt) void display()
+    else if ((pending || latest !== shown) && hasActor(latest) && player && shown?.actor.model.id === latest.actor.model.id && !isLost(player)) soon()
   }
 }
 
@@ -249,18 +270,27 @@ async function display() {
  * slower display and delay stop or caption events.
  */
 function soon() {
-  if (waiting) return
+  const sameModel = !!player && !!shown && hasActor(latest) && shown.actor.model.id === latest.actor.model.id && !isLost(player)
+  if (waiting) {
+    if (sameModel || waitingFast) return
+    clearSoon()
+  }
   waiting = true
+  waitingFast = !sameModel
   const go = () => {
     // speechFirst or tick goes on with it, or already has.
     if (yielding || !waiting) return
-    clearTimeout(soonTimer)
+    clearSoon()
     waiting = false
     void display()
   }
-  const sameModel = !!player && !!shown && hasActor(latest) && shown.actor.model.id === latest.actor.model.id && !isLost(player)
   soonTimer = setTimeout(go, sameModel ? 50 : 0)
-  if (sameModel && !ticking) requestAnimationFrame(() => { if (!yielding && waiting) go() })
+  if (sameModel && !ticking) {
+    soonFrame = requestAnimationFrame(() => {
+      soonFrame = undefined
+      if (!yielding && waiting) go()
+    })
+  }
 }
 
 /**
@@ -270,17 +300,24 @@ function soon() {
 function speechFirst() {
   if (yielding) return
   yielding = true
+  let frame: number | undefined
+  let task: ReturnType<typeof setTimeout> | undefined
   const go = () => {
     if (!yielding) return
     yielding = false
     clearTimeout(limit)
+    clearTimeout(task)
+    if (frame !== undefined) cancelAnimationFrame(frame)
     if (!waiting) return
-    clearTimeout(soonTimer)
+    clearSoon()
     waiting = false
     void display()
   }
   const limit = setTimeout(go, 50)
-  requestAnimationFrame(() => setTimeout(go))
+  frame = requestAnimationFrame(() => {
+    frame = undefined
+    task = setTimeout(go)
+  })
 }
 
 function drawLatest(target: Player) {

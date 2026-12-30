@@ -40,13 +40,17 @@ export function openSocket(req: IncomingMessage, socket: Duplex, head: Buffer, r
     return Buffer.concat([header, data])
   }
   let left = Buffer.alloc(0)
+  let closed = false
   /** Takes one whole message off what arrived. Returns whether there may be another. */
   function take() {
-    if (left.length < 2) return false
+    if (closed || left.length < 2) return false
     const opcode = left[0]! & 15
     const short = left[1]! & 127
-    // Browsers send such messages in one masked piece. Anything with 64-bit length is already over maxBytes.
-    if (short === 127 || (left[0]! & 0xf0) !== 0x80 || !(left[1]! & 128)) return void socket.destroy()
+    // Browsers send such messages in one masked piece. Anything with 64-bit length is already over maxBytes,
+    // and RFC 6455 limits control frames (opcode >= 8) to 125 bytes.
+    if (short === 127 || (opcode >= 8 && short > 125) || (left[0]! & 0xf0) !== 0x80 || !(left[1]! & 128)) {
+      return void socket.destroy()
+    }
     const start = short === 126 ? 8 : 6
     if (left.length < start) return false
     const length = short === 126 ? left.readUInt16BE(2) : short
@@ -56,24 +60,31 @@ export function openSocket(req: IncomingMessage, socket: Duplex, head: Buffer, r
     for (let i = 0; i < length; i++) data[i]! ^= left[start - 4 + i % 4]!
     left = left.subarray(start + length)
     if (opcode === 1) receive(data.toString())
-    else if (opcode === 8) return void socket.end(frame(8, data.subarray(0, 2)))
-    else if (opcode === 9) socket.write(frame(10, data))
+    else if (opcode === 8) {
+      // RFC 6455: a Close body is either empty or at least a 2-byte status code; ignore all frames after Close.
+      if (length === 1) return void socket.destroy()
+      closed = true
+      left = Buffer.alloc(0)
+      socket.end(frame(8, data.subarray(0, 2)))
+      return false
+    } else if (opcode === 9) socket.write(frame(10, data))
     else if (opcode !== 10) return void socket.destroy()
     return true
   }
   const more = (chunk: Buffer) => {
+    if (closed || socket.destroyed) return
     left = Buffer.concat([left, chunk])
-    while (!socket.destroyed && take());
+    while (!closed && !socket.destroyed && take());
   }
   if (head.length) queueMicrotask(() => {
-    if (!socket.destroyed) more(head)
+    if (!closed && !socket.destroyed) more(head)
     socket.on('data', more)
   })
   else socket.on('data', more)
   return {
-    write: text => socket.write(frame(1, Buffer.from(text))),
+    write: text => !closed && !socket.destroyed && socket.write(frame(1, Buffer.from(text))),
     once: (event, run) => socket.once(event, run),
     on: (event, run) => socket.on(event, run),
-    destroy: () => socket.destroy()
+    destroy: () => { closed = true; socket.destroy() }
   }
 }
