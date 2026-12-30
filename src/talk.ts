@@ -56,12 +56,19 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
     // Once stopped it has said so, and that line may be gone again.
     if (waiting.delete(id)) tell(id, text)
   }
-  /** Gives up every request that still waits. The service drops them by itself when the stop arrives. */
-  function stop() {
+  /**
+   * Gives up every request that still waits. The service drops them by itself when the stop arrives. confirmed tells
+   * whether it has, and only then nothing of them can be heard any more.
+   */
+  function stop(confirmed: Promise<boolean>) {
     for (const [id, control] of waiting) {
       waiting.delete(id)
-      tell(id, lost.stale)
+      tell(id, '停止を送りました。確認を待っています…')
       control.abort()
+      void confirmed.then(ok => {
+        if (!ok) tell(id, '停止を確認できないため、この返答が話されることがあります。')
+        else if (lines.has(id)) tell(id, lost.stale)
+      })
     }
   }
   /** Why a line will not be heard, or nothing. */

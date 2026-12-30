@@ -35,6 +35,8 @@ export interface Operator {
 }
 
 const waitMs = 5000
+/** A stop that arrives is answered at once. After this the operator should do something else. */
+const confirmMs = 1000
 const modes = { manual: '手動', tracking: '追跡', ai: 'AI' }
 const deviceNames = { camera: 'カメラ', microphone: 'マイク' }
 const deviceTexts: Record<DeviceState, string> = {
@@ -47,6 +49,8 @@ const deviceTexts: Record<DeviceState, string> = {
   failed: '開始できません。ほかのアプリが使用していないか確認してください。'
 }
 const newUrl = '端末に表示された新しい操作用 URL を開いてください。'
+
+const unconfirmed = '停止を確認できません。声が続いているときは、OBS で SoulLive のブラウザソースをミュートするか、配信画面を閉じてください。'
 
 function linkText({ phase, replaced }: Link) {
   if (replaced) return 'サービスが再起動しました。' + newUrl
@@ -231,7 +235,17 @@ export function mountOperator(host: HTMLElement, ports: Ports): Operator {
   if (ports.stop) {
     const stop = el('button', { type: 'button', class: 'stop' }, '発話を停止')
     // Never disabled: a stop must stay available while the connection is in doubt.
-    stop.addEventListener('click', () => void demand('停止', () => ports.stop!()))
+    let last = 0
+    stop.addEventListener('click', async () => {
+      const turn = ++last
+      const show = (text: string) => { if (turn === last) liveStatus.textContent = text }
+      show('停止を送りました。確認を待っています。')
+      const late = setTimeout(show, confirmMs, unconfirmed)
+      const outcome = await ports.stop!().catch(() => 'failed')
+      clearTimeout(late)
+      // An answer that comes late is still an answer.
+      show(outcome === 'ok' ? '停止しました。' : unconfirmed + (outcome === 'forbidden' ? newUrl : ''))
+    })
     live.append(stop)
   } else missing.push('発話の停止')
   if (ports.setMode) {

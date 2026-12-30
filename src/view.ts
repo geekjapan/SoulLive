@@ -1,4 +1,5 @@
 import type { Part, Snapshot } from './contract.js'
+import { SocketEvents } from './events.js'
 import { openPlayer, type Player } from './model/player.js'
 
 type Shown = Snapshot & { actor: NonNullable<Snapshot['actor']> }
@@ -38,18 +39,19 @@ function release(old: Player | undefined) {
   }
 }
 
-function connect() {
-  const events = new EventSource('/events')
-  // The output page has more to do with these. See output.ts.
-  for (const name of ['client', 'outputs', 'speech', 'reserve', 'begin', 'voice', 'number']) events.addEventListener(name, event => {
+function listen(events: EventSource | SocketEvents) {
+  const on = (name: string, run: (data: string) => void) =>
+    events.addEventListener(name, event => run((event as MessageEvent<string>).data))
+  // The pages have more to do with these. See output.ts and control.ts.
+  for (const name of ['client', 'outputs', 'speech', 'reserve', 'begin', 'voice', 'number', 'stopped']) on(name, data => {
     if (name === 'speech') speechFirst()
-    window.dispatchEvent(new CustomEvent(name, { detail: JSON.parse(event.data) }))
+    window.dispatchEvent(new CustomEvent(name, { detail: JSON.parse(data) }))
   })
-  events.onmessage = event => {
-    latest = JSON.parse(event.data)
+  on('message', data => {
+    latest = JSON.parse(data)
     window.dispatchEvent(new CustomEvent('snapshot', { detail: latest }))
     soon()
-  }
+  })
   for (const type of ['open', 'error']) events.addEventListener(type, () => {
     offline = type === 'error'
     message(notice)
@@ -268,5 +270,7 @@ window.addEventListener('client', event => {
   reported = undefined
   void report()
 })
-connect()
+/** Also carries the stop of the control page. */
+export const events = status ? new SocketEvents('/events') : new EventSource('/events')
+listen(events)
 new ResizeObserver(() => void display()).observe(mount)

@@ -1,12 +1,14 @@
 // npm run verify:stop
 // What the control page does with a stop while requests are on their way. The models are stand-ins, so only the order,
-// the connections of the browser and what the operator reads count. Nothing has to be heard here.
+// the connections of the browser, what the operator reads and when the sound ends count. Needs a sound output, which may
+// be a virtual one.
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { connect } from '../../dist/src/live.js'
 import { open, until } from '../../tools/browser.mjs'
+import { watch } from '../obs/probe.mjs'
 
 const slowMs = 3000
 const runtime = await mkdtemp(join(tmpdir(), 'soullive-stop-'))
@@ -23,7 +25,7 @@ await writeFile(join(runtime, 'js/llm.mjs'), `export const load = async () => ({
 })`)
 await writeFile(join(runtime, 'js/tts.mjs'), `export const load = async () => ({
   sampleRate: 24000, frameMs: 1,
-  speak: () => ({ audio: Float32Array.from({ length: 2400 }, (_, i) => 0.3 * Math.sin(i / 5)), sampleRate: 24000 })
+  speak: text => ({ audio: Float32Array.from({ length: text.startsWith('長い') ? 240000 : 2400 }, (_, i) => 0.3 * Math.sin(i / 5)), sampleRate: 24000 })
 })`)
 
 const session = await open()
@@ -33,23 +35,51 @@ const captions = []
 live.onSpeech(packet => { if (packet.kind === 'start') captions.push(packet.caption) })
 const wait = '返答を待っています…', stale = '停止したため、この返答は使いません。'
 
-async function desk() {
-  const page = await session.desk()
+/** A control page. Pages of one context share the connections of the browser, as its tabs do. */
+async function desk(context) {
+  context ??= await session.browser.newContext({ viewport: { width: 1080, height: 720 } })
+  context.setDefaultTimeout(15000)
+  const page = await context.newPage()
+  page.on('pageerror', error => session.errors.push(error.message))
   const sent = []
   page.on('request', request => {
     if (request.method() === 'POST' && !request.url().endsWith('/page')) sent.push([new URL(request.url()).pathname, request.headers()['x-control-page']])
   })
   // One route that stays: with the last one gone the browser would let everything pass that is still held.
   const holds = new Map()
+  const socket = { broken: false }
+  await page.routeWebSocket(url => url.pathname === '/events', async ws => {
+    if (socket.broken) return ws.close()
+    socket.close = () => ws.close()
+    const server = ws.connectToServer()
+    ws.onMessage(async message => {
+      const { stop, page } = JSON.parse(message)
+      if (stop) sent.push(['/stop', page])
+      const held = holds.get('/stop')
+      holds.delete('/stop')
+      if (held) await held({ continue: async () => server.send(message), abort: async () => ws.close() })
+      else server.send(message)
+    })
+  })
   let routed = false
+  await page.goto(live.control)
+  await until(page, () => document.querySelector('#operator').shadowRoot.querySelector('#link')?.dataset.phase === 'open')
   const send = async (text, button = 'AI に返答させる') => {
     await page.locator('#line').fill(text)
-    await page.getByText(button, { exact: true }).click()
+    // A tab behind another one has no frames, for which a real click would wait.
+    await page.getByText(button, { exact: true }).dispatchEvent('click')
   }
   return {
-    page, sent, send,
+    page, sent, send, socket,
     say: text => send(text, 'そのまま話す'),
-    stop: () => page.getByText('発話を停止').click(),
+    /** Returns when it was pressed. */
+    stop: () => page.evaluate(() => {
+      const at = performance.timeOrigin + performance.now()
+      document.querySelector('#operator').shadowRoot.querySelector('.stop').click()
+      return at
+    }),
+    /** What the operator reads about the stop. */
+    told: text => until(page, text => document.querySelector('#operator').shadowRoot.querySelector('#live-status').textContent.includes(text), text),
     /** What the operator reads, line by line. */
     status: () => page.locator('#talk-status').evaluate(status =>
       [...status.childNodes].map(({ textContent }) => textContent).filter(Boolean)),
@@ -108,6 +138,93 @@ const checks = {
       !document.querySelector('#talk-status').textContent, null, 15000)
     assert.deepEqual(captions.filter(text => text.startsWith('遅い')), [])
   },
+  async '8 つのタブがそれぞれ返答を待っていても、どのタブからの停止も 200 ms 未満で消音する'() {
+    const listening = await session.browser.newContext({ viewport: { width: 320, height: 320 } })
+    await watch(listening)
+    const output = await listening.newPage()
+    await output.goto(live.output)
+    await until(output, () => probe.snapshots && probe.tapped)
+    await output.mouse.click(5, 5)
+    const context = await session.browser.newContext({ viewport: { width: 1080, height: 720 } })
+    const tabs = []
+    for (let i = 0; i < 8; i++) tabs.push(await desk(context))
+    await tabs[0].page.locator('#voice-output').selectOption({ index: 1 })
+    await until(tabs[0].page, () => document.querySelector('#voice-status').textContent.includes('音声を出せます'))
+    detail.silentAfterMs = []
+    for (const [i, { stop, told }] of tabs.entries()) {
+      const before = await output.evaluate(() => probe.sounds.length)
+      await tabs[(i + 1) % 8].say('長い声 ' + i)
+      await until(output, before => probe.sounds.length > before + 20, before, 15000)
+      for (const [k, { send, reads }] of tabs.entries()) {
+        await send(`遅い ${i}-${k}`)
+        await reads(wait)
+      }
+      const at = await stop()
+      await told('停止しました。')
+      for (const { page, status } of tabs) {
+        await until(page, wait => !document.querySelector('#talk-status').textContent.includes(wait), wait)
+        assert.deepEqual(await status(), [stale])
+      }
+      await moment()
+      // Not only the voice: whatever the page sends to the speakers.
+      const last = await output.evaluate(() => probe.traces.at(-1)[1])
+      detail.silentAfterMs.push(Math.round(last - at))
+      // It has to sound until then, or it would prove nothing.
+      assert(last > at - 50, `停止の前に終わっている ${last - at}`)
+      assert(last - at < 200, `消音まで ${last - at} ms`)
+      // Nothing that was pressed before is heard later, also not what the browser had kept waiting.
+      await new Promise(resolve => setTimeout(resolve, 500))
+      assert.equal(await output.evaluate(at => probe.traces.filter(([from]) => from > at + 200).length, at), 0)
+    }
+    assert.deepEqual(captions.filter(text => text.startsWith('遅い ')), [])
+    // The worker still goes through what it was busy with at each stop. The next check has to find it free.
+    await tabs[0].send('片付け')
+    await until(tabs[0].page, () => document.querySelector('#talk-log').textContent.includes('片付けへの返答'), null, 40000)
+    // A ninth one opens and speaks as well.
+    const next = await desk(context)
+    await next.say('9 つ目')
+    await next.settled('手動：9 つ目')
+  },
+  async '停止は、確認できるまで停止済みと言わず、届かない時は次の操作を示す'() {
+    const { send, stop, hold, told, reads, status, settled, socket, page } = await desk()
+    await send('遅い返答')
+    await reads(wait)
+    const late = await hold('/stop', 'request')
+    const next = epoch() + 1
+    await stop()
+    await late.reached
+    await told('確認を待っています')
+    assert.deepEqual(await status(), ['停止を送りました。確認を待っています…'])
+    // It takes too long, and then it arrives after all.
+    await told('停止を確認できません。声が続いているときは、OBS で')
+    assert.equal(epoch(), next - 1)
+    await late.release()
+    await told('停止しました。')
+    assert.equal(epoch(), next)
+    assert.deepEqual(await status(), [stale])
+
+    // Without the socket it goes out like every request, once, and without that either it says so.
+    socket.broken = true
+    socket.close()
+    await until(page, () => document.querySelector('#operator').shadowRoot.querySelector('#link').dataset.phase === 'lost')
+    await stop()
+    await told('停止しました。')
+    assert.equal(epoch(), next + 1)
+    await say2()
+    const gone = await hold('/stop', 'request')
+    await send('遅い返答')
+    await reads(wait)
+    await stop()
+    await gone.reached
+    await gone.release(true)
+    await told('停止を確認できません。声が続いているときは、OBS で')
+    await reads('停止を確認できないため')
+    assert.equal(epoch(), next + 1)
+    async function say2() {
+      await send('続き')
+      await settled('続きへの返答')
+    }
+  },
   async '停止を何度目に押した後の依頼かを、画面ごとの番号とともに送る'() {
     const [one, other] = [await desk(), await desk()]
     for (const { send, stop, say, settled } of [one, other]) {
@@ -120,8 +237,10 @@ const checks = {
       await settled('手動：二')
     }
     const pages = [one, other].map(({ sent }) => {
-      const page = sent[0][1].replace(/\.0$/, '')
-      assert.deepEqual(sent, [['/talk', page + '.0'], ['/stop', page + '.1'], ['/say', page + '.1']])
+      // The last part is the epoch the page knew.
+      const page = sent[0][1].replace(/\.0\.\d+$/, '')
+      const known = Number(sent[0][1].split('.').at(-1))
+      assert.deepEqual(sent, [['/talk', `${page}.0.${known}`], ['/stop', `${page}.1.${known}`], ['/say', `${page}.1.${known + 1}`]])
       return page
     })
     assert.notEqual(pages[0], pages[1])
@@ -189,12 +308,15 @@ const checks = {
     }
   },
   async '同じ画面で停止した依頼の遅い応答は、次の依頼の待機を変えない'() {
-    const { send, stop, hold, status, reads, settled } = await desk()
+    const { send, stop, hold, status, settled } = await desk()
     const old = await hold('/talk', 'answer')
     await send('古い')
     await old.reached
+    // Not what the page says about it, so that an earlier version gets to the check below as well.
+    const before = epoch()
     await stop()
-    await reads(stale)
+    await reaches(before + 1)
+    await moment()
     const next = await hold('/talk', 'answer')
     await send('新しい')
     await next.reached

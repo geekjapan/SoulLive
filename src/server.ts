@@ -8,12 +8,14 @@ import {
   type Begin, type Format, type Inputs, type Missed, type Model, type ModelId, type OutputStatus, type Pose, type Reserved, type Snapshot,
   type SpeechEvent, type SpeechPacket, type SpeechState, type Values
 } from './contract.js'
+import { openSocket, type Client } from './socket.js'
 import { inspectModel } from './model/inspect.js'
 import { somebody, type Memory } from './obs/memory.js'
 import { settleMs, Turn, type Ability } from './obs/turn.js'
 
 const shared = new Map([
   ['/view.js', 'dist/src/view.js'],
+  ['/events.js', 'dist/src/events.js'],
   ['/model/player.js', 'web/model/player.js'],
   ['/model/iki-player.js', 'web/model/iki-player.js'],
   ['/model/iki.js', 'dist/src/model/iki.js'],
@@ -83,7 +85,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
   let speechMouth: number | undefined
   const utterances = new Set<string>()
   // Every open subscription. An output also has the last result it reported.
-  const clients = new Map<ServerResponse, { control: boolean, id: string, last?: Report }>()
+  const clients = new Map<Client, { control: boolean, id: string, last?: Report }>()
   // Every output page of this session by the id of its subscription, which it keeps when it connects again.
   const pages = new Map<string, { number: number, name: string }>()
   let lastNumber = 0
@@ -123,8 +125,8 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
   }
   recall()
 
-  const stalled = new WeakSet<ServerResponse>()
-  function send(client: ServerResponse, data: object, event?: string, id?: string) {
+  const stalled = new WeakSet<Client>()
+  function send(client: Client, data: object, event?: string, id?: string) {
     const name = (event ? 'event: ' + event + '\n' : '') + (id ? 'id: ' + id + '\n' : '')
     if (stalled.has(client) || client.write(name + 'data: ' + JSON.stringify(data) + '\n\n')) return
     // It does not read. It gets nothing more until it does, and then the state of that time. Its connection stays, because
@@ -180,6 +182,10 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
     const status = outputStatus()
     told = JSON.stringify(status)
     for (const [client, { control }] of clients) if (control) send(client, status, 'outputs')
+  }
+  function tellNow(client: Client) {
+    send(client, snapshot())
+    reportOutputs()
   }
   // The state of the voice also changes when nothing arrives any more. The page that has to be waited for may be gone too,
   // so what the disk refused is tried again from here.
@@ -443,7 +449,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
       res.setHeader('X-Content-Type-Options', 'nosniff')
       res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
       res.setHeader('Referrer-Policy', 'no-referrer')
-      res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'")
+      res.setHeader('Content-Security-Policy', `default-src 'self';${control ? ` connect-src 'self' ws://${host};` : ''} script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'`)
       if (!control) {
         // Lets the page share memory with its audio thread, which is how it knows that it is silent before it closes.
         res.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
@@ -517,8 +523,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
             }
             send(res, { id, number }, 'client', `${id}.${number}`)
           }
-          send(res, snapshot())
-          reportOutputs()
+          tellNow(res)
           res.on('close', () => {
             if (!clients.delete(res)) return
             if (asked?.id === id) asked.settle({ missed: 'late' })
@@ -565,6 +570,29 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
         fail(error instanceof Refusal ? error.status : 400)
       }
     })
+    // The control page subscribes like this and stops through it. What it says passes the same checks as a request.
+    if (control) server.on('upgrade', (req, socket, head) => {
+      const { host: asked, origin, upgrade } = req.headers
+      if (req.url !== '/events' || asked !== host || origin !== 'http://' + host || upgrade?.toLowerCase() !== 'websocket') {
+        socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+        return
+      }
+      const client = openSocket(req, socket, head, async text => {
+        let said
+        try {
+          said = JSON.parse(text)
+        } catch {}
+        const { stop: id, key: given, page } = said ?? {}
+        if (!Number.isSafeInteger(id)) return client!.destroy()
+        const right = given === key, action = actions.get('/stop')
+        if (right) await action?.run(async () => Buffer.alloc(0), typeof page === 'string' ? page : undefined)
+        send(client!, { id, outcome: !right ? 'forbidden' : action ? 'ok' : 'failed' }, 'stopped')
+      })
+      if (!client) return
+      clients.set(client, { control, id: randomUUID() })
+      client.on('close', () => { clients.delete(client) })
+      tellNow(client)
+    })
     server.listen(port, '127.0.0.1')
     await once(server, 'listening')
     const address = server.address()
@@ -607,6 +635,8 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
       },
       close() {
         clearInterval(watch)
+        // The server does not count sockets as its connections.
+        for (const client of clients.keys()) client.destroy()
         for (const { server } of [control, output]) {
           server.close()
           server.closeAllConnections()

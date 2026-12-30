@@ -109,16 +109,24 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
     await read()
     stops.set(++issued, 0)
     if (stops.size > maxPages) stops.delete(stops.keys().next().value!)
-    return { page: `${sessionId}.${issued}` }
+    return { page: `${sessionId}.${issued}`, epoch: conversation.epoch }
   })
+  /** The last stop, and the last one that came from another page than that. Only a known page has a number. */
+  let last = { page: 0, epoch: 0 }, other = last
+  function stop(page = 0) {
+    speech.cancelAll()
+    if (last.page !== page) other = last
+    last = { page, epoch: conversation.epoch }
+  }
   /**
-   * Every request and every stop says from which page it comes and how often stop had been pressed there, itself
-   * included. The browser may use a connection for each, so they arrive in any order. Whatever tells of a new stop
-   * brings that stop into force at once, and the stop itself then finds nothing left to do. Returns the epoch the request
-   * belongs to, which from here on alone decides whether it is wanted, or undefined when it was sent before a stop.
+   * Every request and every stop says from which page it comes, how often stop had been pressed there, itself included,
+   * and which epoch the page knew of. The browser may use a connection for each and lets some of them wait, so they arrive
+   * in any order. Whatever tells of a new stop brings that stop into force at once, and the stop itself then finds nothing
+   * left to do. Returns the epoch the request belongs to, which from here on alone decides whether it is wanted, or
+   * undefined when it was sent before a stop: one of its own page by the count, and one of another page by the epoch.
    */
   function admit(from: string | undefined) {
-    const [, session, digits, pressed] = from?.match(/^([0-9a-f-]{36})\.(\d{1,15})\.(\d{1,9})$/) ?? []
+    const [, session, digits, pressed, epoch] = from?.match(/^([0-9a-f-]{36})\.(\d{1,15})\.(\d{1,9})\.(\d{1,15})$/) ?? []
     if (!session) throw new Refusal(400)
     const page = Number(digits), count = Number(pressed)
     const known = session === sessionId ? stops.get(page) : undefined
@@ -126,8 +134,10 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
     // The order of the map is the order of the last use, not that of the numbers.
     stops.delete(page)
     stops.set(page, Math.max(known, count))
-    if (count > known) speech.cancelAll()
-    return count < known ? undefined : conversation.epoch
+    const elsewhere = last.page === page ? other : last
+    const early = count < known || Number(epoch) < elsewhere.epoch
+    if (count > known) stop(page)
+    return early ? undefined : conversation.epoch
   }
   /** Answers a request unless everything was stopped after it was sent, also while its body was still on the way. */
   function accept(path: string, limit: number, answer: (body: Buffer, epoch: number) => Promise<object>, stopped: object) {
@@ -154,7 +164,7 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
     try {
       admit(from)
     } catch {
-      speech.cancelAll()
+      stop()
     }
     // The body is read like every other, for its size and to leave the connection usable.
     await read()

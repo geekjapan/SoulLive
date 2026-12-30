@@ -9,7 +9,7 @@ import test, { type TestContext } from 'node:test'
 import type { Worker } from 'node:worker_threads'
 import type { SpeechPacket } from '../src/contract.js'
 import { connect } from '../src/live.js'
-import { start } from '../src/server.js'
+import { start, type Live } from '../src/server.js'
 import { header } from './header.js'
 
 /** A stand-in for chibi-runtime. The words it hears choose how its worker behaves. */
@@ -65,7 +65,7 @@ async function open(t: TestContext, timeoutMs?: number) {
   const page = await issue()
   let stops = 0
   const post = (path: string, body: object | Uint8Array, auth: Record<string, string> = headers) => fetch(new URL(path, origin), {
-    method: 'POST', headers: { 'X-Control-Page': `${page}.${path === '/stop' ? ++stops : stops}`, ...auth },
+    method: 'POST', headers: { 'X-Control-Page': `${page}.${path === '/stop' ? ++stops : stops}.${live.snapshot().speech.epoch}`, ...auth },
     body: body instanceof Uint8Array ? body as BodyInit : JSON.stringify(body)
   })
   const talk = async (text: string) => (await post('/talk', { text })).json()
@@ -210,13 +210,15 @@ test('停止した依頼は、次の依頼が来る前に worker が落ちても
 
 /**
  * Sends the headers of a request on a connection of its own and returns once the service has taken them. Its 100 Continue
- * tells that: it goes out right before the request is handled. finish sends the body and reads the answer.
+ * tells that: it goes out right before the request is handled. finish sends the body and reads the answer. from is the page
+ * and its stops. It knows of every stop so far, unless epoch says otherwise.
  */
-async function begin(live: { control: string }, path: string, from: string | undefined, body: Buffer, more: object = {}) {
+async function begin(live: Pick<Live, 'control' | 'snapshot'>, path: string, from: string | undefined, body: Buffer,
+  { epoch = live.snapshot().speech.epoch, ...more }: { epoch?: number, agent?: Agent } = {}) {
   const { port, origin, hash } = new URL(live.control)
   const req = request({
     host: '127.0.0.1', port, path, method: 'POST', agent: false, ...more, headers: {
-      Origin: origin, 'X-Control-Key': hash.slice(1), ...from && { 'X-Control-Page': from },
+      Origin: origin, 'X-Control-Key': hash.slice(1), ...from && { 'X-Control-Page': `${from}.${epoch}` },
       'Content-Length': body.length, Expect: '100-continue'
     }
   })
@@ -323,6 +325,100 @@ test('複数の操作画面の間では、サービスに届いた順に停止�
   assert.deepEqual(speech.filter(({ kind }) => kind === 'start').map(packet => packet.kind === 'start' && packet.caption), ['停止の後に届いた'])
 })
 
+test('別の画面の停止より前に押した依頼は、ブラウザーの中で待たされて後から届いても捨て、自分の停止とは区別する', async t => {
+  const { live, issue, speech } = await open(t)
+  const [one, other, third] = [await issue(), await issue(), await issue()]
+  for (const { path, body, stale } of ways) {
+    const { epoch } = live.snapshot().speech
+    await asks(live, '/stop', `${other}.${epoch + 1}`)
+    // It was pressed before this page knew of the stop. Once it does, the operator may go on.
+    assert.deepEqual((await (await begin(live, path, one + '.0', body, { epoch })).finish()).json, stale)
+    assert.equal((await (await begin(live, path, one + '.0', body)).finish()).json.voice, 'ready')
+  }
+  // The page that stopped goes on at once, although it has not heard of its own epoch yet.
+  const { epoch } = live.snapshot().speech
+  await asks(live, '/stop', third + '.1')
+  assert.equal((await asks(live, '/say', third + '.1', { epoch })).json.voice, 'ready')
+  await asks(live, '/stop', third + '.2')
+  assert.equal((await asks(live, '/say', third + '.2', { epoch })).json.voice, 'ready')
+  // Its own stops do not hide the one of another page before them.
+  assert.deepEqual((await asks(live, '/say', third + '.2', { epoch: epoch - 1 })).json, { voice: 'stale' })
+  await asks(live, '/stop', one + '.1')
+  assert.deepEqual((await asks(live, '/say', third + '.2', { epoch: epoch + 2 })).json, { voice: 'stale' })
+  assert.equal((await asks(live, '/say', third + '.2')).json.voice, 'ready')
+  assert.equal(speech.filter(({ kind }) => kind === 'cancelAll').length, 6)
+})
+
+test('操作画面は1本の接続でイベントを受け取り、キーと送信元が正しい時だけそこから停止する', async t => {
+  const { live, issue, headers } = await open(t)
+  const page = await issue()
+  const { origin, port } = new URL(live.control)
+  const key = headers['X-Control-Key']
+  const epoch = () => live.snapshot().speech.epoch
+  const connect = async () => {
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/events`, { headers: { Origin: origin } } as unknown as string)
+    t.after(() => socket.close())
+    const seen: { event: string, data: any }[] = []
+    let wake = () => {}
+    socket.onmessage = ({ data }) => {
+      const [, event = 'message', json] = data.match(/^(?:event: (.*)\n)?data: (.*)\n\n$/)
+      seen.push({ event, data: JSON.parse(json) })
+      wake()
+    }
+    const closed = new Promise<void>(resolve => { socket.onclose = () => resolve() })
+    await new Promise<void>((resolve, reject) => { socket.onopen = () => resolve(); socket.onerror = () => reject(Error()) })
+    const until = async (event: string, count = 1) => {
+      while (seen.filter(one => one.event === event).length < count) await new Promise<void>(resolve => { wake = resolve })
+      return seen.filter(one => one.event === event)[count - 1]!.data
+    }
+    return { socket, seen, until, closed }
+  }
+  const { socket, until } = await connect()
+  assert.equal((await until('message')).sessionId, live.sessionId)
+  await until('outputs')
+  const stop = (id: number, more: object = {}) => socket.send(JSON.stringify({ stop: id, key, page: page + '.1.0', ...more }))
+  const early = await begin(live, '/say', page + '.0', line('停止の前'))
+  stop(1)
+  assert.deepEqual(await until('stopped'), { id: 1, outcome: 'ok' })
+  assert.equal(epoch(), 1)
+  assert.equal((await until('speech')).kind, 'cancelAll')
+  assert.deepEqual((await early.finish()).json, { voice: 'stale' })
+  // The same stop over the other way finds nothing left to do.
+  assert.equal((await asks(live, '/stop', page + '.1')).status, 204)
+  assert.equal(epoch(), 1)
+  assert.equal((await asks(live, '/say', page + '.1')).json.voice, 'ready')
+  stop(2, { key: 'x' })
+  assert.deepEqual(await until('stopped', 2), { id: 2, outcome: 'forbidden' })
+  assert.equal(epoch(), 1)
+  // A page that is not known can stop here too.
+  stop(3, { page: undefined })
+  assert.deepEqual(await until('stopped', 3), { id: 3, outcome: 'ok' })
+  assert.equal(epoch(), 2)
+  // A state is longer than a short frame.
+  live.publishSpeech(live.sessionId, { kind: 'cancelAll', epoch: 3, atMs: live.now() })
+  for (const wrong of ['x', '{}', '{"stop":"1"}', ' '.repeat(1100), ' '.repeat(70000), Buffer.from('x')]) {
+    const bad = await connect()
+    bad.socket.send(wrong)
+    await bad.closed
+  }
+
+  const upgrade = { Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': 'AAAAAAAAAAAAAAAAAAAAAA==' }
+  const answer = (url: string, more: Record<string, string>) => new Promise<number>((resolve, reject) => {
+    const req = request(new URL(url), { headers: { Origin: origin, ...upgrade, ...more } })
+    req.on('error', reject)
+    req.on('response', res => { res.destroy(); resolve(res.statusCode!) })
+    req.on('upgrade', (res, socket) => { socket.destroy(); resolve(res.statusCode!) })
+    req.end()
+  })
+  assert.equal(await answer(origin + '/events', {}), 101)
+  for (const [more, status] of [[{ Origin: 'http://example.com' }, 403], [{ Origin: 'null' }, 403], [{ Host: 'localhost:' + port }, 403],
+    [{ 'Sec-WebSocket-Version': '8' }, 400]] as const) assert.equal(await answer(origin + '/events', more), status)
+  assert.equal(await answer(origin + '/stop', {}), 403)
+  // The outputs have no such way.
+  assert.notEqual(await answer(live.output + 'events', { Origin: live.output.slice(0, -1), Accept: 'x' }), 101)
+  live.close()
+})
+
 test('停止は本文を待たずに効き、本文の長さと上限は他の経路と同じに調べて接続を続けて使える', async t => {
   const { live, issue } = await open(t)
   const page = await issue()
@@ -346,7 +442,7 @@ test('停止は本文を待たずに効き、本文の長さと上限は他の�
 })
 
 /** Asks for path as the page from does, and returns the answer. */
-const asks = async (live: { control: string }, path: string, from: string | undefined, more?: object) =>
+const asks = async (live: Pick<Live, 'control' | 'snapshot'>, path: string, from: string | undefined, more?: { epoch?: number, agent?: Agent }) =>
   (await begin(live, path, from, path === '/hear' ? ways[1]!.body : line('文章'), more)).finish()
 
 test('番号の形式が違う依頼は断り、停止はどの操作画面からでも、番号がなくてもすぐに効く', async t => {

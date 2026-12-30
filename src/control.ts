@@ -1,24 +1,28 @@
-import { maxBytes, type ManualCommand, type OutputStatus, type Snapshot, type VoiceState } from './contract.js'
+import { maxBytes, type ManualCommand, type OutputStatus, type Snapshot, type SpeechPacket, type VoiceState } from './contract.js'
 import { inspectModel } from './model/inspect.js'
 import { openPlayer } from './model/player.js'
-import { mountOperator } from './operator/panel.js'
+import type { SocketEvents } from './events.js'
+import { mountOperator, type Outcome } from './operator/panel.js'
 import { mountTalk } from './talk.js'
+import { events } from './view.js'
 
 const key = location.hash.slice(1)
 /**
  * The number the service gave to this page, and how often stop was pressed since. Every request carries both, because the
  * browser may send each on a connection of its own, and the service must still know what was asked before a stop and what
- * after it. Before there is a number nothing was asked, so a stop needs none.
+ * after it. For the stops of other pages they carry the epoch that this page knew. Before there is a number nothing was
+ * asked, so a stop needs none.
  */
 let page: string | undefined
 let stops = 0
+let epoch = 0
 let numbering: Promise<void> | undefined
-const headers = () => ({ 'X-Control-Key': key, ...page && { 'X-Control-Page': `${page}.${stops}` } })
+const headers = () => ({ 'X-Control-Key': key, ...page && { 'X-Control-Page': `${page}.${stops}.${epoch}` } })
 const input = document.querySelector<HTMLInputElement>('#file')!
 const slider = document.querySelector<HTMLInputElement>('#mouth')!
 const controls = document.querySelector('fieldset')!
 const statusText = document.querySelector('#notice')!
-const result = document.querySelector('output')!
+const mouthValue = document.querySelector('output')!
 const outputAlert = document.querySelector<HTMLElement>('#output-alert')!
 /** What this page has drawn. */
 let actor: Snapshot['actor'] = null
@@ -53,10 +57,13 @@ async function post(path: string, body: BodyInit, refused = '変更できませ�
   if (!response.ok) throw Error(refused)
   return response
 }
+const learn = (known: { epoch: number }) => { epoch = Math.max(epoch, known.epoch) }
 /** A number that did not come is asked for again with the next request. */
 function numbered() {
   return numbering ??= post('/page', '{}', '送れませんでした。もう一度お試しください。').then(async response => {
-    page = (await response.json()).page
+    const issued = await response.json()
+    page = issued.page
+    learn(issued)
   }).catch(error => {
     numbering = undefined
     throw error
@@ -198,9 +205,9 @@ function showMouth() {
   if (!actor) return
   const value = actor.pose.mouth?.value ?? actor.model.rig.mouth.rest
   if (!pending) slider.value = String(value)
-  result.value = value.toFixed(2)
+  mouthValue.value = value.toFixed(2)
 }
-const outcome = ({ ok, status }: Pick<Response, 'ok' | 'status'>) => ok ? 'ok' : status === 403 ? 'forbidden' : 'failed'
+const result = ({ ok, status }: Pick<Response, 'ok' | 'status'>) => ok ? 'ok' : status === 403 ? 'forbidden' : 'failed'
 const talk = mountTalk(document.querySelector<HTMLElement>('#talk')!, async (path, body, signal) => {
   await numbered()
   signal.throwIfAborted()
@@ -212,24 +219,44 @@ const talk = mountTalk(document.querySelector<HTMLElement>('#talk')!, async (pat
 const operator = mountOperator(document.querySelector<HTMLElement>('#operator')!, {
   outputUrl: async () => (await fetch('/output-url')).text(),
   async applyScene(placement) {
-    return outcome(await fetch('/scene',
+    return result(await fetch('/scene',
       { method: 'POST', headers: { 'X-Control-Key': key }, body: JSON.stringify(placement) }))
   },
-  async stop() {
+  stop() {
     if (page) stops++
-    // The browser opens only a few connections at a time. What waits for an answer would keep the stop waiting too.
-    talk.stop()
-    return outcome(await fetch('/stop', { method: 'POST', headers: headers(), body: '{}' }))
+    const stopped = halt()
+    talk.stop(stopped.then(outcome => outcome === 'ok', () => false))
+    return stopped
   },
   devices: { microphone: talk.microphone }
 })
+/** The stops that wait for their answer. */
+const halting = new Map<number, (outcome?: Outcome) => void>()
+let halts = 0
+/** Resolves once the service has stopped everything. The open socket carries it past all requests that wait. */
+async function halt(): Promise<Outcome> {
+  const id = ++halts, from = headers()
+  const answer = new Promise<Outcome | undefined>(resolve => { halting.set(id, resolve) })
+  if (!(events as SocketEvents).send({ stop: id, key, page: from['X-Control-Page'] })) halting.get(id)!()
+  const outcome = await answer
+  halting.delete(id)
+  // Without a connection, or when it broke before the answer. A stop that has arrived already does no more.
+  return outcome ?? result(await fetch('/stop', { method: 'POST', headers: from, body: '{}' }))
+}
+window.addEventListener('stopped', event => {
+  const { id, outcome } = (event as CustomEvent<{ id: number, outcome: Outcome }>).detail
+  halting.get(id)?.(outcome)
+})
+window.addEventListener('disconnect', () => { for (const settle of halting.values()) settle() })
+window.addEventListener('speech', event => learn((event as CustomEvent<SpeechPacket>).detail))
 window.addEventListener('snapshot', event => {
   const { detail } = event as CustomEvent<Snapshot>
+  learn(detail.speech)
   current = detail.actor?.model.id
   enable()
   operator.snapshot(detail)
 })
-// EventSource connects again by itself unless it is closed.
+// The connection opens again by itself unless it is closed.
 window.addEventListener('disconnect', event => {
   operator.link((event as CustomEvent<number>).detail === EventSource.CLOSED ? 'closed' : 'lost')
 })
@@ -237,7 +264,7 @@ window.addEventListener('pose', event => {
   actor = (event as CustomEvent<Snapshot>).detail.actor
   enable()
   if (!actor) {
-    result.value = '—'
+    mouthValue.value = '—'
     document.querySelector('#info')!.textContent = 'ParamMouthOpenY'
     return
   }
