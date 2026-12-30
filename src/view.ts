@@ -226,6 +226,7 @@ async function display() {
       if (!response.ok) throw Error('モデルを取得できません。再読み込みしてください。')
       next = await openPlayer(new Uint8Array(await response.arrayBuffer()), model.format, model.rig)
       if (latest.actor?.model.id !== model.id) return
+      redraw = false
       shown = drawLatest(next)
       mount.replaceChildren(next.canvas)
       // A still picture has no next frame that would notice this. Disposing an older player also ends here.
@@ -238,6 +239,7 @@ async function display() {
       failedLoad = undefined
       release(old)
     } else {
+      redraw = false
       shown = drawLatest(player!)
     }
     window.dispatchEvent(new CustomEvent('pose', { detail: shown }))
@@ -259,7 +261,7 @@ async function display() {
     const pending = redraw
     redraw = false
     if (attemptOf(latest) !== attempt) void display()
-    else if ((pending || latest !== shown) && hasActor(latest) && player && shown?.actor.model.id === latest.actor.model.id && !isLost(player)) soon()
+    else if ((pending || (latest !== asked && latest !== shown)) && hasActor(latest) && player && shown?.actor.model.id === latest.actor.model.id && !isLost(player)) soon()
   }
 }
 

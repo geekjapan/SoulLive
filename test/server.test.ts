@@ -1069,13 +1069,17 @@ test('sound=closing や切断・時間経過だけでは担当を外さず保留
   assert.deepEqual(await second.ask(), { granted: false })
 })
 
-test('操作側 WebSocket が送信詰まり中でも停止は即実行し、drain 後に stopped 確認を順序どおり重複なく返す', async t => {
+test('操作側 WebSocket が送信詰まり中でも停止は即実行し、drain 後に stopped 確認を欠落・重複なく返す（完了逆順を含む）', async t => {
   const { createConnection } = await import('node:net')
   const { live, origin, key } = await open(t)
   let runs = 0
+  let releaseFirst!: () => void
+  const waitFirst = new Promise<void>(r => { releaseFirst = r })
   live.handle('/stop', 256, async read => {
     const n = ++runs
     await read()
+    if (n === 1) await waitFirst
+    if (n === 2) releaseFirst()
     if (n === 3) throw Error('stop handler failure')
   })
   const ctrl = new URL(origin)
@@ -1103,30 +1107,36 @@ test('操作側 WebSocket が送信詰まり中でも停止は即実行し、dra
     for (let i = 0; i < masked.length; i++) masked[i]! ^= mask[i % 4]!
     return Buffer.concat([hdr, mask, masked])
   }
-  sock.write(maskFrame(1, Buffer.from(JSON.stringify({ stop: 1, key }))))
-  sock.write(maskFrame(1, Buffer.from(JSON.stringify({ stop: 2, key: 'wrong' }))))
-  sock.write(maskFrame(1, Buffer.from(JSON.stringify({ stop: 3, key }))))
-  sock.write(maskFrame(1, Buffer.from(JSON.stringify({ stop: 4, key }))))
+  // Send all 4 stop frames in a single TCP chunk; stop 1 finishes after stop 3 (reverse completion order).
+  sock.write(Buffer.concat([
+    maskFrame(1, Buffer.from(JSON.stringify({ stop: 1, key }))),
+    maskFrame(1, Buffer.from(JSON.stringify({ stop: 2, key: 'wrong' }))),
+    maskFrame(1, Buffer.from(JSON.stringify({ stop: 3, key }))),
+    maskFrame(1, Buffer.from(JSON.stringify({ stop: 4, key })))
+  ]))
   // Stop must run immediately even while outbound writes are stalled.
   for (const end = Date.now() + 2000; runs < 3 && Date.now() < end;) await new Promise(r => setTimeout(r, 10))
   assert.equal(runs, 3)
-  // Resume reading and verify all 4 stopped acks arrive in exact order with no duplicates (including handler exception -> failed).
+  // Resume reading and verify all 4 stopped acks arrive with no drops or duplicates, even when stop 1 completes after stop 3.
   let all = ''
   sock.on('data', chunk => { all += chunk.toString('latin1') })
   sock.resume()
-  const expected = [
-    'event: stopped\ndata: {"id":1,"outcome":"ok"}',
-    'event: stopped\ndata: {"id":2,"outcome":"forbidden"}',
-    'event: stopped\ndata: {"id":3,"outcome":"ok"}',
-    'event: stopped\ndata: {"id":4,"outcome":"failed"}'
-  ]
   for (const end = Date.now() + 3000; Date.now() < end;) {
     const matches = all.match(/event: stopped\ndata: \{[^\n]+\}/g) ?? []
     if (matches.length >= 4) break
     await new Promise(r => setTimeout(r, 20))
   }
   await new Promise(r => setTimeout(r, 100))
-  assert.deepEqual(all.match(/event: stopped\ndata: \{[^\n]+\}/g) ?? [], expected)
+  const acks = (all.match(/event: stopped\ndata: (\{[^\n]+\})/g) ?? []).map(m =>
+    JSON.parse(m.slice('event: stopped\ndata: '.length)) as { id: number, outcome: string })
+  assert.equal(acks.length, 4, `expected 4 acks with no drops/duplicates, got ${JSON.stringify(acks)}`)
+  const byId = new Map<number, string>()
+  for (const { id, outcome } of acks) {
+    assert.equal(byId.has(id), false, `duplicate stopped ack for id=${id}`)
+    byId.set(id, outcome)
+  }
+  assert.deepEqual(Object.fromEntries(byId), { 1: 'ok', 2: 'forbidden', 3: 'ok', 4: 'failed' })
+  assert(acks.findIndex(a => a.id === 3) < acks.findIndex(a => a.id === 1), 'expected reverse completion order (id=3 before id=1)')
 })
 
 test('WebSocket は 125 バイト超の制御フレーム、1 バイト Close、Close 後の後続フレームを拒否する', async () => {

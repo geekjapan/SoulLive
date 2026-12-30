@@ -84,6 +84,7 @@ async function mountView(tag: string) {
   const cancelledRafs: number[] = []
   const draws: { modelId: string, width: number, mouth: number }[] = []
   let openHandler: (bytes: Uint8Array) => Promise<void> = async () => {}
+  let drawHandler: (pose: readonly { value: number }[], width: number) => void = () => {}
 
   ;(globalThis as Record<string, unknown>).__viewTestOpenPlayer = async (bytes: Uint8Array) => {
     await openHandler(bytes)
@@ -101,6 +102,7 @@ async function mountView(tag: string) {
       axes: () => [],
       draw() {},
       drawPose(pose: readonly { value: number }[], width: number) {
+        drawHandler(pose, width)
         draws.push({ modelId, width, mouth: pose[0]?.value ?? 0 })
       },
       dispose() {}
@@ -143,7 +145,12 @@ async function mountView(tag: string) {
     delete (globalThis as Record<string, unknown>).__viewTestOpenPlayer
     Object.assign(globalThis, saved)
   }
-  return { win, stage, draws, rafs, cancelledRafs, emitMessage, runRaf, triggerResize, setOpenHandler: (fn: (b: Uint8Array) => Promise<void>) => { openHandler = fn }, restore }
+  return {
+    win, stage, draws, rafs, cancelledRafs, emitMessage, runRaf, triggerResize,
+    setOpenHandler: (fn: (b: Uint8Array) => Promise<void>) => { openHandler = fn },
+    setDrawHandler: (fn: (pose: readonly { value: number }[], width: number) => void) => { drawHandler = fn },
+    restore
+  }
 }
 
 test('view.ts は同一モデル読み込み中の姿勢更新やリサイズを落とさない', async t => {
@@ -210,4 +217,33 @@ test('view.ts は同一モデル姿勢更新の 50 ms 待機中でもモデル�
   env.emitMessage(snap(5, undefined, 3, 0.0))
   await new Promise(resolve => setTimeout(resolve, 15))
   assert.equal(env.stage.children.length, 0, 'model clear must not be delayed by 50ms pose timer')
+})
+
+test('view.ts は表示中モデルの drawPose が恒久例外でも同一状態を無限再予約せず、新しい更新で復帰する', async t => {
+  t.mock.method(console, 'error', () => {})
+  const env = await mountView('persistent-draw-error')
+  t.after(env.restore)
+  env.emitMessage(snap(1, 'sha256:m1', 1, 0.1))
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(env.stage.children[0]?.dataset.revision, '1')
+
+  // Persistent drawPose exception on rev=2 (context not lost): must try exactly once while no new update arrives.
+  let failDraws = true
+  let failAttempts = 0
+  env.setDrawHandler(() => {
+    if (!failDraws) return
+    failAttempts++
+    throw Error('persistent drawPose failure')
+  })
+  env.emitMessage(snap(2, 'sha256:m1', 1, 0.5))
+  await new Promise(resolve => setTimeout(resolve, 180))
+  assert.equal(failAttempts, 1, `drawPose exception must not re-schedule the same snapshot infinitely (attempts=${failAttempts})`)
+  assert.equal(env.rafs.size, 0, 'no pending rAF should remain after failed draw with no new input')
+
+  // Recover cleanly once a new snapshot arrives.
+  failDraws = false
+  env.emitMessage(snap(3, 'sha256:m1', 1, 0.9))
+  await new Promise(resolve => setTimeout(resolve, 65))
+  assert.equal(env.stage.children[0]?.dataset.revision, '3')
+  assert.equal(env.draws.at(-1)?.mouth, 0.9)
 })
