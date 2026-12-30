@@ -91,7 +91,7 @@ Iki は [src/model/iki-integration.md](../src/model/iki-integration.md) の部�
 | 経路 | 操作 | 出力 |
 | --- | --- | --- |
 | GET / | 選択・操作・プレビュー | 透明な描画面のみ |
-| GET /events | SSE で直近の Snapshot 全体、以後は変更ごと。`speech` と `outputs` イベント | `client`、Snapshot、`speech`、`reserve`、`begin`、`voice`（担当が変わった合図）、`number`（番号を表示する合図）イベント |
+| GET /events | 直近の Snapshot 全体、以後は変更ごと。`speech`、`outputs`、`tuning`（顔追跡の感度・反転と版）、WebSocket 経由の `stopped` イベント | `client`、Snapshot、`speech`、`reserve`、`begin`、`voice`（担当が変わった合図）、`number`（番号を表示する合図）イベント |
 | GET /report?client=…&session=…&model=…&attempt=…&result=shown\|failed | 404 | 204。上記の「出力からの報告」 |
 | GET /voice?client=…&session=…&count=…&sound=on\|off&state=ready\|blocked\|hidden | 404 | `{granted}`。声を出してよければ true。下記の「音声の担当」 |
 | GET /began?client=…&session=…&utterance=…&at=…\|missed=failed\|late | 404 | 頼まれた発話が聞こえ始めるセッション時計の時刻か、鳴らせない理由。受けたら 204、時刻が範囲外なら 400、もう待っていなければ 409 |
@@ -107,7 +107,7 @@ Iki は [src/model/iki-integration.md](../src/model/iki-integration.md) の部�
 | POST /mode | `{mode}`。`manual`、`tracking`、`ai` のいずれか | 405 |
 | POST /track | `{channels,ageMs}`。操作画面の顔検出から得た 6 数値と遅延（ms） | 405 |
 | POST /track/neutral | `{channels}`。現在の顔を正面姿勢として校正登録 | 405 |
-| POST /track/tuning | `{sensitivity,inverted}`。感度（0.2～2.5）と部位別の反転設定 | 405 |
+| POST /track/tuning | `{sensitivity?,inverted?,client?,seq?}`。空 `{}` で現在値取得、指定項目のみ部分更新（感度 0.2～2.5・部位別反転）し、200 で現在の `{sensitivity,inverted,version}` を JSON で返す。同一 client の古い seq は無視。変更時は全操作画面へ `tuning` イベントを配信 | 405 |
 | POST /talk | `{text}`。会話に渡し、結果（Turn と voice）を JSON で返す。200 文字まで | 405 |
 | POST /hear | 16 kHz モノラル 16 ビットの PCM（リトルエンディアン、20 秒まで）。認識してから /talk と同じ | 405 |
 | POST /say | `{text}`。AI を通さず発話にし、Reply と voice を返す | 405 |
@@ -116,7 +116,7 @@ Iki は [src/model/iki-integration.md](../src/model/iki-integration.md) の部�
 | POST /output/number | `{}`。すべての配信画面に、その番号を 5 秒表示する | 405 |
 | POST /output/reload | `{modelId}`。失敗した画面に読み直させる | 405 |
 
-変更の成功は 204、範囲外や不正な形式は 400、古い ID は 409、サイズ超過は 413 です。拒否した本文は 64 MiB まで読み捨てるため、送り終えてから応答を読むブラウザにも番号が届きます。それを超える本文は接続を切ります。/physics に対応する操作画面はまだありません。
+JSON を返す経路（`/track/tuning`、`/talk`、`/hear`、`/say`、`/page` は 200、モデルのアップロードは 202）を除き変更の成功は 204、範囲外や不正な形式は 400、古い ID は 409、サイズ超過は 413 です。拒否した本文は 64 MiB まで読み捨てるため、送り終えてから応答を読むブラウザにも番号が届きます。それを超える本文は接続を切ります。/physics に対応する操作画面はまだありません。
 
 出力は専用の許可リストから HTML、描画スクリプト、CSS、ランタイムを取得します。操作用スクリプト、操作キー、ファイルのローカルパスは送信しません。出力で使うスクリプトを増やすときは、許可リストに加えてください。
 

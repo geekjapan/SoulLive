@@ -9,7 +9,7 @@ const neutralFrames = 6
 const neutralMs = 2000
 /** Two frames of this length still arrive before the service treats the face as lost. */
 const slowMs = 240
-/** Startup operations after camera permission (video.play and model/WASM load) must settle within this limit. */
+/** Startup operations after camera permission (video.play and model/WASM load) must settle within this limit per attempt. */
 const defaultStartupMs = 15000
 /** An unchanged video timestamp past this limit indicates a stalled video feed rather than active tracking. */
 const defaultStallMs = 600
@@ -20,20 +20,22 @@ const timedOut = '顔追跡の準備が時間内に終わりませんでした�
 const stalledText = 'カメラの映像が止まっています。映像が再開すると追跡を再開します。'
 const hiddenText = '操作画面が背面にあり、顔追跡が途切れる場合があります。前面に戻すと再開します。'
 
-async function loadDefault(): Promise<FaceLandmarker> {
-  if (!(await fetch('/mediapipe/face_landmarker.task', { method: 'GET' })).ok) throw Error(missing)
-  const bundle: string = '/mediapipe/vision_bundle.mjs'
-  const { FaceLandmarker, FilesetResolver } = await import(bundle) as typeof import('@mediapipe/tasks-vision')
-  return FaceLandmarker.createFromOptions(await FilesetResolver.forVisionTasks('/mediapipe/wasm'), {
-    baseOptions: { modelAssetPath: '/mediapipe/face_landmarker.task', delegate: 'CPU' },
-    runningMode: 'VIDEO', numFaces: 1, outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true
-  })
-}
+export type TuningState = Partial<FaceTuning> & { version?: number }
+type VisionModule = typeof import('@mediapipe/tasks-vision')
 
 export interface CameraOptions {
   startupMs?: number
   stallMs?: number
   load?: () => Promise<FaceLandmarker>
+  importBundle?: (url: string) => Promise<VisionModule>
+}
+
+interface PendingLoad {
+  promise: Promise<FaceLandmarker>
+  phase: 'fetch' | 'import' | 'init'
+  timeouts: number
+  abandoned: boolean
+  abort: () => void
 }
 
 function closeDetector(detector: FaceLandmarker | undefined) {
@@ -54,7 +56,8 @@ export function mountCamera(
 ) {
   const startupMs = options.startupMs ?? defaultStartupMs
   const stallMs = options.stallMs ?? defaultStallMs
-  const loadDetector = options.load ?? loadDefault
+  const customLoad = options.load
+  const importBundle = options.importBundle ?? ((url: string) => import(url) as Promise<VisionModule>)
   const status = host.querySelector('#face-status')!
   const neutral = host.querySelector<HTMLButtonElement>('#neutral')!
   const stop = host.querySelector<HTMLButtonElement>('#camera-stop')!
@@ -64,7 +67,8 @@ export function mountCamera(
   const clientId = globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
 
   let cachedDetector: FaceLandmarker | undefined
-  let loadingDetector: Promise<FaceLandmarker> | undefined
+  let loadingDetector: PendingLoad | undefined
+  let bundleTry = 1
   let close: ((event: 'ended' | 'off') => void) | undefined
   let currentAttempt = 0
   let recent: { at: number, channels: Channels }[] = []
@@ -76,27 +80,46 @@ export function mountCamera(
   let sendingTuning = false
   let inFlightSensitivity = false
   const inFlightInverted = new Set<Part>()
+  let remoteVersion = -1
+  let latestRemote: TuningState | undefined
 
-  function applyTuning(remote: Partial<FaceTuning> | undefined) {
-    if (!remote) return
-    if (typeof remote.sensitivity === 'number' && pendingSensitivity === undefined && !inFlightSensitivity) {
-      if (sensitivity) sensitivity.value = String(remote.sensitivity)
-      if (sensitivityValue) sensitivityValue.textContent = remote.sensitivity.toFixed(1)
+  function renderRemote() {
+    if (!latestRemote) return
+    if (typeof latestRemote.sensitivity === 'number' && pendingSensitivity === undefined && !inFlightSensitivity) {
+      if (sensitivity) sensitivity.value = String(latestRemote.sensitivity)
+      if (sensitivityValue) sensitivityValue.textContent = latestRemote.sensitivity.toFixed(1)
     }
-    if (remote.inverted) {
+    if (latestRemote.inverted) {
       for (const box of invertBoxes) {
         const part = box.dataset.invert as Part | undefined
         if (!part || pendingInverted[part] !== undefined || inFlightInverted.has(part)) continue
-        box.checked = Boolean(remote.inverted[part])
+        box.checked = Boolean(latestRemote.inverted[part])
       }
     }
+  }
+
+  function applyTuning(remote: TuningState | undefined) {
+    if (!remote) return
+    if (typeof remote.version === 'number') {
+      if (remote.version < remoteVersion) return
+      remoteVersion = remote.version
+    } else if (remoteVersion >= 0) {
+      return
+    }
+    latestRemote = {
+      ...latestRemote,
+      ...remote.sensitivity !== undefined && { sensitivity: remote.sensitivity },
+      ...remote.inverted !== undefined && { inverted: { ...remote.inverted } },
+      ...remote.version !== undefined && { version: remote.version }
+    }
+    renderRemote()
   }
 
   async function readTuningResponse(res: unknown) {
     if (res && typeof (res as Response).json === 'function') {
       try {
         const data = await (res as Response).json()
-        if (data && typeof data === 'object') applyTuning(data as Partial<FaceTuning>)
+        if (data && typeof data === 'object') applyTuning(data as TuningState)
       } catch {}
     }
   }
@@ -126,9 +149,11 @@ export function mountCamera(
           inFlightSensitivity = false
           inFlightInverted.clear()
           await readTuningResponse(res)
+          renderRemote()
         } catch (error) {
           inFlightSensitivity = false
           inFlightInverted.clear()
+          renderRemote()
           const result = host.querySelector('#neutral-status')
           if (result) result.textContent = error instanceof Error ? error.message : '感度・反転を反映できませんでした。'
         }
@@ -158,6 +183,67 @@ export function mountCamera(
       pendingInverted[part] = box.checked
       void flushTuning()
     }
+  }
+
+  function startLoad(): PendingLoad {
+    const controller = new AbortController()
+    const handle: PendingLoad = {
+      promise: undefined as unknown as Promise<FaceLandmarker>,
+      phase: customLoad ? 'init' : 'fetch',
+      timeouts: 0,
+      abandoned: false,
+      abort() {
+        handle.abandoned = true
+        controller.abort()
+      }
+    }
+    const run = async (): Promise<FaceLandmarker> => {
+      if (customLoad) {
+        const detector = await customLoad()
+        if (handle.abandoned) {
+          closeDetector(detector)
+          throw Error('顔追跡を中断しました。')
+        }
+        return detector
+      }
+      handle.phase = 'fetch'
+      const taskRes = await fetch('/mediapipe/face_landmarker.task', { method: 'GET', signal: controller.signal })
+      if (!taskRes.ok) throw Error(missing)
+      if (handle.abandoned) throw Error('顔追跡を中断しました。')
+      handle.phase = 'import'
+      const bundle = bundleTry > 1 ? `/mediapipe/vision_bundle.mjs?try=${bundleTry}` : '/mediapipe/vision_bundle.mjs'
+      const { FaceLandmarker, FilesetResolver } = await importBundle(bundle)
+      if (handle.abandoned) throw Error('顔追跡を中断しました。')
+      handle.phase = 'init'
+      const detector = await FaceLandmarker.createFromOptions(await FilesetResolver.forVisionTasks('/mediapipe/wasm'), {
+        baseOptions: { modelAssetPath: '/mediapipe/face_landmarker.task', delegate: 'CPU' },
+        runningMode: 'VIDEO', numFaces: 1, outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true
+      })
+      if (handle.abandoned) {
+        closeDetector(detector)
+        throw Error('顔追跡を中断しました。')
+      }
+      return detector
+    }
+    handle.promise = run()
+    handle.promise.then(loaded => {
+      if (!handle.abandoned && loadingDetector === handle) {
+        cachedDetector = loaded
+        loadingDetector = undefined
+      } else if (loaded !== cachedDetector) {
+        closeDetector(loaded)
+      }
+    }, () => {
+      if (loadingDetector === handle) loadingDetector = undefined
+    })
+    return handle
+  }
+
+  function abandonLoad(handle: PendingLoad | undefined, bumpBundle: boolean) {
+    if (!handle) return
+    handle.abort()
+    if (loadingDetector === handle) loadingDetector = undefined
+    if (bumpBundle) bundleTry++
   }
 
   async function camera() {
@@ -230,7 +316,7 @@ export function mountCamera(
     })
 
     let detector: FaceLandmarker
-    let myLoad: Promise<FaceLandmarker> | undefined
+    let myLoad: PendingLoad | undefined
     try {
       say('顔追跡を準備しています…')
       await Promise.race([video.play(), startupGuard])
@@ -238,19 +324,8 @@ export function mountCamera(
       if (cachedDetector) {
         detector = cachedDetector
       } else {
-        myLoad = loadingDetector ??= loadDetector()
-        const currentLoad = myLoad
-        currentLoad.then(loaded => {
-          if (loadingDetector === currentLoad) {
-            cachedDetector = loaded
-            loadingDetector = undefined
-          } else if (loaded !== cachedDetector) {
-            closeDetector(loaded)
-          }
-        }, () => {
-          if (loadingDetector === currentLoad) loadingDetector = undefined
-        })
-        detector = await Promise.race([currentLoad, startupGuard])
+        myLoad = loadingDetector ??= startLoad()
+        detector = await Promise.race([myLoad.promise, startupGuard])
       }
       if (!open || attempt !== currentAttempt) throw Error('カメラを停止しました。')
       if ((track.readyState as MediaStreamTrackState) === 'ended') {
@@ -260,7 +335,18 @@ export function mountCamera(
     } catch (error) {
       clearTimeout(startupTimer)
       startupTimer = undefined
-      if (myLoad && loadingDetector === myLoad) loadingDetector = undefined
+      if (myLoad && loadingDetector === myLoad) {
+        const isTimeout = error instanceof Error && error.message === timedOut
+        if (!isTimeout) {
+          abandonLoad(myLoad, false)
+        } else {
+          myLoad.timeouts++
+          // Hung fetch/import is abandoned immediately with a cache-busted retry URL; slow WASM init gets one reuse window.
+          if (myLoad.phase !== 'init' || myLoad.timeouts >= 2) {
+            abandonLoad(myLoad, myLoad.phase === 'import')
+          }
+        }
+      }
       if (open) {
         release()
         say(error instanceof Error && (error.message === missing || error.message === timedOut) ? error.message : '顔追跡を開始できません。')

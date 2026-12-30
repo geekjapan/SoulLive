@@ -870,22 +870,27 @@ export const load = async () => ({
   // Read current tuning, partial merge across tabs, and out-of-order seq protection.
   const initRes = await post2('/track/tuning', {})
   assert.equal(initRes.status, 200, 'POST /track/tuning {} must return current tuning JSON')
-  assert.deepEqual(await initRes.json(), { sensitivity: 1, inverted: {} })
+  assert.deepEqual(await initRes.json(), { sensitivity: 1, inverted: {}, version: 0 })
 
   const rA = await post2('/track/tuning', { client: 'tabA', seq: 1, sensitivity: 1.8 })
   assert.equal(rA.status, 200)
-  assert.deepEqual(await rA.json(), { sensitivity: 1.8, inverted: {} })
+  assert.deepEqual(await rA.json(), { sensitivity: 1.8, inverted: {}, version: 1 })
 
   // Tab B sets inverted.mouth without touching sensitivity.
   const rB = await post2('/track/tuning', { client: 'tabB', seq: 1, inverted: { mouth: true } })
   assert.equal(rB.status, 200)
-  assert.deepEqual(await rB.json(), { sensitivity: 1.8, inverted: { mouth: true } })
+  assert.deepEqual(await rB.json(), { sensitivity: 1.8, inverted: { mouth: true }, version: 2 })
 
   // Out-of-order POST from tabA: seq 3 arrives BEFORE seq 2 -> seq 2 must be ignored!
   const r3 = await post2('/track/tuning', { client: 'tabA', seq: 3, sensitivity: 2.2 })
-  assert.deepEqual(await r3.json(), { sensitivity: 2.2, inverted: { mouth: true } })
+  assert.deepEqual(await r3.json(), { sensitivity: 2.2, inverted: { mouth: true }, version: 3 })
   const r2 = await post2('/track/tuning', { client: 'tabA', seq: 2, sensitivity: 0.4 })
-  assert.deepEqual(await r2.json(), { sensitivity: 2.2, inverted: { mouth: true } }, 'stale lower seq must not overwrite newer intent')
+  assert.deepEqual(await r2.json(), { sensitivity: 2.2, inverted: { mouth: true }, version: 3 }, 'stale lower seq must not overwrite newer intent')
+
+  // Control serves cache-busted vision_bundle.mjs retry query; output and invalid query return 404.
+  assert.equal((await fetch(origin + '/mediapipe/vision_bundle.mjs?try=2')).status, 200)
+  assert.equal((await fetch(origin + '/mediapipe/vision_bundle.mjs?try=0')).status, 404)
+  assert.equal((await fetch(live.output + 'mediapipe/vision_bundle.mjs?try=2')).status, 404)
 
   // WebSocket control client receives current 'tuning' on connect and on update.
   const ws = new WebSocket(origin.replace('http', 'ws') + '/events', { headers: { Origin: origin } } as never)
@@ -903,10 +908,10 @@ export const load = async () => ({
     assert.fail(msg + ': ' + JSON.stringify(live.snapshot().actor?.pose))
   }
   await wait(() => wsEvents.some(e => e.name === 'tuning'), 1500, 'WS must send tuning on connect')
-  assert.deepEqual(wsEvents.find(e => e.name === 'tuning')!.data, { sensitivity: 2.2, inverted: { mouth: true } })
+  assert.deepEqual(wsEvents.find(e => e.name === 'tuning')!.data, { sensitivity: 2.2, inverted: { mouth: true }, version: 3 })
   await post2('/track/tuning', { client: 'tabB', seq: 2, inverted: { yaw: true } })
   await wait(() => wsEvents.filter(e => e.name === 'tuning').length >= 2, 1500, 'WS must broadcast tuning updates')
-  assert.deepEqual(wsEvents.filter(e => e.name === 'tuning').at(-1)!.data, { sensitivity: 2.2, inverted: { mouth: true, yaw: true } })
+  assert.deepEqual(wsEvents.filter(e => e.name === 'tuning').at(-1)!.data, { sensitivity: 2.2, inverted: { mouth: true, yaw: true }, version: 4 })
 
   // Tuning/neutral update during AI utterance must not reset active AI performance.
   await post2('/track/tuning', { sensitivity: 1, inverted: { mouth: false, yaw: false } })

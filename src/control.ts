@@ -1,6 +1,5 @@
 import { maxBytes, type ManualCommand, type Missed, type OutputStatus, type Snapshot, type SpeechPacket, type VoiceState } from './contract.js'
-import type { FaceTuning } from './tracking/face.js'
-import { mountCamera } from './camera.js'
+import { mountCamera, type TuningState } from './camera.js'
 import { inspectModel } from './model/inspect.js'
 import { openPlayer } from './model/player.js'
 import type { SocketEvents } from './events.js'
@@ -288,7 +287,7 @@ window.addEventListener('disconnect', () => {
   for (const settle of pending) settle()
 })
 window.addEventListener('speech', event => learn((event as CustomEvent<SpeechPacket>).detail))
-window.addEventListener('tuning', event => face.applyTuning((event as CustomEvent<FaceTuning>).detail))
+window.addEventListener('tuning', event => face.applyTuning((event as CustomEvent<TuningState>).detail))
 window.addEventListener('snapshot', event => {
   const { detail } = event as CustomEvent<Snapshot>
   learn(detail.speech)

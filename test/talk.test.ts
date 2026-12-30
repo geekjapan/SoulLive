@@ -596,3 +596,153 @@ export const load = async () => ({
   assert.equal(sayResults.length, 1)
   assert.equal(sayResults[0]!.voice, 'ready', `double pre-page stop must not cause false stale: ${JSON.stringify(sayResults[0])}`)
 })
+
+test('talk.ts は addModule 待ちの期限切れ・切断および初回フレーム前の AudioContext 終了で解放し再試行できる', async t => {
+  const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const saved = {
+    document: globalThis.document,
+    AudioContext: globalThis.AudioContext,
+    AudioWorkletNode: globalThis.AudioWorkletNode
+  }
+  t.after(() => {
+    if (navDesc) Object.defineProperty(globalThis, 'navigator', navDesc)
+    Object.assign(globalThis, saved)
+  })
+  globalThis.document = { createElement: (tag: string) => fakeElement(tag) } as unknown as Document
+
+  class FakeTrack extends EventTarget {
+    readyState: 'live' | 'ended' = 'live'
+    stopped = false
+    onended: (() => void) | null = null
+    stop() { this.stopped = true; this.readyState = 'ended' }
+    endFromOs() {
+      this.readyState = 'ended'
+      this.dispatchEvent(new Event('ended'))
+      this.onended?.()
+    }
+  }
+  let currentTrack!: FakeTrack
+  let currentNode!: { port: { onmessage: ((e: { data: Float32Array }) => void) | null } }
+  let contexts: FakeAudioContext[] = []
+  let addModuleMode: 'hang' | 'ok' = 'hang'
+
+  class FakeAudioContext extends EventTarget {
+    state: 'running' | 'suspended' | 'closed' = 'running'
+    sampleRate = 16000
+    closed = false
+    audioWorklet = {
+      addModule: () => addModuleMode === 'hang' ? new Promise<void>(() => {}) : Promise.resolve()
+    }
+    constructor() { super(); contexts.push(this) }
+    createMediaStreamSource() { return { connect() {} } }
+    async resume() {}
+    async close() { this.closed = true; this.state = 'closed' }
+  }
+  class FakeWorkletNode {
+    port = { onmessage: null as ((e: { data: Float32Array }) => void) | null }
+    constructor() { currentNode = this }
+  }
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        async getUserMedia() {
+          currentTrack = new FakeTrack()
+          return {
+            getTracks: () => [currentTrack],
+            getAudioTracks: () => [currentTrack]
+          }
+        }
+      }
+    }
+  })
+  Object.assign(globalThis, {
+    AudioContext: FakeAudioContext,
+    AudioWorkletNode: FakeWorkletNode
+  })
+
+  // Case 1: addModule hangs -> times out within firstFrameMs, stops track, closes context, retry succeeds.
+  await t.test('addModule が固着しても期限切れで解放し再試行できる', async sub => {
+    contexts = []
+    addModuleMode = 'hang'
+    sub.mock.timers.enable({ apis: ['setTimeout'] })
+    const { host, bySelector } = makeTalkHost()
+    const talk = mountTalk(host, async () => new Response('{}'), () => {})
+
+    const p1 = talk.microphone()
+    await Promise.resolve()
+    await Promise.resolve()
+    const t1 = currentTrack
+    const c1 = contexts[0]!
+    sub.mock.timers.tick(5500)
+    await assert.rejects(p1)
+    assert.equal(t1.stopped, true, 'track must be stopped on addModule timeout')
+    assert.equal(c1.closed, true, 'AudioContext must be closed on addModule timeout')
+
+    addModuleMode = 'ok'
+    const p2 = talk.microphone()
+    await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+    currentNode.port.onmessage?.({ data: new Float32Array(128) })
+    await p2
+    assert.equal(bySelector.get('#record')!.disabled, false)
+  })
+
+  // Case 2: Track disconnects while addModule is pending -> aborts immediately, stops track, closes context, retry succeeds.
+  await t.test('addModule 待ち中のトラック切断で即中断・解放し再試行できる', async () => {
+    contexts = []
+    addModuleMode = 'hang'
+    const { host, bySelector } = makeTalkHost()
+    const talk = mountTalk(host, async () => new Response('{}'), () => {})
+
+    const p1 = talk.microphone()
+    await new Promise(r => setTimeout(r, 10))
+    const t1 = currentTrack
+    const c1 = contexts[0]!
+    t1.endFromOs()
+    await assert.rejects(
+      Promise.race([p1, new Promise((_, reject) => setTimeout(() => reject(Error('HUNG_ADD_MODULE')), 400))]),
+      err => (err as Error).message !== 'HUNG_ADD_MODULE'
+    )
+    assert.equal(t1.stopped, true)
+    assert.equal(c1.closed, true)
+
+    addModuleMode = 'ok'
+    const p2 = talk.microphone()
+    await new Promise(r => setTimeout(r, 10))
+    currentNode.port.onmessage?.({ data: new Float32Array(128) })
+    await p2
+    assert.equal(bySelector.get('#record')!.disabled, false)
+  })
+
+  // Case 3: AudioContext closes (statechange -> closed) BEFORE first frame arrives -> aborts immediately, cleans up, retry succeeds.
+  await t.test('初回フレーム前の AudioContext 終了で即中断・解放し再試行できる', async () => {
+    contexts = []
+    addModuleMode = 'ok'
+    const { host, bySelector } = makeTalkHost()
+    const talk = mountTalk(host, async () => new Response('{}'), () => {})
+
+    const p1 = talk.microphone()
+    await new Promise(r => setTimeout(r, 10))
+    const t1 = currentTrack
+    const c1 = contexts[0]!
+    const n1 = currentNode
+    c1.state = 'closed'
+    c1.dispatchEvent(new Event('statechange'))
+    await assert.rejects(
+      Promise.race([p1, new Promise((_, reject) => setTimeout(() => reject(Error('HUNG_AUDIO_CLOSED')), 400))]),
+      err => (err as Error).message === 'マイクの音声処理が終了しました。'
+    )
+    assert.equal(t1.stopped, true, 'track must be stopped when AudioContext closes before first frame')
+    assert.equal(c1.closed, true)
+    assert.equal(n1.port.onmessage, null, 'worklet message handler must be detached')
+
+    const p2 = talk.microphone()
+    await new Promise(r => setTimeout(r, 10))
+    currentNode.port.onmessage?.({ data: new Float32Array(128) })
+    await p2
+    assert.equal(bySelector.get('#record')!.disabled, false)
+  })
+})

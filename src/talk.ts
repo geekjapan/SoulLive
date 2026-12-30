@@ -169,11 +169,42 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
     try {
       if (trackEnded()) throw Error('マイクの接続が切れました。')
       context = new AudioContext()
-      await context.audioWorklet.addModule('/capture.js')
-      if (trackEnded() || context.state === 'closed') throw Error('マイクの接続が切れました。')
-      const node = new AudioWorkletNode(context, 'capture', { numberOfOutputs: 0 })
-      rate = context.sampleRate
       const activeContext = context
+      await new Promise<void>((resolve, reject) => {
+        let settled = false
+        const cleanup = () => {
+          clearTimeout(timer)
+          track!.removeEventListener('ended', onEnded)
+          activeContext.removeEventListener('statechange', onState)
+        }
+        const fail = (message: string) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          reject(Error(message))
+        }
+        const onEnded = () => fail('マイクの接続が切れました。')
+        const onState = () => { if (activeContext.state === 'closed') fail('マイクの音声処理が終了しました。') }
+        const timer = setTimeout(() => fail('マイクの準備が時間内に終わりませんでした。'), firstFrameMs)
+        track!.addEventListener('ended', onEnded, { once: true })
+        activeContext.addEventListener('statechange', onState)
+        if (trackEnded()) return fail('マイクの接続が切れました。')
+        if (activeContext.state === 'closed') return fail('マイクの音声処理が終了しました。')
+        activeContext.audioWorklet.addModule('/capture.js').then(() => {
+          if (settled) return
+          settled = true
+          cleanup()
+          resolve()
+        }, error => {
+          if (settled) return
+          settled = true
+          cleanup()
+          reject(error)
+        })
+      })
+      if (trackEnded() || activeContext.state === 'closed') throw Error('マイクの接続が切れました。')
+      const node = new AudioWorkletNode(activeContext, 'capture', { numberOfOutputs: 0 })
+      rate = activeContext.sampleRate
       await new Promise<void>((resolve, reject) => {
         let settled = false
         const cleanup = () => {

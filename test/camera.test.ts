@@ -417,3 +417,183 @@ test('映像停止で追跡中誤表示を解消し、背面タブ間引きと�
   assert.equal(status.textContent, '顔を追跡しています。')
   ;(stop.dispatch as (name: string) => void)('click')
 })
+
+test('2画面で同一項目をほぼ同時変更しても応答と通知の順序に関わらずサーバー最終値へ収束し別項目も保持する', async () => {
+  const uiA = makeFaceHost()
+  const uiB = makeFaceHost()
+
+  // Simulated server with monotonic version and controllable HTTP/WS delivery order.
+  let serverState: { sensitivity: number, inverted: Record<string, boolean>, version: number } = {
+    sensitivity: 1, inverted: {}, version: 0
+  }
+  const tabs: ReturnType<typeof mountCamera>[] = []
+  let holdAResponse: ((res: unknown) => void) | undefined
+  let holdNextA = false
+
+  const makeAsk = (tab: 'A' | 'B') => async (_path: string, body: BodyInit) => {
+    const patch = JSON.parse(String(body)) as { sensitivity?: number, inverted?: Record<string, boolean> }
+    if (patch.sensitivity !== undefined) serverState.sensitivity = patch.sensitivity
+    if (patch.inverted) serverState.inverted = { ...serverState.inverted, ...patch.inverted }
+    if (patch.sensitivity !== undefined || patch.inverted !== undefined) serverState.version++
+    const snap = { sensitivity: serverState.sensitivity, inverted: { ...serverState.inverted }, version: serverState.version }
+    const response = { ok: true, json: async () => snap }
+    if (tab === 'A' && holdNextA) {
+      holdNextA = false
+      // Broadcast happens as server commits, while Tab A's HTTP response is delayed behind Tab B's update!
+      for (const t of tabs) t.applyTuning(snap)
+      return await new Promise(resolve => { holdAResponse = () => resolve(response) })
+    }
+    for (const t of tabs) t.applyTuning(snap)
+    return response
+  }
+
+  const tabA = mountCamera(uiA.host, makeAsk('A'), () => {})
+  const tabB = mountCamera(uiB.host, makeAsk('B'), () => {})
+  tabs.push(tabA, tabB)
+
+  // Case 1: Tab A edits sensitivity=1.4 (v1, HTTP response delayed), Tab B edits sensitivity=2.2 (v2, completes & broadcasts WS v2)
+  // BEFORE Tab A's v1 HTTP response arrives -> both MUST converge to server final value 2.2!
+  holdNextA = true
+  uiA.sensitivity.value = '1.4'
+  ;(uiA.sensitivity.dispatch as (name: string) => void)('input')
+  await new Promise(r => setTimeout(r, 10))
+
+  uiB.sensitivity.value = '2.2'
+  ;(uiB.sensitivity.dispatch as (name: string) => void)('input')
+  await new Promise(r => setTimeout(r, 15))
+  assert.equal(serverState.sensitivity, 2.2)
+  assert.equal(uiB.sensitivity.value, '2.2')
+
+  // Now release Tab A's delayed HTTP response (v1: 1.4): Tab A MUST NOT stay at 1.4!
+  holdAResponse!({})
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(uiA.sensitivity.value, '2.2', `Tab A must converge to server final value 2.2, got ${uiA.sensitivity.value}`)
+  assert.equal(uiA.sensitivityValue.textContent, '2.2')
+  assert.equal(uiB.sensitivity.value, '2.2')
+
+  // Case 2: Stale lower-version notification arriving out of order after newer state must NOT revert UI.
+  tabA.applyTuning({ sensitivity: 1.1, inverted: { mouth: true }, version: 1 })
+  assert.equal(uiA.sensitivity.value, '2.2', 'stale lower version must not overwrite newer UI value')
+  assert.equal(uiA.boxes.get('mouth')!.checked, false)
+
+  // Case 3: Concurrent edits to DIFFERENT fields (Tab A edits sensitivity=1.9, Tab B edits inverted.yaw=true) preserve both!
+  holdNextA = true
+  uiA.sensitivity.value = '1.9'
+  ;(uiA.sensitivity.dispatch as (name: string) => void)('input')
+  await new Promise(r => setTimeout(r, 10))
+  uiB.boxes.get('yaw')!.checked = true
+  ;(uiB.boxes.get('yaw')!.dispatch as (name: string) => void)('change')
+  await new Promise(r => setTimeout(r, 15))
+  holdAResponse!({})
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(uiA.sensitivity.value, '1.9')
+  assert.equal(uiB.sensitivity.value, '1.9')
+  assert.equal(uiA.boxes.get('yaw')!.checked, true, 'Tab A must preserve Tab B yaw inversion')
+  assert.equal(uiB.boxes.get('yaw')!.checked, true)
+})
+
+test('検出器読込が毎回期限超えでも再試行で開始でき、import()固着・読込固着からも復帰し遅延完了を解放する', async t => {
+  const { host, stop, status } = makeFaceHost()
+  const tracks: ReturnType<typeof makeTrack>[] = []
+  setupBrowserEnv(t, {
+    getUserMedia: async () => {
+      const track = makeTrack()
+      tracks.push(track)
+      return { getVideoTracks: () => [track], getTracks: () => [track] }
+    },
+    onVideo: video => {
+      video.currentTime = 1
+      video.play = async () => {}
+    }
+  })
+
+  // Case 1: Slow detector load taking 90ms EVERY time with startupMs=50ms -> Attempt 1 times out (bounded!), Attempt 2 reuses in-flight load and succeeds!
+  let slowLoadCalls = 0
+  let slowDetects = 0
+  const slowFace = mountCamera(host, async () => ({ ok: true, json: async () => ({ sensitivity: 1, inverted: {} }) }), () => {}, {
+    startupMs: 50,
+    load: async () => {
+      slowLoadCalls++
+      await new Promise(r => setTimeout(r, 90))
+      return { detectForVideo() { slowDetects++; return faceDetection() }, close() {} } as unknown as FaceLandmarker
+    }
+  })
+  await assert.rejects(() => slowFace.camera())
+  assert.equal(tracks[0]!.stopped, 1, 'timed out attempt 1 must stop stream')
+  assert.equal(stop.hidden, true)
+  // Retry while load1 is still progressing -> must finish at ~90ms without restarting from 0s!
+  await slowFace.camera()
+  await new Promise(r => setTimeout(r, 30))
+  assert.equal(slowLoadCalls, 1, 'retry must reuse progressing slow load instead of restarting every time')
+  assert(slowDetects > 0)
+  ;(stop.dispatch as (name: string) => void)('click')
+
+  // Case 2: Hung import() recovery via cache-busted specifier on retry, and abandoned import() never instantiates WASM!
+  const savedFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = savedFetch })
+  globalThis.fetch = (async () => ({ ok: true })) as unknown as typeof fetch
+
+  const importedUrls: string[] = []
+  let resolveHungImport!: (mod: typeof import('@mediapipe/tasks-vision')) => void
+  let abandonedCreates = 0
+  let activeDetects = 0
+  const importFace = mountCamera(host, async () => ({ ok: true, json: async () => ({ sensitivity: 1, inverted: {} }) }), () => {}, {
+    startupMs: 50,
+    importBundle: async (url: string) => {
+      importedUrls.push(url)
+      if (importedUrls.length === 1) {
+        return new Promise(resolve => { resolveHungImport = resolve })
+      }
+      return {
+        FilesetResolver: { forVisionTasks: async () => ({}) },
+        FaceLandmarker: {
+          createFromOptions: async () => ({ detectForVideo() { activeDetects++; return faceDetection() }, close() {} })
+        }
+      } as unknown as typeof import('@mediapipe/tasks-vision')
+    }
+  })
+
+  await assert.rejects(() => importFace.camera())
+  assert.equal(importedUrls[0], '/mediapipe/vision_bundle.mjs')
+
+  // Retry immediately after import() timeout -> must use distinct retry URL and succeed!
+  await importFace.camera()
+  await new Promise(r => setTimeout(r, 30))
+  assert.equal(importedUrls.length, 2)
+  assert.notEqual(importedUrls[1], importedUrls[0], 'retry after hung import() must use a fresh module URL')
+  assert.match(importedUrls[1]!, /^\/mediapipe\/vision_bundle\.mjs\?try=\d+$/)
+  assert(activeDetects > 0)
+  assert.equal(status.textContent, '顔を追跡しています。')
+
+  // Late resolution of the abandoned hung import() must NOT call createFromOptions or resurrect attempt 1!
+  resolveHungImport({
+    FilesetResolver: { forVisionTasks: async () => ({}) },
+    FaceLandmarker: {
+      createFromOptions: async () => { abandonedCreates++; return { detectForVideo: () => faceDetection(), close() {} } }
+    }
+  } as unknown as typeof import('@mediapipe/tasks-vision'))
+  await new Promise(r => setTimeout(r, 30))
+  assert.equal(abandonedCreates, 0, 'abandoned hung import() must not allocate WASM on late resolution')
+  ;(stop.dispatch as (name: string) => void)('click')
+
+  // Case 3: Truly hung init load (never resolves) -> abandoned after reuse timeout, next retry starts fresh & late detector is closed!
+  let hungInitResolve!: (d: FaceLandmarker) => void
+  let hungInitClosed = 0
+  let hungInitCalls = 0
+  const hungInitFace = mountCamera(host, async () => ({ ok: true, json: async () => ({ sensitivity: 1, inverted: {} }) }), () => {}, {
+    startupMs: 40,
+    load: async () => {
+      hungInitCalls++
+      if (hungInitCalls === 1) return new Promise<FaceLandmarker>(r => { hungInitResolve = r })
+      return { detectForVideo: () => faceDetection(), close() {} } as unknown as FaceLandmarker
+    }
+  })
+  await assert.rejects(() => hungInitFace.camera())
+  await assert.rejects(() => hungInitFace.camera())
+  await hungInitFace.camera()
+  assert.equal(hungInitCalls, 2)
+  hungInitResolve({ detectForVideo: () => faceDetection(), close() { hungInitClosed++ } } as unknown as FaceLandmarker)
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(hungInitClosed, 1, 'abandoned hung init detector must be closed when it resolves late')
+  ;(stop.dispatch as (name: string) => void)('click')
+})

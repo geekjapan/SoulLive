@@ -53,8 +53,9 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
   const tracker = createTracker()
   let neutral: Channels = {}
   let tuning: FaceTuning = { sensitivity: defaultTuning.sensitivity, inverted: {} }
+  let tuningVersion = 0
   const tuningSeq = new Map<string, number>()
-  const currentTuning = (): FaceTuning => ({ sensitivity: tuning.sensitivity, inverted: { ...tuning.inverted } })
+  const currentTuning = () => ({ sensitivity: tuning.sensitivity, inverted: { ...tuning.inverted }, version: tuningVersion })
   live.controlEvent('tuning', currentTuning())
   let boundModel: string | undefined
   let rebind = false
@@ -253,6 +254,7 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
       sensitivity: parsed.sensitivity ?? tuning.sensitivity,
       inverted: parsed.inverted ? { ...tuning.inverted, ...parsed.inverted } : tuning.inverted
     }
+    tuningVersion++
     rebind = true
     const next = currentTuning()
     live.controlEvent('tuning', next)

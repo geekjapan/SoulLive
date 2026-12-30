@@ -606,7 +606,9 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
           res.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end(bytes)
           return
         }
-        const file = routes.get(url)
+        const routeKey = control && /^\/mediapipe\/vision_bundle\.mjs\?try=[1-9]\d{0,5}$/.test(url)
+          ? '/mediapipe/vision_bundle.mjs' : url
+        const file = routes.get(routeKey)
         if (!file) return fail(404)
         try {
           const data = await readFile(file)
