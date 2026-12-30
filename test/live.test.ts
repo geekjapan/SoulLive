@@ -696,3 +696,77 @@ process.emit('SIGTERM')
   const order = JSON.parse(match[1]!) as string[]
   assert.deepEqual(order, ['joined.close', 'live.silence', 'live.close', 'process.exit'])
 })
+
+test('会話返答の許可済み表情・視線・動作が発話中の姿勢へ同期反映され、終了・停止・次発話で残留しない', async t => {
+  const runtime2 = await mkdtemp(join(tmpdir(), 'soullive-act-'))
+  await mkdir(join(runtime2, 'js'))
+  await writeFile(join(runtime2, 'package.json'), JSON.stringify({ name: 'chibi-runtime', version: '0.6.0' }))
+  await writeFile(join(runtime2, 'js/asr.mjs'), asr)
+  await writeFile(join(runtime2, 'js/llm.mjs'), 'export const load = async () => ({ reply: (_c, m) => m.at(-1).content })')
+  await writeFile(join(runtime2, 'js/tts.mjs'), `
+export const load = async () => ({
+  sampleRate: 24000, frameMs: 1,
+  speak() { return { audio: Float32Array.from({ length: 14400 }, (_, i) => 0.3 * Math.sin(i / 5)), sampleRate: 24000 } }
+})`)
+  const live2 = await start(0, 0)
+  const joined2 = connect(live2, { runtime: runtime2, models: runtime2 })
+  t.after(async () => { joined2.close(); live2.close(); await rm(runtime2, { recursive: true }) })
+  const { origin, hash } = new URL(live2.control)
+  const h = { Origin: origin, 'X-Control-Key': hash.slice(1) }
+  const page = (await (await fetch(origin + '/page', { method: 'POST', headers: h, body: '{}' })).json()).page as string
+  let stops = 0
+  const ask2 = (path: string, body: object | Uint8Array) => fetch(new URL(path, origin), {
+    method: 'POST',
+    headers: { 'X-Control-Page': `${page}.${path === '/stop' ? ++stops : stops}.${live2.snapshot().speech.epoch}`, ...h },
+    body: body instanceof Uint8Array ? body as BodyInit : JSON.stringify(body)
+  })
+  const inx2 = header(1, 16, [
+    { name: 'ParamEyeLOpen', uuid: 2, min: [0, 0], max: [1, 1], defaults: [1, 0], bindings: [{}] },
+    { name: 'ParamEyeROpen', uuid: 3, min: [0, 0], max: [1, 1], defaults: [1, 0], bindings: [{}] },
+    { name: 'ParamAngleX', uuid: 4, min: [-30, 0], max: [30, 1], defaults: [0, 0], bindings: [{}] },
+    { name: 'ParamAngleY', uuid: 5, min: [-30, 0], max: [30, 1], defaults: [0, 0], bindings: [{}] },
+    { name: 'ParamAngleZ', uuid: 6, min: [-30, 0], max: [30, 1], defaults: [0, 0], bindings: [{}] }
+  ])
+  const { modelId: mid2 } = await (await ask2('/model/inx', inx2)).json()
+  assert.equal((await ask2('/model/commit', { modelId: mid2 })).status, 204)
+
+  const packets: SpeechPacket[] = []
+  live2.onSpeech(p => { packets.push(p) })
+  const waitFor = async (pred: () => boolean, ms = 2500) => {
+    for (const end = Date.now() + ms; Date.now() < end;) {
+      if (pred()) return
+      await new Promise(r => setTimeout(r, 10))
+    }
+    assert.fail('timed out waiting for pose: ' + JSON.stringify(live2.snapshot().actor?.pose))
+  }
+
+  // 1. Allowlisted expression + gaze + gesture sync with speech mouth and clear after end.
+  const r1 = await (await ask2('/talk', { text: '[smile][left][tilt]うれしい' })).json()
+  assert.equal(r1.status, 'replied')
+  assert.deepEqual(r1.reply.performance, { expression: 'smile', gaze: 'left', gesture: 'tilt' })
+  await waitFor(() => {
+    const p = live2.snapshot().actor!.pose
+    return p.mouth?.source === 'speech' && p.yaw?.source === 'ai' && p.yaw.value < -5 && p.leftEye?.source === 'ai' && p.roll?.source === 'ai'
+  })
+  // After utterance ends, pose returns cleanly to empty (zero AI residue).
+  await waitFor(() => packets.some(p => p.kind === 'end') && Object.keys(live2.snapshot().actor!.pose).length === 0)
+
+  // 2. Interrupt via /stop immediately clears AI performance and mouth with zero residue.
+  await ask2('/talk', { text: '[sad][right]ごめんね' })
+  await waitFor(() => {
+    const p = live2.snapshot().actor!.pose
+    return p.mouth?.source === 'speech' && p.yaw?.source === 'ai' && p.yaw.value > 5
+  })
+  assert.equal((await ask2('/stop', {})).status, 204)
+  assert.deepEqual(live2.snapshot().actor!.pose, {}, 'stop must clear AI performance immediately with zero residue')
+  await new Promise(r => setTimeout(r, 80))
+  assert.deepEqual(live2.snapshot().actor!.pose, {})
+
+  // 3. Consecutive utterance replaces previous expression/gaze with no old residue.
+  const pA = ask2('/talk', { text: '[left]左を見るよ' })
+  const pB = ask2('/talk', { text: '[right]次は右だよ' })
+  await Promise.all([pA, pB])
+  await waitFor(() => (live2.snapshot().actor!.pose.yaw?.value ?? 0) < -5)
+  await waitFor(() => (live2.snapshot().actor!.pose.yaw?.value ?? 0) > 5)
+  await waitFor(() => packets.filter(p => p.kind === 'end').length >= 3 && Object.keys(live2.snapshot().actor!.pose).length === 0)
+})

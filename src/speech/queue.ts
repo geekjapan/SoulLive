@@ -1,4 +1,5 @@
 import { acceptsSpeech, type SpeechEvent } from '../contract.js'
+import { permit, rest, type Performance } from '../conversation/performance.js'
 import { at, track, type Clip, type Track } from './clip.js'
 
 export interface Id {
@@ -9,6 +10,7 @@ export interface Id {
 /** What to say. The same text is spoken and captioned. */
 export interface Line extends Id {
   text: string
+  performance?: Performance
 }
 /** `signal` aborts when the line is cancelled or takes too long. What comes later is dropped. */
 export type Synthesize = (text: string, signal: AbortSignal) => Promise<Clip>
@@ -32,6 +34,7 @@ export interface Frame extends Id {
   /** 0 closed, 1 open. */
   mouth: number
   caption: string
+  performance: Performance
 }
 
 export type Refusal = 'session' | 'stale' | 'duplicate' | 'empty' | 'full'
@@ -101,7 +104,7 @@ export class Speech {
   }
 
   /** Returns why the line was refused, or null once it is in the queue. */
-  add({ sessionId, utteranceId, epoch, text }: Line): Refusal | null {
+  add({ sessionId, utteranceId, epoch, text, performance }: Line): Refusal | null {
     if (sessionId !== this.#options.sessionId) return 'session'
     // A line of a newer epoch proves a cancellation that has not arrived yet.
     if (epoch > this.#epoch) this.accept({ kind: 'cancelAll', epoch, atMs: this.#options.now() }, sessionId)
@@ -110,7 +113,7 @@ export class Speech {
     if (!text.trim()) return 'empty'
     if (this.#queue.length >= this.#options.limit) return 'full'
     this.#seen.add(utteranceId)
-    this.#queue.push({ line: { sessionId, utteranceId, epoch, text } })
+    this.#queue.push({ line: { sessionId, utteranceId, epoch, text, performance: permit(performance ?? rest) } })
     void this.#prepare()
     return null
   }
@@ -148,12 +151,12 @@ export class Speech {
     this.#advance()
     const head = this.#queue[0]
     if (!head?.playing) return null
-    const { sessionId, utteranceId, epoch } = head.line
+    const { sessionId, utteranceId, epoch, performance } = head.line
     const { track, times } = head
     const { startAtMs, endAtMs } = times!
     const atMs = Math.min(this.#options.now(), endAtMs)
     const positionMs = atMs - startAtMs
-    return { sessionId, utteranceId, epoch, atMs, positionMs, ...at(track!, positionMs) }
+    return { sessionId, utteranceId, epoch, atMs, positionMs, performance: performance ?? rest, ...at(track!, positionMs) }
   }
 
   // A sink may add or cancel, so the queue is read again after every notice.

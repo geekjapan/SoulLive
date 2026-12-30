@@ -107,7 +107,8 @@ test('一つの時計で発話を順に流し、同じ世代の次の発話も�
   assert.equal(speech.audio('b')?.samples.length, rate)
   const frame = move(550)!
   assert.deepEqual({ ...frame, mouth: 0 },
-    { sessionId: 's1', utteranceId: 'a', epoch: 0, atMs: 550, positionMs: 500, mouth: 0, caption: 'a' })
+    { sessionId: 's1', utteranceId: 'a', epoch: 0, atMs: 550, positionMs: 500, mouth: 0, caption: 'a',
+      performance: { expression: 'neutral', gaze: 'center', gesture: 'none' } })
   assert(frame.mouth > 0.9)
   assert.deepEqual(speech.pending.map(({ state }) => state), ['playing', 'reserved'])
   // The change is timed by the clock, not by the late frame.
@@ -496,4 +497,26 @@ export const load = async () => ({
     Array.from(clip.samples),
     [32767, -32768, 32767, -32768, 32767, -32768, 0, 16384, -16383]
   )
+})
+
+test('Speech は許可済みの表情・視線・動作を声・口・字幕と同じ時計で Frame に載せ、終了・取消・次発話で残留させない', async t => {
+  const { speech, asked, move } = stage(t)
+  const raw = { expression: 'smile', gaze: 'left', gesture: 'nod' } as const
+  const lineWithPerf = { sessionId: 's1', utteranceId: 'p1', epoch: 0, text: 'うれしい', performance: raw }
+  assert.equal(speech.add(lineWithPerf as Parameters<typeof speech.add>[0]), null)
+  assert.equal(speech.add({
+    sessionId: 's1', utteranceId: 'p2', epoch: 0, text: '普通です',
+    performance: { expression: 'evil', gaze: 'sideways', gesture: 'jump' }
+  } as unknown as Parameters<typeof speech.add>[0]), null)
+  move(50)
+  await asked[0]!.answer(second)
+  await asked[1]!.answer(second)
+  const f1 = move(100) as (ReturnType<typeof speech.update> & { performance?: unknown }) | null
+  assert(f1)
+  assert.deepEqual(f1.performance, raw)
+  const f2 = move(1100) as (ReturnType<typeof speech.update> & { performance?: unknown }) | null
+  assert(f2)
+  assert.deepEqual(f2.performance, { expression: 'neutral', gaze: 'center', gesture: 'none' })
+  speech.cancelAll()
+  assert.equal(speech.update(), null)
 })

@@ -2,6 +2,7 @@ import { maxSamples } from './conversation/audio.js'
 import { chibi } from './conversation/chibi.js'
 import { Conversation, type Reply, type Turn } from './conversation/session.js'
 import { steady } from './conversation/steady.js'
+import { createActor } from './performance/act.js'
 import { Refusal, type Live } from './server.js'
 import { chibiVoice, type Voice } from './speech/chibi.js'
 import { onAxis, wav } from './speech/clip.js'
@@ -43,16 +44,22 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
     begin: ({ utteranceId, epoch }, notBeforeMs) =>
       live.begin({ sessionId, epoch, utteranceId, audioId: utteranceId }, notBeforeMs)
   })
+  const actor = createActor()
   const lines = new Map<string, { text: string, settle: (voiced: Voiced) => void }>()
   speech.attach({
     event(event) {
       if (event.kind === 'cancelAll') {
+        actor.reset()
         for (const { settle } of lines.values()) settle('cancelled')
         lines.clear()
       }
       const said = event.kind === 'start' ? { caption: lines.get(event.utteranceId)!.text, audioId: event.utteranceId } : {}
       if (event.kind === 'end') lines.delete(event.utteranceId)
       if (!live.publishSpeech(sessionId, { ...event, ...said })) console.error('発話の順序が合いません。', event)
+      if (event.kind === 'cancelAll') {
+        const model = live.snapshot().actor?.model
+        if (model) live.perform(model.id, { ai: {} })
+      }
     },
     reserved({ utteranceId, epoch }) {
       live.reserve({ sessionId, epoch, utteranceId, audioId: utteranceId })
@@ -76,12 +83,22 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
     if (refused) drop(reply.utteranceId, refused)
   })
 
-  // The mouth follows the voice frame by frame. The epoch and the utterance keep a late frame from another line.
+  let activeModelId: string | undefined
+  // The mouth and AI performance follow the voice frame by frame on the same speech clock.
   const frames = setInterval(() => {
     const frame = speech.update()
     const model = live.snapshot().actor?.model
-    if (!model) return
-    live.perform(model.id, {}, frame ? { ...frame, value: onAxis(model.rig.mouth, frame.mouth) } : undefined)
+    if (!model) {
+      activeModelId = undefined
+      actor.reset()
+      return
+    }
+    if (activeModelId !== model.id) {
+      activeModelId = model.id
+      actor.reset()
+    }
+    const ai = actor.update(now(), model.rig, frame ? { performance: frame.performance, positionMs: frame.positionMs } : undefined)
+    live.perform(model.id, { ai }, frame ? { ...frame, value: onAxis(model.rig.mouth, frame.mouth) } : undefined)
   }, frameMs)
 
   async function hear(input: string | Int16Array, epoch: number): Promise<Turn & { voice?: Voiced }> {
