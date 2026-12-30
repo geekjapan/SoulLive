@@ -26,6 +26,7 @@ let reporting = false
 let loading = false
 let ticking = false
 let waiting = false
+let soonTimer: ReturnType<typeof setTimeout> | undefined
 let yielding = false
 let offline = false
 let notice = ''
@@ -155,10 +156,26 @@ function retry(state: Shown, reason?: string) {
 function tick() {
   if (!latest?.physics || !player || !shown) {
     ticking = false
+    if (waiting && !yielding) {
+      clearTimeout(soonTimer)
+      waiting = false
+      void display()
+    }
     return
   }
   try {
-    if (!yielding) paint(player, shown)
+    if (!yielding) {
+      if (waiting && !loading && hasActor(latest) && shown.actor.model.id === latest.actor.model.id && !isLost(player)) {
+        clearTimeout(soonTimer)
+        waiting = false
+        shown = drawLatest(player)
+        window.dispatchEvent(new CustomEvent('pose', { detail: shown }))
+        message('')
+        settle(shown, 'shown')
+      } else {
+        paint(player, shown)
+      }
+    }
     requestAnimationFrame(tick)
   } catch (error) {
     ticking = false
@@ -227,17 +244,23 @@ async function display() {
 
 /**
  * States can arrive faster than a page draws. Drawing each one would leave a queue that keeps clicks and loads waiting,
- * so whatever has arrived by the next turn is drawn once. A timer also runs in a covered window, unlike a frame.
+ * so whatever has arrived by the next turn is drawn once. When the same model is already on screen, pose updates wait for
+ * the next animation frame (with a short timer fallback for covered windows) so 60 Hz speech frames do not saturate a
+ * slower display and delay stop or caption events.
  */
 function soon() {
   if (waiting) return
   waiting = true
-  setTimeout(() => {
-    // speechFirst goes on with it, or already has.
+  const go = () => {
+    // speechFirst or tick goes on with it, or already has.
     if (yielding || !waiting) return
+    clearTimeout(soonTimer)
     waiting = false
     void display()
-  })
+  }
+  const sameModel = !!player && !!shown && hasActor(latest) && shown.actor.model.id === latest.actor.model.id && !isLost(player)
+  soonTimer = setTimeout(go, sameModel ? 50 : 0)
+  if (sameModel && !ticking) requestAnimationFrame(() => { if (!yielding && waiting) go() })
 }
 
 /**
@@ -252,6 +275,7 @@ function speechFirst() {
     yielding = false
     clearTimeout(limit)
     if (!waiting) return
+    clearTimeout(soonTimer)
     waiting = false
     void display()
   }
