@@ -4,6 +4,8 @@ import type { VoiceState } from '../contract.js'
 export const leaseMs = 3000
 /** More than a page's sound can outlast its deadline while its process runs. */
 export const guardMs = 500
+/** How long the way from the page to its listener takes to open. See voice.ts. */
+export const settleMs = 1500
 
 /** Whether the page could sound: blocked by its browser's autoplay rule, or not on air. */
 export type Ability = 'ready' | 'blocked' | 'hidden'

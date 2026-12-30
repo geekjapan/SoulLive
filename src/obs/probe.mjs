@@ -32,7 +32,7 @@ export function tone(ms, frequency = 440, rate = 48000) {
  */
 export function observe() {
   const wall = () => performance.timeOrigin + performance.now()
-  const probe = window.probe = { sounds: [], begins: {}, captions: [], mouths: [], snapshots: 0, lost: 0, state: () => 'none' }
+  const probe = window.probe = { sounds: [], traces: [], begins: {}, captions: [], mouths: [], snapshots: 0, lost: 0, state: () => 'none' }
   window.addEventListener('snapshot', () => { probe.snapshots++ })
   // The control page also learns which output has the voice.
   window.addEventListener('outputs', ({ detail }) => { probe.voice = detail.voice })
@@ -57,9 +57,9 @@ export function observe() {
         node = new AudioWorkletNode(this, 'tap')
         // Holds up everything on the audio thread, as a busy computer does.
         probe.stall = ms => node.port.postMessage(ms)
-        node.port.onmessage = ({ data: [first, last, peak] }) => {
+        node.port.onmessage = ({ data: [first, last, voice] }) => {
           const base = wall() + (latency() - this.currentTime) * 1000
-          probe.sounds.push([base + first * 1000, base + last * 1000, peak])
+          for (const list of voice ? [probe.sounds, probe.traces] : [probe.traces]) list.push([base + first * 1000, base + last * 1000])
         }
         probe.tapped = true
       })
@@ -75,21 +75,17 @@ export function observe() {
     requestAnimationFrame(frame)
   })
 }
-/** Listens to what reaches the destination. Each block keeps its peak and its first and last sound in context time. */
+/** Listens to what reaches the destination: where each block begins and ends to sound, and whether that is a voice. */
 const tap = `registerProcessor('tap', class extends AudioWorkletProcessor {
   constructor() {
     super()
     this.port.onmessage = ({ data }) => { for (const until = Date.now() + data; Date.now() < until;); }
   }
   process([[samples = []]]) {
-    let first = -1, last = -1, peak = 0
-    samples.forEach((x, i) => {
-      if (Math.abs(x) < 1e-4) return
-      if (first < 0) first = i
-      last = i
-      peak = Math.max(peak, Math.abs(x))
-    })
-    if (peak) this.port.postMessage([currentTime + first / sampleRate, currentTime + (last + 1) / sampleRate, peak])
+    // A voice is far louder than the carrier. See voice.ts.
+    const voice = samples.some(x => Math.abs(x) > 2e-3), sounds = x => Math.abs(x) > (voice ? 2e-3 : 5e-5)
+    const first = samples.findIndex(sounds)
+    if (first >= 0) this.port.postMessage([currentTime + first / sampleRate, currentTime + (samples.findLastIndex(sounds) + 1) / sampleRate, voice])
     return true
   }
 })`
@@ -164,8 +160,12 @@ export async function record(source, channels, file) {
   }
 }
 
-/** The runs of sound in one channel of a 16-bit WAV, in ms from its start. A pause of 5 ms or another tone ends a run. */
-export function runs(wav, channel, channels, frequencies) {
+/**
+ * The runs of sound in one channel of a 16-bit WAV, in ms from its start. What stays below level for pauseMs ends a run.
+ * With these values only a voice counts. Those of `traces` also find the carrier that a page sends besides. See voice.ts.
+ */
+export const traces = { level: 3, pauseMs: 20 }
+export function runs(wav, channel, channels, frequencies, { level, pauseMs } = { level: 64, pauseMs: 5 }) {
   const at = wav.indexOf('data') + 8
   const count = Math.floor((wav.length - at) / 2 / channels)
   const sample = i => wav.readInt16LE(at + (i * channels + channel) * 2)
@@ -173,8 +173,8 @@ export function runs(wav, channel, channels, frequencies) {
   let first = -1, last = -1
   const close = () => { if (first >= 0) found.push([first, last]) }
   for (let i = 0; i < count; i++) {
-    if (Math.abs(sample(i)) < 4) continue
-    if (first < 0 || i - last > rate * 0.005) {
+    if (Math.abs(sample(i)) < level) continue
+    if (first < 0 || i - last > rate * pauseMs / 1000) {
       close()
       first = i
     }
@@ -198,4 +198,16 @@ export function runs(wav, channel, channels, frequencies) {
     for (let i = from; i <= to; i++) peak = Math.max(peak, Math.abs(sample(i)))
     return { from: from * 1000 / rate, to: (to + 1) * 1000 / rate, tone: best, peak }
   })
+}
+
+/** The highest sample of one channel outside those runs. Around each of them 10 ms do not count. */
+export function loudestBetween(wav, channel, channels, found) {
+  const at = wav.indexOf('data') + 8
+  const count = Math.floor((wav.length - at) / 2 / channels), around = rate / 100
+  let peak = 0, i = 0
+  for (const { from, to } of [...found, { from: Infinity }]) {
+    for (; i < Math.min(count, from * rate / 1000 - around); i++) peak = Math.max(peak, Math.abs(wav.readInt16LE(at + (i * channels + channel) * 2)))
+    i = Math.max(i, Math.round(to * rate / 1000 + around))
+  }
+  return peak
 }

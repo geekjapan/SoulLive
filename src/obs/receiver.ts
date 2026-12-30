@@ -29,9 +29,11 @@ export interface Voice<Sound> {
   decode(data: ArrayBuffer): Promise<Sound>
   /**
    * Plays all of the sound as soon as the device can, but not before earliestMs, on the clock of `now`. Returns nothing
-   * while the page may not sound.
+   * while the page may not sound, or the way to the listener is not open yet.
    */
   play(sound: Sound, earliestMs: number): Playing | undefined
+  /** Ends whatever is heard, not only what `play` returned. */
+  quiet(): void
 }
 
 export type Began = Id & ({ atMs: number } | { missed: Missed })
@@ -53,7 +55,7 @@ interface Utterance extends Id {
   timers: NodeJS.Timeout[]
   offsetMs: number
 }
-/** The permission to sound may still be on its way when the page is asked to begin. */
+/** The page may not be able to sound yet when it is asked to begin. */
 const retryMs = 20
 
 /**
@@ -237,7 +239,8 @@ export class Receiver<Sound> {
 
   /** Ends everything that is heard, seen or due. */
   #drop() {
-    for (const utteranceId of [...this.#voices.keys()]) this.#silence(utteranceId)
+    this.#options.voice.quiet()
+    this.#voices.clear()
     this.#clearCaption()
   }
 }

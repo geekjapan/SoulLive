@@ -1,10 +1,16 @@
 import type { Playing, Voice } from './receiver.js'
-import { leaseMs, type Ability } from './turn.js'
+import { settleMs, type Ability } from './turn.js'
 
 /** The service learns the start of a voice this long before it, so that the captions and the mouth can start with it. */
 export const aheadMs = 150
 /** Cutting a wave at once clicks. */
 const fadeMs = 5
+/**
+ * OBS takes the sound of a page up only after it has heard some, and lets go about two seconds after the last. The start
+ * of a voice would be lost each time. So a tone that nobody can hear goes before the first voice and stays until the
+ * page has to be silent. It takes the same way out as a voice, and nothing begins before it has sounded for settleMs.
+ */
+export const carrier = { frequency: 20, amplitude: 10 ** (-66 / 20) }
 /** The audio thread makes its sound in blocks of this many samples. */
 const block = 128
 /** A page that closes waits this long for its audio thread. */
@@ -16,7 +22,7 @@ const shares = globalThis.crossOriginIsolated === true
 const memory = (length: number) => new Int32Array(shares ? new SharedArrayBuffer(length * 4) : new ArrayBuffer(length * 4))
 
 /** state is shared with gate.js. */
-interface Sounding { source: AudioBufferSourceNode, gain: GainNode, gate: AudioWorkletNode, state: Int32Array, stopped: boolean }
+interface Sounding { source: AudioScheduledSourceNode, gain: GainNode, gate: AudioWorkletNode, state: Int32Array, stopped: boolean }
 
 /**
  * The page's only way to the speakers. It is silent without a lease, and the audio thread itself ends each one. Only that
@@ -29,6 +35,9 @@ export class PageVoice implements Voice<AudioBuffer> {
   #clock = memory(1)
   /** Everything that may still be heard: also what was stopped, until its last sound has left the device. */
   #playing = new Set<Sounding>()
+  #carrier: Sounding | undefined
+  /** When the carrier has sounded long enough, on the audio clock. */
+  #settledAt = 0
   /** Until when the page may sound, on its own clock. */
   #untilMs = 0
   #lapse: NodeJS.Timeout | undefined
@@ -57,6 +66,7 @@ export class PageVoice implements Voice<AudioBuffer> {
     for (const one of this.#playing) {
       const silentAt = Atomics.load(one.state, 1)
       if (!silentAt || now < silentAt + blocks) continue
+      one.source.stop()
       one.gate.disconnect()
       this.#playing.delete(one)
     }
@@ -76,7 +86,7 @@ export class PageVoice implements Voice<AudioBuffer> {
     const now = performance.now()
     const lapsed = now >= this.#untilMs
     this.#untilMs = now < untilMs ? untilMs : 0
-    if (!this.#untilMs || lapsed) for (const one of this.#playing) this.#stop(one)
+    if (!this.#untilMs || lapsed) this.quiet()
     if (!this.#untilMs) return
     for (const { gate } of this.#playing) gate.port.postMessage(this.#until())
     this.#lapse = setTimeout(() => this.hold(), this.#untilMs - now)
@@ -105,19 +115,34 @@ export class PageVoice implements Voice<AudioBuffer> {
     }
     const now = performance.now()
     if (now >= this.#untilMs) return
+    if (!this.#carrier || this.#carrier.stopped || Atomics.load(this.#carrier.state, 1)) {
+      this.#carrier = this.#open(new OscillatorNode(context, { frequency: carrier.frequency }), context.currentTime, carrier.amplitude)
+      this.#settledAt = context.currentTime + settleMs / 1000
+    }
+    if (context.currentTime < this.#settledAt) return
     const latencyMs = this.#latencyMs
     const atMs = Math.max(now + latencyMs + aheadMs, earliestMs)
-    const source = new AudioBufferSourceNode(context, { buffer: sound })
-    const gain = new GainNode(context)
+    const one = this.#open(new AudioBufferSourceNode(context, { buffer: sound }), context.currentTime + (atMs - now - latencyMs) / 1000)
+    return { atMs, stop: () => this.#stop(one) }
+  }
+
+  #open(source: AudioScheduledSourceNode, at: number, amplitude = 1): Sounding {
+    const context = this.#context
+    const gain = new GainNode(context, { gain: amplitude })
     const state = memory(2)
     const gate = new AudioWorkletNode(context, 'gate', { processorOptions: { state, until: this.#until() } })
     source.connect(gain).connect(gate).connect(context.destination)
-    source.start(context.currentTime + (atMs - now - latencyMs) / 1000)
+    source.start(at)
     const one = { source, gain, gate, state, stopped: false }
     this.#playing.add(one)
     gate.port.onmessage = ({ data }: MessageEvent<number>) => { Atomics.store(state, 1, data) }
     source.onended = () => this.#cut(one)
-    return { atMs, stop: () => this.#stop(one) }
+    return one
+  }
+
+  /** Ends all sound. The carrier returns with the next voice. */
+  quiet() {
+    for (const one of this.#playing) this.#stop(one)
   }
 
   /** Fades it out. The gate behind it closes when that has ended. */
@@ -132,9 +157,10 @@ export class PageVoice implements Voice<AudioBuffer> {
   }
 
   /** Closes its gate at the next block, also while this script goes on. */
-  #cut({ gate, state }: Sounding) {
-    Atomics.store(state, 0, 1)
-    gate.port.postMessage(null)
+  #cut(one: Sounding) {
+    one.stopped = true
+    Atomics.store(one.state, 0, 1)
+    one.gate.port.postMessage(null)
   }
 
   /**

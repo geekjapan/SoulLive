@@ -10,7 +10,7 @@ import {
 } from './contract.js'
 import { inspectModel } from './model/inspect.js'
 import { somebody, type Memory } from './obs/memory.js'
-import { Turn, type Ability } from './obs/turn.js'
+import { settleMs, Turn, type Ability } from './obs/turn.js'
 
 const shared = new Map([
   ['/view.js', 'dist/src/view.js'],
@@ -39,7 +39,7 @@ const voiceUrl =
 /** What the output with the voice did with an utterance: when it is heard, on the session's clock, or why not. */
 const beganUrl = /^\/began\?client=([0-9a-f-]{36})&session=([0-9a-f-]{36})&utterance=([\w-]{1,64})&(?:at=(\d{1,12}(?:\.\d+)?)|missed=(failed|late))$/
 /** An output has this long to get an utterance ready. The answer may take answerMs more. */
-const beginMs = 3000
+const beginMs = settleMs + 3000
 const answerMs = 500
 /** A record that cannot be read is tried again this often. A failing disk may take its time over it. */
 const rereadMs = 2000

@@ -12,8 +12,9 @@ import { firefox } from 'playwright'
 import { start } from '../../dist/src/server.js'
 import { fileMemory } from '../../dist/src/obs/memory.js'
 import { guardMs, leaseMs } from '../../dist/src/obs/turn.js'
+import { carrier } from '../../dist/src/obs/voice.js'
 import { choose, until } from '../../tools/browser.mjs'
-import { record, runs, speaker, wall, watch } from './probe.mjs'
+import { loudestBetween, record, runs, speaker, traces, wall, watch } from './probe.mjs'
 
 const [model, folder, part] = process.argv.slice(2)
 if (!['switch', 'broken', 'frozen', 'restart', 'ended', 'leave', 'return'].includes(part)) {
@@ -98,7 +99,7 @@ const loudest = 9000
 /** Sound that two pages of one sink let out at once, as the pages tell it. */
 let sharedMs = 0
 async function together(...pair) {
-  const [x, y] = await Promise.all(pair.map(page => page.evaluate(() => probe.sounds)))
+  const [x, y] = await Promise.all(pair.map(page => page.evaluate(() => probe.traces)))
   for (const [from, to] of x) for (const [start, end] of y) sharedMs += Math.max(0, Math.min(to, end) - Math.max(from, start))
   return [x.length, y.length]
 }
@@ -603,7 +604,11 @@ try {
 }
 
 const wav = await readFile(folder + '/outputs.wav')
-const tracks = [0, 1, 2].map(channel => runs(wav, channel, 3, said.map(one => one.frequency)))
+const frequencies = said.map(one => one.frequency)
+const tracks = [0, 1, 2].map(channel => runs(wav, channel, 3, frequencies))
+// Everything that reaches the speakers, so also the carrier. No two outputs may send any of it at once.
+const sent = [0, 1, 2].map(channel => runs(wav, channel, 3, frequencies, traces))
+const sentUntil = (channel, at) => sent[channel].find(run => run.from < at + 1 && run.to > at - 1).to
 // The recording's own time against the wall clock, from the starts that a page saw as well.
 const first = said.map((one, i) => ({ one, run: one.track === null ? undefined : tracks[one.track].find(run => run.tone === i) }))
 const offsets = first.filter(({ one, run }) => run && one.seenAt).map(({ one, run }) => run.from - one.seenAt).sort((a, b) => a - b)
@@ -620,8 +625,11 @@ const heardRuns = tracks.map((track, channel) => track.filter(run => {
   return !one
 }))
 const peak = Math.max(...tracks.flat().map(run => run.peak))
+// Where nobody speaks. The carriers of two pages of one sink would add up.
+const calm = Math.max(...tracks.map((track, channel) => loudestBetween(wav, channel, 3, track)))
+const carrierPeak = carrier.amplitude * 32768 + 1
 let overlapMs = 0
-for (const [i, track] of tracks.entries()) for (const other of tracks.slice(i + 1)) {
+for (const [i, track] of sent.entries()) for (const other of sent.slice(i + 1)) {
   for (const x of track) for (const y of other) overlapMs += Math.max(0, Math.min(x.to, y.to) - Math.max(x.from, y.from))
 }
 const rows = said.map((one, i) => {
@@ -631,10 +639,11 @@ const rows = said.map((one, i) => {
     startMs: heard[0] && heard[0].from - offset - one.at, lengthMs: heard[0] && heard[0].to - heard[0].from, plannedMs: one.ms,
     // Without the cut it would sound for leftMs more, which has to be longer than what is allowed.
     ...one.toldAt && heard[0] && {
-      toldAfterSilenceMs: one.toldAt + offset - Math.max(heard.at(-1).to, ...rests.filter(({ name }) => name === one.name).map(({ to }) => to))
+      toldAfterSilenceMs: one.toldAt + offset - Math.max(...[heard.at(-1), ...rests.filter(({ name }) => name === one.name)]
+        .map(({ to }) => sentUntil(one.track, to)))
     },
     ...one.cutAt && heard[0] && {
-      soundAfterCutMs: heard.at(-1).to - offset - one.cutAt, withinMs: one.withinMs ?? leaseMs + guardMs, leftMs: one.at + one.ms - one.cutAt
+      soundAfterCutMs: heard.at(-1).to - offset - one.cutAt, sentAfterCutMs: sentUntil(one.track, heard.at(-1).to) - offset - one.cutAt, withinMs: one.withinMs ?? leaseMs + guardMs, leftMs: one.at + one.ms - one.cutAt
     }
   }
 })
@@ -645,27 +654,28 @@ for (const [i, row] of rows.entries()) if (row.times) {
   row.silentBeforeMs = at - Math.max(...all.filter(run => run.tone !== i && run.from < at).map(run => run.to))
 }
 const result = {
-  passed: false, time: new Date().toISOString(), leaseMs, guardMs, overlapMs, sharedMs, peak, rests,
+  passed: false, time: new Date().toISOString(), leaseMs, guardMs, overlapMs, sharedMs, peak, calm, rests,
   startSpreadMs: [offsets[0] - offset, offsets.at(-1) - offset], rows, checks
 }
 try {
   if (failure) throw failure
   assert.equal(overlapMs, 0)
   assert.equal(sharedMs, 0)
-  assert(peak <= loudest + 1, `同じ出力先で重なった音がある: ${peak}`)
-  for (const { name, expected, channels, startMs, lengthMs, plannedMs, soundAfterCutMs, withinMs, leftMs, toldAfterSilenceMs } of rows) {
+  assert(peak <= loudest + carrierPeak, `同じ出力先で重なった音がある: ${peak}`)
+  assert(calm > 0 && calm <= carrierPeak, `声がない間の信号: ${calm}`)
+  for (const { name, expected, channels, startMs, lengthMs, plannedMs, soundAfterCutMs, sentAfterCutMs, withinMs, leftMs, toldAfterSilenceMs } of rows) {
     assert.deepEqual(channels, expected === null ? [] : [expected], name)
     if (expected !== null) assert(Math.abs(startMs) < lateMs, `${name}: ${startMs}`)
     if (expected !== null && soundAfterCutMs === undefined) assert(Math.abs(lengthMs - plannedMs) < 15, `${name}: ${lengthMs}`)
     if (soundAfterCutMs !== undefined) {
       if (part === 'leave') assert(toldAfterSilenceMs > 0, `${name}: 無音より前に通知 ${toldAfterSilenceMs}`)
-      assert(soundAfterCutMs > -earlyMs && soundAfterCutMs < withinMs && withinMs < leftMs, `${name}: ${soundAfterCutMs}`)
+      assert(soundAfterCutMs > -earlyMs && sentAfterCutMs < withinMs && withinMs < leftMs, `${name}: ${soundAfterCutMs} ${sentAfterCutMs}`)
     }
   }
   assert.equal(heardRuns.flat().length, rows.filter(({ expected }) => expected !== null).length)
   result.passed = true
 } finally {
   await writeFile(folder + '/result.json', JSON.stringify(result, null, 2) + '\n')
-  console.log(JSON.stringify({ passed: result.passed, overlapMs, sharedMs, peak, rests, startSpreadMs: result.startSpreadMs }))
+  console.log(JSON.stringify({ passed: result.passed, overlapMs, sharedMs, peak, calm, rests, startSpreadMs: result.startSpreadMs }))
   for (const row of rows) console.log(JSON.stringify(row))
 }

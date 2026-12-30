@@ -37,7 +37,8 @@ function setup(t: TestContext) {
         seen.sounding.push(one)
         seen.heard.push(sound)
         return { atMs: one.atMs, stop: () => { seen.sounding = seen.sounding.filter(other => other !== one) } }
-      }
+      },
+      quiet: () => { seen.sounding = [] }
     }
   })
   const flush = () => new Promise(resolve => setImmediate(resolve))
