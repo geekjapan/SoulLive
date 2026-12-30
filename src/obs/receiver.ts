@@ -75,6 +75,8 @@ export class Receiver<Sound> {
   /** What was begun: sounding, or due after the one that sounds. */
   #voices = new Map<string, { playing: Playing, offsetMs: number, end?: NodeJS.Timeout }>()
   #begun = new Set<string>()
+  /** Incremented whenever the page leaves the air so an in-flight load cannot play after returning. */
+  #leaves = 0
 
   constructor(options: Options<Sound>) {
     this.#options = options
@@ -112,8 +114,13 @@ export class Receiver<Sound> {
   show(shown: boolean) {
     if (shown === this.#shown) return
     this.#shown = shown
-    if (!shown) this.#drop()
-    else if (this.#session) this.#session.joinedAtMs = this.#options.now() - this.#session.offsetMs
+    if (!shown) {
+      this.#leaves++
+      this.#drop()
+      for (const [utteranceId, { control }] of this.#reserved) {
+        if (this.#begun.has(utteranceId)) control.abort()
+      }
+    } else if (this.#session) this.#session.joinedAtMs = this.#options.now() - this.#session.offsetMs
   }
 
   /** How many utterances it keeps audio for. */
@@ -134,19 +141,24 @@ export class Receiver<Sound> {
     this.#begun.add(utteranceId)
     const { offsetMs } = session
     const { voice, now, began } = this.#options
+    const leaves = this.#leaves
+    if (!this.#shown) {
+      this.#unload(utteranceId)
+      return void began({ utteranceId, epoch, missed: 'late' })
+    }
     const loading = this.#reserved.get(utteranceId) ?? this.#load(audioId)
     this.#reserved.set(utteranceId, loading)
     let playing: Playing | undefined
     let missed: Missed = 'late'
     try {
       const sound = await loading.sound
-      while (this.#shown && this.#reserved.get(utteranceId) === loading && now() < untilMs + offsetMs) {
+      while (this.#shown && this.#leaves === leaves && this.#reserved.get(utteranceId) === loading && now() < untilMs + offsetMs) {
         playing = voice.play(sound, notBeforeMs + offsetMs)
         if (playing) break
         await new Promise(resolve => setTimeout(resolve, retryMs))
       }
     } catch {
-      missed = 'failed'
+      if (this.#leaves === leaves) missed = 'failed'
     }
     // Cancelled or disconnected meanwhile.
     if (this.#reserved.get(utteranceId) !== loading) return

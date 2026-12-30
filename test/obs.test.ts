@@ -1134,3 +1134,128 @@ test('output.ts は HTTP 5xx で無音通知を再試行し、同セッション
   assert(reconnectAsks.length >= 1, 'same-session snapshot after disconnect must immediately re-send /voice')
   assert(reconnectAsks[0]!.at - tReconnect < 200, `same-session reconnect ask must not wait for 500ms timer (${reconnectAsks[0]!.at - tReconnect}ms)`)
 })
+
+test('Receiver は読込中または待機中の非表示から完了前に再表示されても旧発話を再生しない', async t => {
+  await t.test('音声読込中に非表示→再表示', async t => {
+    const { receiver, seen, sync, begin, flush } = setup(t)
+    sync()
+    begin('old-loading')
+    // Hide while audio is still loading, then show again BEFORE load completes.
+    receiver.show(false)
+    receiver.show(true)
+    seen.loads.get('old-loading')!.done()
+    await flush()
+    assert.deepEqual(seen.heard, [], 'old utterance must not play after hide->show during load')
+    assert.deepEqual(seen.sounding, [])
+    assert.deepEqual(seen.answers.at(-1), { utteranceId: 'old-loading', epoch: 0, missed: 'late' })
+    assert.equal(receiver.kept, 0)
+  })
+  await t.test('再生許可待ち中に非表示→再表示', async t => {
+    const { receiver, seen, sync, begin, pass, flush } = setup(t)
+    sync()
+    seen.permitted = false
+    begin('old-waiting', { untilMs: 2000 })
+    seen.loads.get('old-waiting')!.done()
+    await flush()
+    // Hide and re-show during retryMs backoff, then permit audio.
+    receiver.show(false)
+    receiver.show(true)
+    seen.permitted = true
+    pass(50)
+    await flush()
+    assert.deepEqual(seen.heard, [], 'old utterance must not play after hide->show during retry wait')
+    assert.deepEqual(seen.answers.at(-1), { utteranceId: 'old-waiting', epoch: 0, missed: 'late' })
+    assert.equal(receiver.kept, 0)
+  })
+})
+
+test('openOutput の非終了時非表示は /voice を直列化し並列送信しない', async t => {
+  const { openOutput } = await import('../src/obs/page.js')
+  const saved = {
+    document: globalThis.document,
+    window: globalThis.window,
+    AudioContext: globalThis.AudioContext,
+    AudioWorkletNode: globalThis.AudioWorkletNode,
+    AudioBufferSourceNode: globalThis.AudioBufferSourceNode,
+    OscillatorNode: globalThis.OscillatorNode,
+    GainNode: globalThis.GainNode
+  }
+  t.after(() => Object.assign(globalThis, saved))
+  const win = new EventTarget()
+  const doc = Object.assign(new EventTarget(), {
+    hidden: false,
+    createElement: () => ({ className: '', hidden: true, textContent: '' })
+  })
+  class FakeNode { connect(next: unknown) { return next } disconnect() {} }
+  class FakeSource extends FakeNode { start() {} stop() {} }
+  class FakeGain extends FakeNode {
+    gain = { value: 1, cancelScheduledValues() {}, setValueAtTime() { return this }, linearRampToValueAtTime() { return this } }
+  }
+  class FakeWorklet extends FakeNode { port = { postMessage() {}, onmessage: undefined } }
+  class FakeAudioContext {
+    state = 'running'; sampleRate = 48000; destination = {}; outputLatency = 0.05; baseLatency = 0.01; currentTime = 1
+    audioWorklet = { addModule: async () => {} }
+    resume = async () => {}
+    decodeAudioData = async (d: ArrayBuffer) => d as unknown as AudioBuffer
+  }
+  Object.assign(globalThis, {
+    document: doc, window: win, AudioContext: FakeAudioContext, AudioWorkletNode: FakeWorklet,
+    AudioBufferSourceNode: FakeSource, OscillatorNode: FakeSource, GainNode: FakeGain
+  })
+
+  let inFlight = 0
+  let maxInFlight = 0
+  const asked: { count: number, sound: string, ability: string }[] = []
+  let holdFirst: (() => void) | undefined
+  openOutput({
+    parent: { append() {} } as unknown as HTMLElement,
+    load: async () => new ArrayBuffer(0),
+    ask: async state => {
+      asked.push(state)
+      inFlight++
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      try {
+        if (asked.length === 1) await new Promise<void>(r => { holdFirst = r })
+        return state.ability === 'ready'
+      } finally {
+        inFlight--
+      }
+    },
+    began: async () => true
+  })
+  t.after(() => win.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: false })))
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(inFlight, 1, 'initial askVoice should be in-flight')
+  // Hide while askVoice() is in-flight: must NOT launch a parallel /voice request.
+  doc.hidden = true
+  doc.dispatchEvent(new Event('visibilitychange'))
+  assert.equal(maxInFlight, 1, `leave(false) must serialize /voice requests, saw maxInFlight=${maxInFlight}`)
+  holdFirst!()
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal(maxInFlight, 1)
+  assert.deepEqual(asked.at(-1), { count: 2, sound: 'off', ability: 'hidden' })
+  // After pagehide sets leaving=true, a follow-up visibilitychange (leave(false)) must still send sound=off.
+  win.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: false }))
+  const afterPagehide = asked.length
+  doc.hidden = true
+  doc.dispatchEvent(new Event('visibilitychange'))
+  assert(asked.length > afterPagehide, 'visibilitychange after pagehide must still notify sound=off when silent')
+  assert.deepEqual(asked.at(-1), { count: asked.at(-1)!.count, sound: 'off', ability: 'hidden' })
+})
+
+test('Turn の #counts は非選択・非担当の古い出力を上限内に収め、担当と選択出力の順序保護は維持する', () => {
+  let nowMs = 0
+  const turn = new Turn(() => nowMs)
+  turn.select('holder')
+  assert.equal(turn.ask('holder', 5, false, 'ready'), true)
+  assert.equal(turn.ask('old-idle', 5, false, 'ready'), false)
+  // Simulate 1100 other outputs asking over a long-running session.
+  for (let i = 0; i < 1100; i++) assert.equal(turn.ask(`temp-${i}`, 1, false, 'ready'), false)
+  // Holder must still reject replayed older count <= 5.
+  assert.equal(turn.ask('holder', 4, false, 'ready'), false)
+  assert.equal(turn.ask('holder', 6, false, 'ready'), true)
+  // Release holder and verify old-idle's count was evicted so #counts did not grow without bound.
+  turn.select('old-idle')
+  assert.equal(turn.ask('holder', 7, false, 'ready'), false)
+  assert.equal(turn.ask('old-idle', 1, false, 'ready'), true)
+})

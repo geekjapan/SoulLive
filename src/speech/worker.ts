@@ -1,6 +1,6 @@
 import { parentPort, workerData } from 'node:worker_threads'
 import { pinned } from './chibi.js'
-import type { Clip } from './clip.js'
+import { toPcm16, type Clip } from './clip.js'
 
 const { root, base } = workerData as { root: string, base: string }
 // A failed load ends the worker, which the other side takes as the answer.
@@ -19,7 +19,7 @@ parentPort!.on('message', (text: string) => {
           return frames
         }
       }) as { audio: Float32Array, sampleRate: number }
-      clip = { samples: Int16Array.from(audio, sample => Math.round(sample * 32767)), sampleRate, pieces }
+      clip = { samples: toPcm16(audio), sampleRate, pieces }
     }
   } catch {}
   parentPort!.postMessage(clip)

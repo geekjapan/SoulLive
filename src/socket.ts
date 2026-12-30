@@ -19,6 +19,7 @@ const maxBytes = 1024
  * the page sent. Browsers count these connections apart from the few that they open to one server at a time.
  */
 export function openSocket(req: IncomingMessage, socket: Duplex, head: Buffer, receive: (text: string) => void): Client | undefined {
+  if (!socket.listenerCount('error')) socket.on('error', () => socket.destroy())
   const { 'sec-websocket-key': key, 'sec-websocket-version': version } = req.headers
   if (!key || version !== '13') {
     socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
@@ -28,7 +29,6 @@ export function openSocket(req: IncomingMessage, socket: Duplex, head: Buffer, r
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
   // A stop is small and must not wait for more to send.
   if ('setNoDelay' in socket) (socket as import('node:net').Socket).setNoDelay(true).setTimeout(0)
-  socket.on('error', () => socket.destroy())
 
   function frame(opcode: number, data: Buffer) {
     const { length } = data

@@ -6,6 +6,8 @@ export const leaseMs = 3000
 export const guardMs = 500
 /** How long the way from the page to its listener takes to open. See voice.ts. */
 export const settleMs = 1500
+/** Maximum page count records kept in memory; selected and holder entries are never evicted. */
+const maxCounts = 1024
 
 /** Whether the page could sound: blocked by its browser's autoplay rule, or not on air. */
 export type Ability = 'ready' | 'blocked' | 'hidden'
@@ -73,6 +75,11 @@ export class Turn {
     this.#ability = 'ready'
   }
 
+  /** Drops count history for a page that is no longer tracked, unless it is still selected or holds the voice. */
+  forget(id: string) {
+    if (id !== this.#selected && id !== this.#holder) this.#counts.delete(id)
+  }
+
   /**
    * An output asks for the voice. count increases by one per request of this output. sounding is false only if it is
    * silent and stays so until this is answered. Returns whether it may sound for leaseMs. What could not be written down
@@ -80,7 +87,14 @@ export class Turn {
    */
   ask(id: string, count: number, sounding: boolean, ability: Ability): boolean {
     if (count <= (this.#counts.get(id) ?? 0)) return false
+    this.#counts.delete(id)
     this.#counts.set(id, count)
+    if (this.#counts.size > maxCounts) {
+      for (const known of this.#counts.keys()) {
+        if (this.#counts.size <= maxCounts) break
+        if (known !== this.#selected && known !== this.#holder) this.#counts.delete(known)
+      }
+    }
     const now = this.#now()
     const held = this.#holder === id
     if (id === this.#selected) {

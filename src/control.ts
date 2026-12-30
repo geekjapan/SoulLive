@@ -17,6 +17,8 @@ let page: string | undefined
 let stops = 0
 let epoch = 0
 let numbering: Promise<void> | undefined
+let unnumberedStops = 0
+let waitStop: Promise<unknown> = Promise.resolve()
 const headers = () => ({ 'X-Control-Key': key, ...page && { 'X-Control-Page': `${page}.${stops}.${epoch}` } })
 const input = document.querySelector<HTMLInputElement>('#file')!
 const slider = document.querySelector<HTMLInputElement>('#mouth')!
@@ -59,15 +61,26 @@ async function post(path: string, body: BodyInit, refused = '変更できませ�
 }
 const learn = (known: { epoch: number }) => { epoch = Math.max(epoch, known.epoch) }
 /** A number that did not come is asked for again with the next request. */
-function numbered() {
-  return numbering ??= post('/page', '{}', '送れませんでした。もう一度お試しください。').then(async response => {
-    const issued = await response.json()
-    page = issued.page
-    learn(issued)
-  }).catch(error => {
-    numbering = undefined
+function numbered(): Promise<void> {
+  if (numbering) return numbering
+  const pending = (async () => {
+    for (;;) {
+      const before = unnumberedStops
+      const response = await post('/page', '{}', '送れませんでした。もう一度お試しください。')
+      const issued = await response.json()
+      learn(issued)
+      if (unnumberedStops === before || epoch > issued.epoch) {
+        page = issued.page
+        return
+      }
+      // An unnumbered stop ran while /page was in flight and no newer epoch has arrived yet.
+      await waitStop
+    }
+  })().catch(error => {
+    if (numbering === pending) numbering = undefined
     throw error
   })
+  return numbering = pending
 }
 if (key) numbered().catch(() => {})
 function enable() {
@@ -229,6 +242,10 @@ const operator = mountOperator(document.querySelector<HTMLElement>('#operator')!
   stop() {
     if (page) stops++
     const stopped = halt()
+    if (!page) {
+      unnumberedStops++
+      waitStop = waitStop.then(() => stopped.catch(() => {}))
+    }
     talk.stop(stopped.then(outcome => outcome === 'ok', () => false))
     return stopped
   },

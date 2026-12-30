@@ -986,21 +986,33 @@ test('発話準備の応答は時刻範囲・別画面・重複・取消・担�
   const began = (clientId: string, utteranceId: string, tail: string, headers?: Record<string, string>, session = live.sessionId) =>
     fetch(`${live.output}began?client=${clientId}&session=${session}&utterance=${utteranceId}&${tail}`, headers ? { headers } : undefined)
 
-  // 1. Out-of-range atMs (too large & too small), wrong client, wrong session, cross-site, then valid atMs & duplicate.
+  // 1. Wrong client, wrong session, cross-site do NOT settle pending begin; out-of-range atMs from the same holder returns 400 and settles immediately as late.
   const futureNotBefore = live.now() + 2000
   const p1 = live.begin(reserve('u1'), futureNotBefore)
   assert.equal((await began(second.id, 'u1', `at=${futureNotBefore + 100}`)).status, 409)
   assert.equal((await began(first.id, 'u1', `at=${futureNotBefore + 100}`, undefined, randomUUID())).status, 409)
   assert.equal((await began(first.id, 'u1', `at=${futureNotBefore + 100}`, { 'Sec-Fetch-Site': 'cross-site' })).status, 403)
+  const badHighAt = live.now()
   assert.equal((await began(first.id, 'u1', `at=${futureNotBefore + 100000}`)).status, 400)
-  assert.equal((await began(first.id, 'u1', 'at=0')).status, 400)
-  // Re-selecting the same output does not abort the pending begin.
+  assert.equal(await p1, undefined)
+  assert(live.now() - badHighAt < 500, 'out-of-range /began 400 from holder must settle immediately as late')
+  assert.equal((await voice(({ missed }) => missed === 'late')).missed, 'late')
+  assert.equal((await began(first.id, 'u1', `at=${Math.round(futureNotBefore + 200)}`)).status, 409)
+
+  // Out-of-range too-small atMs from the same holder also settles immediately as late.
+  const p1Low = live.begin(reserve('u1b'), futureNotBefore)
+  const badLowAt = live.now()
+  assert.equal((await began(first.id, 'u1b', 'at=0')).status, 400)
+  assert.equal(await p1Low, undefined)
+  assert(live.now() - badLowAt < 500, 'too-small /began 400 from holder must settle immediately as late')
+
+  // Re-selecting the same output does not abort a valid pending begin, and duplicate after settlement is refused.
+  const p1Ok = live.begin(reserve('u1c'), futureNotBefore)
   assert.equal(await post('/voice', { output: 1 }), 204)
   const goodAt = Math.round(futureNotBefore + 200)
-  assert.equal((await began(first.id, 'u1', `at=${goodAt}`)).status, 204)
-  assert.equal(await p1, goodAt)
-  // Duplicate answer after settlement is refused.
-  assert.equal((await began(first.id, 'u1', `at=${goodAt}`)).status, 409)
+  assert.equal((await began(first.id, 'u1c', `at=${goodAt}`)).status, 204)
+  assert.equal(await p1Ok, goodAt)
+  assert.equal((await began(first.id, 'u1c', `at=${goodAt}`)).status, 409)
 
   // 2. Switching output while begin is pending settles immediately and reports switched reason, cleared on next success.
   const p2 = live.begin(reserve('u2'))
@@ -1179,4 +1191,103 @@ test('WebSocket は 125 バイト超の制御フレーム、1 バイト Close、
   s3.emit('data', clientFrame(1, Buffer.from('{"stop":99}')))
   assert.deepEqual(got, [])
   assert.equal(c3.write('event: stopped\ndata: {}\n\n'), false)
+})
+
+test('WebSocket 拒否経路(400/403)でソケット error が起きても未処理例外で落ちない', async t => {
+  const { EventEmitter } = await import('node:events')
+  const { Socket, createConnection } = await import('node:net')
+  const { openSocket } = await import('../src/socket.js')
+
+  // 1. openSocket 400 path: socket emits error during end().
+  class ResetOnEndSocket extends EventEmitter {
+    destroyed = false
+    end() {
+      this.emit('error', Object.assign(Error('ECONNRESET'), { code: 'ECONNRESET' }))
+    }
+    destroy() { this.destroyed = true }
+  }
+  const badReq = { headers: { 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '8' } } as unknown as import('node:http').IncomingMessage
+  const s400 = new ResetOnEndSocket()
+  assert.equal(openSocket(badReq, s400 as unknown as import('node:stream').Duplex, Buffer.alloc(0), () => {}), undefined)
+  assert.equal(s400.destroyed, true)
+
+  // 2. server.ts 403 upgrade rejection path: socket must have an error handler before socket.end(403).
+  const { live, origin } = await open(t)
+  const ctrl = new URL(origin)
+  const origEnd = Socket.prototype.end
+  let saw403 = false
+  let listenersAt403 = -1
+  let handledSocketError = false
+  Socket.prototype.end = function (this: import('node:net').Socket, chunk?: unknown, ...rest: unknown[]) {
+    if (typeof chunk === 'string' && chunk.startsWith('HTTP/1.1 403')) {
+      saw403 = true
+      listenersAt403 = this.listenerCount('error')
+      if (listenersAt403 > 0) {
+        this.emit('error', Object.assign(Error('ECONNRESET'), { code: 'ECONNRESET' }))
+        handledSocketError = true
+      }
+    }
+    return (origEnd as (...args: unknown[]) => unknown).call(this, chunk, ...rest) as import('node:net').Socket
+  } as typeof Socket.prototype.end
+  t.after(() => { Socket.prototype.end = origEnd })
+
+  const sock = createConnection(Number(ctrl.port), '127.0.0.1')
+  t.after(() => sock.destroy())
+  await new Promise(r => sock.once('connect', r))
+  sock.write(`GET /events HTTP/1.1\r\nHost: ${ctrl.host}\r\nOrigin: http://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`)
+  await new Promise(r => sock.once('close', r))
+  assert.equal(saw403, true)
+  assert(listenersAt403 > 0, `server 403 upgrade rejection must register socket error handler before end(), got ${listenersAt403}`)
+  assert.equal(handledSocketError, true)
+})
+
+test('出力画面の長期再接続でも server の pages 管理は上限内に収まり担当出力を失わない', async t => {
+  const { live, origin, post, listen } = await open(t)
+  const holder = await rawPage(t, live)
+  assert.equal(await post('/voice', { output: 1 }), 204)
+  assert.deepEqual(await holder.ask(), { granted: true })
+
+  // Create and immediately disconnect an early non-holder output (#2), then 1030 more outputs.
+  const evicted = await rawPage(t, live)
+  evicted.socket.destroy()
+  await evicted.closed
+
+  const outUrl = new URL(live.output)
+  const { request: httpRequest } = await import('node:http')
+  const openAndClose = () => new Promise<string>((resolve, reject) => {
+    const req = httpRequest({ host: '127.0.0.1', port: Number(outUrl.port), path: '/events', agent: false }, res => {
+      let buf = ''
+      res.on('data', chunk => {
+        buf += chunk.toString()
+        const m = buf.match(/event: client\nid: ([0-9a-f-]{36})\.\d+/)
+        if (m) {
+          req.destroy()
+          resolve(m[1]!)
+        }
+      })
+    })
+    req.on('error', err => {
+      if ((err as NodeJS.ErrnoException).code !== 'ECONNRESET') reject(err)
+    })
+    req.end()
+  })
+  let newestId = ''
+  for (let i = 0; i < 1030; i += 20) {
+    const batch = await Promise.all(Array.from({ length: Math.min(20, 1030 - i) }, openAndClose))
+    newestId = batch.at(-1)!
+  }
+  await new Promise(resolve => setTimeout(resolve, 30))
+
+  // Early disconnected non-holder (#2) must have been evicted from pages.
+  const evictedRes = await fetch(`${live.output}voice?client=${evicted.id}&session=${live.sessionId}&count=1&sound=off&state=hidden`)
+  assert.equal(evictedRes.status, 404, 'old disconnected non-holder output must be evicted to bound pages Map')
+  // Holder (#1) and newest output must still be known, and reconnecting #1 preserves opening order.
+  assert.deepEqual(await holder.ask(), { granted: true })
+  const newestRes = await fetch(`${live.output}voice?client=${newestId}&session=${live.sessionId}&count=1&sound=off&state=hidden`)
+  assert.equal(newestRes.status, 200)
+  const reconnected = await listen(live.output + 'events', `${holder.id}.1`)
+  assert.equal((await reconnected.until<{ number: number }>('client')).number, 1)
+  const ctrl = await listen(origin + '/events')
+  const status = await ctrl.until<{ pages: { number: number }[] }>('outputs')
+  assert.equal(status.pages[0]?.number, 1, 'reconnected output #1 must stay first in opening order')
 })

@@ -47,6 +47,8 @@ const answerMs = 500
 const maxLeadMs = 2000
 /** A record that cannot be read is tried again this often. A failing disk may take its time over it. */
 const rereadMs = 2000
+/** Maximum disconnected output pages retained in memory; connected, selected, and holder pages are never evicted. */
+const maxOutputPages = 1024
 /** What the operator reads in a list of outputs. */
 function browserName(agent = '') {
   return agent.match(/\b(OBS|Firefox|Edg|Chrome|Safari)\//)?.[1]?.replace('Edg', 'Edge') ?? 'ブラウザー'
@@ -165,6 +167,16 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
   }
   const snapshot = (): Snapshot => ({ ...state, sentAtMs: now() })
   const connectedOutputs = () => [...clients.values()].filter(client => !client.control)
+  function prunePages() {
+    if (pages.size <= maxOutputPages) return
+    const online = new Set(connectedOutputs().map(output => output.id))
+    for (const id of pages.keys()) {
+      if (pages.size <= maxOutputPages) break
+      if (online.has(id) || id === turn.selected || id === turn.holder) continue
+      pages.delete(id)
+      turn.forget(id)
+    }
+  }
   function outputStatus(): OutputStatus {
     const outputs = connectedOutputs()
     const id = state.actor?.model.id
@@ -503,7 +515,10 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
             asked!.settle({ missed: missed as Missed })
           } else {
             const at = Number(atMs)
-            if (!Number.isFinite(at) || at < asked!.minAtMs || at > asked!.maxAtMs) return fail(400)
+            if (!Number.isFinite(at) || at < asked!.minAtMs || at > asked!.maxAtMs) {
+              asked!.settle({ missed: 'late' })
+              return fail(400)
+            }
             asked!.settle({ atMs: at })
           }
           res.writeHead(204).end()
@@ -551,6 +566,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
           if (!control) {
             const number = known ? claimed : lastNumber + 1
             pages.set(id, { number, name: browserName(req.headers['user-agent']) })
+            prunePages()
             if (number > lastNumber) {
               lastNumber = number
               // Without this only the number of a later page could repeat, after a restart.
@@ -607,6 +623,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
     })
     // The control page subscribes like this and stops through it. What it says passes the same checks as a request.
     if (control) server.on('upgrade', (req, socket, head) => {
+      socket.on('error', () => socket.destroy())
       const { host: asked, origin, upgrade } = req.headers
       if (req.url !== '/events' || asked !== host || origin !== 'http://' + host || upgrade?.toLowerCase() !== 'websocket') {
         socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')

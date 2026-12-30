@@ -7,6 +7,8 @@ export type Ask = (path: string, body: BodyInit, signal: AbortSignal) => Promise
 
 const kept = 20
 const confirmMs = 1000
+/** Maximum time to wait for the first audio block once the worklet is attached. */
+const firstFrameMs = 5000
 const lost = {
   empty: '聞き取れる言葉がありませんでした。',
   'too-long': '20 秒以内に区切って話してください。',
@@ -156,13 +158,44 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
   async function microphone() {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
     const context = new AudioContext()
+    const track = stream.getAudioTracks()[0]
+    const trackEnded = () => !track || track.readyState === 'ended'
     try {
+      if (trackEnded()) throw Error('マイクの接続が切れました。')
       await context.audioWorklet.addModule('/capture.js')
+      if (trackEnded() || context.state === 'closed') throw Error('マイクの接続が切れました。')
       const node = new AudioWorkletNode(context, 'capture', { numberOfOutputs: 0 })
       rate = context.sampleRate
-      await new Promise<void>(resolve => {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false
+        const cleanup = () => {
+          clearTimeout(timer)
+          track!.removeEventListener('ended', onEnded)
+          context.removeEventListener('statechange', onState)
+        }
+        const fail = (message: string) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          node.port.onmessage = null
+          reject(Error(message))
+        }
+        const onEnded = () => fail('マイクの接続が切れました。')
+        const onState = () => {
+          if (context.state === 'closed') fail('マイクの音声処理が終了しました。')
+          else if (context.state === 'suspended') void context.resume().catch(() => {})
+        }
+        const timer = setTimeout(() => fail('マイクの音声が届きませんでした。'), firstFrameMs)
+        track!.addEventListener('ended', onEnded, { once: true })
+        context.addEventListener('statechange', onState)
+        if (context.state === 'suspended') void context.resume().catch(() => {})
+        if (trackEnded()) return fail('マイクの接続が切れました。')
         node.port.onmessage = ({ data }: MessageEvent<Float32Array>) => {
-          resolve()
+          if (!settled) {
+            settled = true
+            cleanup()
+            resolve()
+          }
           if (!recording || full) return
           recording.chunks.push(data)
           if (recording.chunks.length * data.length < recording.rate * maxSamples / asrRate) return
@@ -172,13 +205,14 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
         context.createMediaStreamSource(stream).connect(node)
       })
     } catch (error) {
-      for (const track of stream.getTracks()) track.stop()
+      for (const item of stream.getTracks()) item.stop()
       void context.close()
       throw error
     }
     connected = true
     show()
-    stream.getAudioTracks()[0]!.onended = () => {
+    const finish = () => {
+      if (!connected) return
       connected = false
       if (recording && !full) {
         take()
@@ -188,6 +222,8 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
       void context.close()
       ended()
     }
+    track!.onended = finish
+    if (trackEnded()) finish()
   }
   return { microphone, stop }
 }

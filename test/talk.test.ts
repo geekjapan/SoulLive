@@ -1,0 +1,343 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { register } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test, { type TestContext } from 'node:test'
+import { connect } from '../src/live.js'
+import { start } from '../src/server.js'
+import { mountTalk } from '../src/talk.js'
+
+const controlHook = `
+export async function resolve(specifier, context, nextResolve) {
+  if (context.parentURL?.includes('/dist/src/control.js')) {
+    if (specifier === './view.js') return { shortCircuit: true, url: 'talk-test://view' }
+    if (specifier === './model/player.js') return { shortCircuit: true, url: 'talk-test://player' }
+  }
+  return nextResolve(specifier, context)
+}
+export async function load(url, context, nextLoad) {
+  if (url === 'talk-test://view') {
+    return {
+      shortCircuit: true,
+      format: 'module',
+      source: 'export const events = { send(payload) { return globalThis.__controlTestSend?.(payload) ?? false } }'
+    }
+  }
+  if (url === 'talk-test://player') {
+    return {
+      shortCircuit: true,
+      format: 'module',
+      source: 'export const openPlayer = async () => ({ dispose() {} })'
+    }
+  }
+  return nextLoad(url, context)
+}
+`
+register('data:text/javascript,' + encodeURIComponent(controlHook))
+
+function fakeElement(tag = 'div') {
+  const listeners = new Map<string, ((event: unknown) => void)[]>()
+  const children: unknown[] = []
+  const el: Record<string, unknown> = {
+    tagName: tag.toUpperCase(),
+    textContent: '',
+    value: '',
+    valueAsNumber: 0,
+    disabled: false,
+    hidden: false,
+    min: '',
+    max: '',
+    dataset: {} as Record<string, string>,
+    style: {} as Record<string, string>,
+    options: [] as unknown[],
+    files: null,
+    children,
+    get childElementCount() { return children.length },
+    get firstElementChild() { return children[0] },
+    append(...items: unknown[]) { children.push(...items) },
+    replaceChildren(...items: unknown[]) { children.length = 0; children.push(...items) },
+    remove() {},
+    setAttribute() {},
+    addEventListener(name: string, fn: (event: unknown) => void) {
+      const list = listeners.get(name) ?? []
+      list.push(fn)
+      listeners.set(name, list)
+    },
+    dispatch(name: string, event: unknown = {}) {
+      for (const fn of listeners.get(name) ?? []) fn(event)
+    },
+    querySelectorAll() { return [] },
+    querySelector() { return fakeElement() },
+    attachShadow() { return fakeElement('shadow') }
+  }
+  return el
+}
+
+function makeTalkHost() {
+  const bySelector = new Map<string, ReturnType<typeof fakeElement>>([
+    ['#line', fakeElement('input')],
+    ['#record', fakeElement('button')],
+    ['#discard', fakeElement('button')],
+    ['#talk-status', fakeElement('div')],
+    ['#talk-log', fakeElement('ul')],
+    ['form', fakeElement('form')],
+    ['#say', fakeElement('button')]
+  ])
+  const host = {
+    querySelector: (selector: string) => bySelector.get(selector)!
+  } as unknown as HTMLElement
+  return { host, bySelector }
+}
+
+test('talk.ts は初回音声フレーム前のマイク切断・中断でハングせず資源解放して再試行できる', async t => {
+  const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const saved = {
+    document: globalThis.document,
+    AudioContext: globalThis.AudioContext,
+    AudioWorkletNode: globalThis.AudioWorkletNode
+  }
+  t.after(() => {
+    if (navDesc) Object.defineProperty(globalThis, 'navigator', navDesc)
+    Object.assign(globalThis, saved)
+  })
+  globalThis.document = { createElement: (tag: string) => fakeElement(tag) } as unknown as Document
+
+  class FakeTrack extends EventTarget {
+    readyState: 'live' | 'ended' = 'live'
+    stopped = false
+    onended: (() => void) | null = null
+    stop() { this.stopped = true; this.readyState = 'ended' }
+    endFromOs() {
+      this.readyState = 'ended'
+      this.dispatchEvent(new Event('ended'))
+      this.onended?.()
+    }
+  }
+  let currentTrack!: FakeTrack
+  let currentNode!: { port: { onmessage: ((e: { data: Float32Array }) => void) | null } }
+  let contexts: FakeAudioContext[] = []
+  let nextState: 'running' | 'suspended' = 'running'
+
+  class FakeAudioContext extends EventTarget {
+    state: 'running' | 'suspended' | 'closed' = nextState
+    sampleRate = 16000
+    closed = false
+    audioWorklet = { addModule: async () => {} }
+    constructor() { super(); contexts.push(this) }
+    createMediaStreamSource() { return { connect() {} } }
+    async resume() {}
+    async close() { this.closed = true; this.state = 'closed' }
+  }
+  class FakeWorkletNode {
+    port = { onmessage: null as ((e: { data: Float32Array }) => void) | null }
+    constructor() { currentNode = this }
+  }
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        async getUserMedia() {
+          currentTrack = new FakeTrack()
+          return {
+            getTracks: () => [currentTrack],
+            getAudioTracks: () => [currentTrack]
+          }
+        }
+      }
+    }
+  })
+  Object.assign(globalThis, {
+    AudioContext: FakeAudioContext,
+    AudioWorkletNode: FakeWorkletNode
+  })
+
+  // Case 1: track ends BEFORE first AudioWorklet message arrives -> must reject promptly, clean up, allow retry.
+  await t.test('初回フレーム前にトラック切断してもハングせず再試行で復帰', async () => {
+    contexts = []
+    nextState = 'running'
+    const { host, bySelector } = makeTalkHost()
+    let endedCount = 0
+    const talk = mountTalk(host, async () => new Response('{}'), () => { endedCount++ })
+
+    const attempt1 = talk.microphone()
+    await new Promise(resolve => setTimeout(resolve, 10))
+    const firstTrack = currentTrack
+    const firstCtx = contexts[0]!
+    firstTrack.endFromOs()
+    await assert.rejects(
+      Promise.race([
+        attempt1,
+        new Promise((_, reject) => setTimeout(() => reject(Error('HUNG_BEFORE_FIRST_FRAME')), 500))
+      ]),
+      err => (err as Error).message !== 'HUNG_BEFORE_FIRST_FRAME'
+    )
+    assert.equal(firstTrack.stopped, true, 'stream track must be stopped on failure')
+    assert.equal(firstCtx.closed, true, 'AudioContext must be closed on failure')
+    assert.equal(endedCount, 0)
+
+    // Retry succeeds once a frame arrives.
+    const attempt2 = talk.microphone()
+    await new Promise(resolve => setTimeout(resolve, 10))
+    currentNode.port.onmessage?.({ data: new Float32Array(128) })
+    await attempt2
+    assert.equal(bySelector.get('#record')!.disabled, false)
+  })
+
+  // Case 2: AudioContext stays suspended with no frames -> must time out, release resources, and allow retry.
+  await t.test('suspended のまま無音フレーム未着でもタイムアウト解放し再試行できる', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    contexts = []
+    nextState = 'suspended'
+    const { host, bySelector } = makeTalkHost()
+    const talk = mountTalk(host, async () => new Response('{}'), () => {})
+
+    const attempt1 = talk.microphone()
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
+    const firstTrack = currentTrack
+    const firstCtx = contexts[0]!
+    t.mock.timers.tick(6000)
+    await assert.rejects(attempt1)
+    assert.equal(firstTrack.stopped, true)
+    assert.equal(firstCtx.closed, true)
+
+    nextState = 'running'
+    const attempt2 = talk.microphone()
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
+    currentNode.port.onmessage?.({ data: new Float32Array(128) })
+    await attempt2
+    assert.equal(bySelector.get('#record')!.disabled, false)
+  })
+})
+
+test('control.ts は初回 /page 採番完了前に停止を押しても後続発話を誤って stale 棄却しない', async t => {
+  const runtime = await mkdtemp(join(tmpdir(), 'soullive-ctrl-page-'))
+  await mkdir(join(runtime, 'js'))
+  await writeFile(join(runtime, 'package.json'), JSON.stringify({ name: 'chibi-runtime', version: '0.6.0' }))
+  await writeFile(join(runtime, 'js/llm.mjs'), 'export const load = async () => ({ reply: () => "ok" })')
+  await writeFile(join(runtime, 'js/asr.mjs'), 'export const load = async () => ({ recognize: () => "{}" })')
+  await writeFile(join(runtime, 'js/tts.mjs'), `
+export const load = async () => ({
+  sampleRate: 24000, frameMs: 1,
+  speak() { return { audio: Float32Array.from({ length: 2400 }, (_, i) => 0.3 * Math.sin(i / 5)), sampleRate: 24000 } }
+})`)
+  const live = await start(0, 0)
+  const joined = connect(live, { runtime, models: runtime })
+  t.after(async () => {
+    joined.close()
+    live.close()
+    await rm(runtime, { recursive: true })
+  })
+
+  const { origin, hash } = new URL(live.control)
+  const realFetch = globalThis.fetch
+  const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const saved = {
+    window: globalThis.window,
+    document: globalThis.document,
+    location: globalThis.location,
+    fetch: globalThis.fetch,
+    localStorage: globalThis.localStorage,
+    EventSource: globalThis.EventSource
+  }
+  t.after(() => {
+    if (navDesc) Object.defineProperty(globalThis, 'navigator', navDesc)
+    Object.assign(globalThis, saved)
+    delete (globalThis as Record<string, unknown>).__controlTestSend
+  })
+
+  const win = new EventTarget()
+  const buttons: ReturnType<typeof fakeElement>[] = []
+  const talkHost = makeTalkHost()
+  const operatorRoot = fakeElement('div')
+  const outputAlert = fakeElement('div')
+  outputAlert.querySelector = () => fakeElement('button')
+  const elements = new Map<string, ReturnType<typeof fakeElement>>([
+    ['#file', fakeElement('input')],
+    ['#mouth', fakeElement('input')],
+    ['fieldset', fakeElement('fieldset')],
+    ['#notice', fakeElement('p')],
+    ['output', fakeElement('output')],
+    ['#output-alert', outputAlert],
+    ['#voice-output', fakeElement('select')],
+    ['#show-number', fakeElement('button')],
+    ['#voice-status', fakeElement('p')],
+    ['#info', fakeElement('p')],
+    ['#talk', talkHost.host as unknown as ReturnType<typeof fakeElement>],
+    ['#operator', operatorRoot]
+  ])
+  const doc = {
+    querySelector: (selector: string) => elements.get(selector) ?? fakeElement(),
+    createElement: (tag: string) => {
+      const el = fakeElement(tag)
+      if (tag === 'button') buttons.push(el)
+      return el
+    }
+  }
+  let releaseFirstPage!: () => void
+  const firstPageGate = new Promise<void>(r => { releaseFirstPage = r })
+  let pageCalls = 0
+  const sayResults: { voice?: string }[] = []
+  const fakeFetch = async (input: string | URL | Request, init?: RequestInit) => {
+    const raw = String(input)
+    const url = raw.startsWith('/') ? origin + raw : raw
+    const reqInit: RequestInit = init?.method === 'POST'
+      ? { ...init, headers: { Origin: origin, ...(init.headers as Record<string, string> | undefined) } }
+      : { ...init }
+    if (raw === '/page' && ++pageCalls === 1) {
+      const res = await realFetch(url, reqInit)
+      // Delay returning the pre-stop /page response until AFTER stop has executed on the server.
+      await firstPageGate
+      return res
+    }
+    const res = await realFetch(url, reqInit)
+    if (raw === '/say') {
+      const clone = res.clone()
+      sayResults.push(await clone.json())
+    }
+    return res
+  }
+
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: { writeText: async () => {} } } })
+  Object.assign(globalThis, {
+    window: win,
+    document: doc,
+    location: { hash, origin, reload() {} },
+    fetch: fakeFetch,
+    localStorage: { getItem: () => null, setItem() {} },
+    EventSource: { CLOSED: 2 },
+    __controlTestSend: () => false
+  })
+
+  const controlSpec = '../src/control.js?unit=prepage-stop'
+  await import(controlSpec)
+  // Wait for initial /page request to have reached the server (epoch=0) and pause at firstPageGate.
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(pageCalls, 1)
+
+  // Press stop BEFORE the initial /page response returns to control.ts.
+  const stopBtn = buttons.find(b => (b.children as unknown[]).includes('発話を停止'))!
+  assert(stopBtn, 'stop button should be mounted')
+  ;(stopBtn.dispatch as (name: string) => void)('click')
+  // Wait for /stop to reach server and bump epoch to 1.
+  for (const end = Date.now() + 2000; live.snapshot().speech.epoch < 1 && Date.now() < end;) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.equal(live.snapshot().speech.epoch, 1)
+
+  // Now release the stale pre-stop /page response (epoch=0), WITHOUT delivering any WS cancelAll event.
+  releaseFirstPage()
+  await new Promise(resolve => setTimeout(resolve, 40))
+
+  // Operator now speaks via /say: must succeed (voice === 'ready'), NOT be falsely dropped as 'stale'!
+  talkHost.bySelector.get('#line')!.value = '停止後の発話'
+  ;(talkHost.bySelector.get('#say')!.onclick as () => void)()
+  for (const end = Date.now() + 2000; sayResults.length === 0 && Date.now() < end;) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.equal(sayResults.length, 1)
+  assert.equal(sayResults[0]!.voice, 'ready', `post-stop /say must not be falsely rejected as stale: ${JSON.stringify(sayResults[0])}`)
+})

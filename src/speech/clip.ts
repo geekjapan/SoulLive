@@ -26,6 +26,16 @@ const rangeDb = 30
 /** Kept before the first voiced hop, so that a soft consonant is not cut. */
 const leadInMs = 30
 
+/** Clamps mono float samples (-1..1) to signed 16-bit PCM without Int16 wrap-around. */
+export function toPcm16(audio: ArrayLike<number>): Int16Array {
+  const out = new Int16Array(audio.length)
+  for (let i = 0; i < audio.length; i++) {
+    const sample = audio[i]!
+    out[i] = Number.isNaN(sample) ? 0 : Math.max(-32768, Math.min(32767, Math.round(sample * 32767)))
+  }
+  return out
+}
+
 /** RMS in dBFS of the 20 ms around every hop. */
 export function levels({ samples, sampleRate }: Pick<Clip, 'samples' | 'sampleRate'>) {
   const hop = sampleRate * hopMs / 1000

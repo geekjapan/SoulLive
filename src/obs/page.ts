@@ -41,7 +41,7 @@ export function openOutput({ parent, load, ask, began }: PageOptions) {
   /** How often the page left the air. What it was allowed before is over, however soon it comes back. */
   let left = 0
   /** Asks one request at a time, so that an answer is never older than the state it changes. */
-  async function askVoice() {
+  async function askVoice(retryOnError = false) {
     clearTimeout(next)
     if (leaving) return
     if (asking) {
@@ -57,6 +57,7 @@ export function openOutput({ parent, load, ask, began }: PageOptions) {
         AbortSignal.timeout(leaseMs / 2))
     } catch {
       // No answer is no refusal. The permission that is held runs out by itself.
+      if (retryOnError) again = true
     }
     if (leaving) {
       asking = false
@@ -87,22 +88,20 @@ export function openOutput({ parent, load, ask, began }: PageOptions) {
    */
   function leave(ending = false) {
     if (ending && leaving) return
+    clearTimeout(next)
     if (ending) {
       leaving = true
       shown = false
-      clearTimeout(next)
       receiver.show(false)
     }
     left++
-    if (!voice.finish()) {
-      if (!ending) void askVoice()
+    const silent = voice.finish()
+    if (!ending && !leaving) {
+      void askVoice(silent)
       return
     }
-    ask({ count: ++count, sound: 'off', ability: 'hidden' }, AbortSignal.timeout(leaseMs))
-      .then(
-        () => { if (!ending && !leaving && !shown && !asking) { clearTimeout(next); next = setTimeout(() => void askVoice(), askEveryMs) } },
-        () => { if (!ending && !leaving) void askVoice() }
-      )
+    if (!silent) return
+    void ask({ count: ++count, sound: 'off', ability: 'hidden' }, AbortSignal.timeout(leaseMs)).catch(() => {})
   }
   document.addEventListener('visibilitychange', update)
   window.addEventListener('obsSourceActiveChanged', event => {

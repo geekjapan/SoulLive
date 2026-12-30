@@ -630,3 +630,69 @@ test('口は鳴っている発話の間だけ声に合わせて動き、終了�
   await new Promise(resolve => setTimeout(resolve, 60))
   assert.equal(live.snapshot().actor!.pose.mouth, undefined)
 })
+
+test('main.ts の終了シグナル処理は live.silence() の前に joined.close() を呼び live.close() で閉じる', async t => {
+  const { execFile } = await import('node:child_process')
+  const { promisify } = await import('node:util')
+  const run = promisify(execFile)
+  const dir = await mkdtemp(join(tmpdir(), 'soullive-main-shutdown-'))
+  t.after(() => rm(dir, { recursive: true }))
+  const loaderPath = join(dir, 'loader.mjs')
+  const mainUrl = new URL('../src/main.js', import.meta.url).href
+  await writeFile(loaderPath, `
+import { register } from 'node:module'
+const hook = \`
+export async function resolve(specifier, context, nextResolve) {
+  if (context.parentURL?.endsWith('/dist/src/main.js')) {
+    if (specifier === './server.js') return { shortCircuit: true, url: 'main-test://server' }
+    if (specifier === './live.js') return { shortCircuit: true, url: 'main-test://live' }
+    if (specifier === './obs/memory.js') return { shortCircuit: true, url: 'main-test://memory' }
+  }
+  return nextResolve(specifier, context)
+}
+export async function load(url, context, nextLoad) {
+  if (url === 'main-test://server') {
+    return {
+      shortCircuit: true, format: 'module',
+      source: \\\`export async function start() {
+        return {
+          control: 'http://127.0.0.1:1/#k', output: 'http://127.0.0.1:2/',
+          async silence() { globalThis.__shutdownOrder.push('live.silence') },
+          close() { globalThis.__shutdownOrder.push('live.close') }
+        }
+      }\\\`
+    }
+  }
+  if (url === 'main-test://live') {
+    return {
+      shortCircuit: true, format: 'module',
+      source: \\\`export function connect() {
+        return { close() { globalThis.__shutdownOrder.push('joined.close') } }
+      }\\\`
+    }
+  }
+  if (url === 'main-test://memory') {
+    return { shortCircuit: true, format: 'module', source: 'export const fileMemory = () => ({})' }
+  }
+  return nextLoad(url, context)
+}
+\`
+register('data:text/javascript,' + encodeURIComponent(hook))
+`)
+  const runnerPath = join(dir, 'run.mjs')
+  await writeFile(runnerPath, `
+globalThis.__shutdownOrder = []
+process.exit = (code = 0) => {
+  globalThis.__shutdownOrder.push('process.exit')
+  process.stdout.write('ORDER:' + JSON.stringify(globalThis.__shutdownOrder) + '\\n')
+  process.reallyExit(0)
+}
+await import(${JSON.stringify(mainUrl)})
+process.emit('SIGTERM')
+`)
+  const { stdout } = await run(process.execPath, ['--import', loaderPath, runnerPath])
+  const match = stdout.match(/ORDER:(\[[^\n]+\])/)
+  assert(match, `expected ORDER output, got: ${stdout}`)
+  const order = JSON.parse(match[1]!) as string[]
+  assert.deepEqual(order, ['joined.close', 'live.silence', 'live.close', 'process.exit'])
+})

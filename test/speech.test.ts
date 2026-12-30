@@ -472,3 +472,28 @@ test('実 chibi-tts の声を実時間で流し、取消後の無音と次の発
   assert.deepEqual(starts[0]!.captions, ['今日の配信を始めます。', 'よろしくお願いします。'])
   assert(frames.some(({ mouth }) => mouth! > 0.8))
 })
+
+test('音声合成 worker は [-1, 1] を超える浮動小数サンプルを Int16 折返しせず飽和クランプする（境界試験）', async t => {
+  const runtime = await mkdtemp(join(tmpdir(), 'soullive-tts-clamp-'))
+  t.after(() => rm(runtime, { recursive: true }))
+  await mkdir(join(runtime, 'js'))
+  await writeFile(join(runtime, 'package.json'), JSON.stringify({ name: 'chibi-runtime', version: '0.6.0' }))
+  await writeFile(join(runtime, 'js/tts.mjs'), `
+export const load = async () => ({
+  sampleRate: 24000, frameMs: 1,
+  speak() {
+    return {
+      audio: Float32Array.of(1.5, -1.5, 1.0001, -1.0001, 2.0, -2.0, Number.NaN, 0.5, -0.5),
+      sampleRate: 24000
+    }
+  }
+})`)
+  const voice = await chibiVoice(runtime, runtime)
+  t.after(() => voice.close())
+  const clip = await voice.synthesize('clamp', new AbortController().signal)
+  assert(clip)
+  assert.deepEqual(
+    Array.from(clip.samples),
+    [32767, -32768, 32767, -32768, 32767, -32768, 0, 16384, -16383]
+  )
+})
