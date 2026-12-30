@@ -102,6 +102,8 @@ async function witnessed(session) {
   await model(normal, firstId)
   const normalDesk = await session.desk({ init: faults })
   await model(normalDesk, firstId)
+  // normalDesk has the same size and can cover page.desk on displays without a window manager, pausing its frames.
+  await page.desk.bringToFront()
   /** Waits until the page shows the current state in exactly the pixels of its undisturbed twin. */
   const alike = (target, timeout) => drawnLike(target, target === page.desk ? normalDesk : normal, timeout)
   for (const target of [page.output, page.desk]) await alike(target)
@@ -317,6 +319,7 @@ const cases = {
       await outputs(desk, false)
       assert.equal(await desk.locator('canvas').count(), desk === blank ? 0 : 1)
       const { loadRevision } = session.live.snapshot().actor
+      await desk.bringToFront()
       await desk.getByText('出力を読み直す').click()
       await desk.waitForTimeout(500)
       assert(session.live.snapshot().actor.loadRevision > loadRevision, await desk.locator('#notice').innerText())
@@ -324,6 +327,7 @@ const cases = {
     }
     await kept(page)
     await outputs(page.desk, false)
+    await page.desk.bringToFront()
     await page.desk.getByText('前のモデルに戻す').click()
     for (const shown of [page.output, page.desk, blank]) await model(shown, firstId)
     await outputs(page.desk, true)
@@ -615,6 +619,7 @@ const cases = {
       await lose(target)
       await back(target)
       turn(share = -share)
+      await until(target, rev => document.querySelector('canvas')?.dataset.revision === rev, String(live.snapshot().revision))
       const digests = new Set()
       for (let i = 0; i < 5; i++) digests.add((await read(target)).digest)
       // Only Iki brings springs to this browser so far. Any other model stays still.
