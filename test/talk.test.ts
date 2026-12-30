@@ -266,6 +266,7 @@ export const load = async () => ({
     ['#show-number', fakeElement('button')],
     ['#voice-status', fakeElement('p')],
     ['#info', fakeElement('p')],
+    ['#face', fakeElement('section')],
     ['#talk', talkHost.host as unknown as ReturnType<typeof fakeElement>],
     ['#operator', operatorRoot]
   ])

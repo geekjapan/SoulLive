@@ -1,4 +1,4 @@
-import type { Snapshot } from '../contract.js'
+import type { Mode, Snapshot } from '../contract.js'
 import {
   fields, home, load, nextDevice, nextLink, outputUrl, percent, readPlacement, same, save,
   type DeviceEvent, type DeviceState, type Field, type Link, type Placement
@@ -6,7 +6,7 @@ import {
 
 /** 'ok' means that the service accepted the request. 'forbidden' means that it refused the control key. */
 export type Outcome = 'ok' | 'forbidden' | 'failed'
-export type Mode = 'manual' | 'tracking' | 'ai'
+export type { Mode }
 export type Device = 'camera' | 'microphone'
 
 /**

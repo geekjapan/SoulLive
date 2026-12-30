@@ -18,6 +18,7 @@
 | --- | --- | --- |
 | [@ikijs/engine 0.17.2](https://www.npmjs.com/package/@ikijs/engine/v/0.17.2)、[@ikijs/format 0.18.0](https://www.npmjs.com/package/@ikijs/format/v/0.18.0) | Iki v1 の検査と WebGL 2 描画 | MIT、Copyright (c) 2026 Zeikar。複製・配布時に著作権表示と本文を残します。ビルドで作る2ファイルの先頭に全文を入れています。LICENSE の SHA-256 は `37aa85d1101b357d8140be03cccc00db752bb5e07f4f651194d30bae2ca423f0` |
 | [chibi-runtime 0.6.0](https://www.npmjs.com/package/chibi-runtime/v/0.6.0) | 音声認識、会話、音声合成の実行 | Apache-2.0。配布時に LICENSE を添え、変更した場合はその旨を示します。LICENSE の SHA-256 は `36dbd4235ba07efde1f88e70f553403b04a0d964892d21afbcdb28f41bcd3bd8` で、上流の v0.6.0 と同じです |
+| [@mediapipe/tasks-vision 0.10.21](https://www.npmjs.com/package/@mediapipe/tasks-vision/v/0.10.21) | 操作画面での顔検出 | Apache-2.0。パッケージに LICENSE が入っていないため、再配布するときは[上流 v0.10.21 の本文](https://github.com/google-ai-edge/mediapipe/blob/v0.10.21/LICENSE)を添えます |
 
 ### 会話と音声のモデル
 
@@ -30,6 +31,12 @@
 | chibi-tts int4 | `f1d97065f3bd87586e2af41aef24e9acc8569c95` | `1679d028b8a70e3fe5838b1b96be94ec3f97dd375dfd7122b038b9cdd1004fe2` |
 | chibi-yomi int4 | `d76d99c3c193db5bdd3086cb1723e80fb70749fd` | `a3257c28c7c8666c9918bcd59e9865098d94382af58bb515198816bade85a873` |
 | chibi-yomi words.tsv | 同上 | `81fe65501b38d1428b8b23b721163d4cd80a2add9789f30fa1b66f799c0e5c3e` |
+
+### 顔検出のモデル
+
+`npm run face` が [face_landmarker.task（float16、版 1）](https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task) を Google の配布元から取得し、`.runtime/face/` に置きます。SHA-256 が `64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff` と違えば保存しません。手元のファイルは `npm run face -- ファイル` で使えます。リポジトリには含めません。
+
+中の3つのモデルは、公式のモデルカード（[顔検出](https://storage.googleapis.com/mediapipe-assets/MediaPipe%20BlazeFace%20Model%20Card%20(Short%20Range).pdf)、[顔の形](https://storage.googleapis.com/mediapipe-assets/Model%20Card%20MediaPipe%20Face%20Mesh%20V2.pdf)、[表情の係数](https://storage.googleapis.com/mediapipe-assets/Model%20Card%20Blendshape%20V2.pdf)）がどれも Apache License 2.0 としています。まとめたファイル自体には利用条件の表示がありません。
 
 ## 素材
 

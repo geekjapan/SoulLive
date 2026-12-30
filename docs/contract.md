@@ -1,6 +1,6 @@
 # 共通契約 v2
 
-動作範囲は INX・INP・Iki の口の手動指定、位置と倍率、透過出力、文字とマイクからのローカルの会話、音声合成、発話中の口の動き、透過出力での声と字幕です。追跡と表情は、下記の型とサービスの受け口までを用意しています。
+動作範囲は INX・INP・Iki の口の手動指定、位置と倍率、透過出力、文字とマイクからのローカルの会話、音声合成、発話中の口と許可済み表情・視線・動作の同期、カメラの顔追跡（校正・感度・反転・喪失復帰）、待機の呼吸と瞬き、手動・追跡・AI のモード切替、透過出力での声と字幕です。
 
 ## 状態
 
@@ -13,6 +13,7 @@
 | sentAtMs | この Snapshot を送った時刻。同じ時計の値です。受信時刻との差で、発話などの時刻を受信側の時計に直します。差には配送の遅れが含まれます。 |
 | scene | 初期値は `{id:"default", x:0, y:0, scale:1}`。中央を原点に右・下を正とし、x と y はそれぞれ画面幅・高さに対する移動量（−1～1）、scale は 0.1～4。倍率 1 で初期メッシュの外接矩形を表示領域の 94% 以内に収めます。 |
 | physics | true の間、各画面が毎フレーム単調時計の時刻をプレイヤーに渡します。初期値は false。 |
+| mode | 自動の動きの元。`manual`、`tracking`、`ai` のいずれか。初期値は `ai`。 |
 | speech | 現在の取消世代 epoch と、発行済みイベントの番号 seq。過去の発話は含みません。 |
 | actor | 未選択時は null。選択後は以下の項目です。 |
 | model.id / format | ファイルそのものの SHA-256 を小文字16進で `sha256:` に続けます。保存し直して内容が変われば別 ID。format は inx、inp、iki。 |
@@ -103,6 +104,10 @@ Iki は [src/model/iki-integration.md](../src/model/iki-integration.md) の部�
 | POST /manual | `{modelId,part,value}`。value が null なら固定を解除 | 405 |
 | POST /scene | `{x,y,scale}` | 405 |
 | POST /physics | `{enabled}` | 405 |
+| POST /mode | `{mode}`。`manual`、`tracking`、`ai` のいずれか | 405 |
+| POST /track | `{channels,ageMs}`。操作画面の顔検出から得た 6 数値と遅延（ms） | 405 |
+| POST /track/neutral | `{channels}`。現在の顔を正面姿勢として校正登録 | 405 |
+| POST /track/tuning | `{sensitivity,inverted}`。感度（0.2～2.5）と部位別の反転設定 | 405 |
 | POST /talk | `{text}`。会話に渡し、結果（Turn と voice）を JSON で返す。200 文字まで | 405 |
 | POST /hear | 16 kHz モノラル 16 ビットの PCM（リトルエンディアン、20 秒まで）。認識してから /talk と同じ | 405 |
 | POST /say | `{text}`。AI を通さず発話にし、Reply と voice を返す | 405 |

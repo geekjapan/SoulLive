@@ -1,6 +1,6 @@
 // npm run verify:performance -- MODEL RESULT_DIR
-// Verifies allowlisted reply performance (expression, gaze, gesture) from conversation reply through speech queue to
-// real model rendering pixels, synchronized with voice/mouth/caption, and with zero residue on end, stop, and next line.
+// Verifies allowlisted reply performance (expression, gaze, gesture), mode switching (manual/tracking/ai), idle
+// breathing/blinking, voice/mouth/caption sync, and zero AI residue on end, stop, and consecutive utterances.
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -27,6 +27,8 @@ const joined = connect(live, { runtime, models: runtime })
 let ended = 0
 live.onSpeech(({ kind }) => { if (kind === 'end') ended++ })
 const pose = () => live.snapshot().actor.pose
+const sources = () => [...new Set(Object.values(pose()).map(({ source }) => source))].sort()
+const noAiOrSpeech = () => pose().mouth === undefined && Object.values(pose()).every(({ source }) => source === 'idle')
 async function when(test, what, ms = 15000) {
   const from = performance.now()
   while (!test()) {
@@ -46,8 +48,23 @@ try {
     await until(output, r => Number(document.querySelector('canvas').dataset.revision) >= r, live.snapshot().revision, 15000)
     return read(output)
   }
+  const mode = name => desk.getByRole('button', { name, exact: true })
+  const pressed = async name => {
+    await desk.locator('#operator button[aria-pressed=true]').filter({ hasText: name }).waitFor()
+    assert.equal(await desk.locator('#operator button[aria-pressed=true]').count(), 1)
+  }
+  // Capture exact motionless baseline in manual mode (where idle breathing/blinking is off).
+  await pressed('AI')
+  await mode('手動').dispatchEvent('click')
+  await pressed('手動')
+  await when(() => !Object.keys(pose()).length, '手動モードの静止')
   const still = await shown()
-  /** Rows above the mouth, which only expression/gaze/gesture may change. Row 0 is the bottom of the canvas. */
+  await mode('AI').dispatchEvent('click')
+  await pressed('AI')
+  // Confirm idle breathing runs in AI mode without touching mouth.
+  await when(() => pose().pitch?.source === 'idle' && pose().mouth === undefined, '待機呼吸')
+
+  /** Rows above the mouth, which only expression/gaze/gesture/idle may change. Row 0 is the bottom of the canvas. */
   const above = ({ pixels, width, height }) => pixels.subarray(width * 4 * Math.round(height * 0.62))
   const differs = (one, other) => {
     let count = 0
@@ -59,9 +76,8 @@ try {
     await desk.getByText('AI に返答させる').dispatchEvent('click')
     await when(() => pose().mouth?.source === 'speech', text + ' の声')
   }
-  const over = async count => {
-    await when(() => ended === count && !Object.keys(pose()).length, '終わり')
-    assert.equal((await shown()).digest, still.digest, '終わった後の画素')
+  const overAi = async count => {
+    await when(() => ended === count && noAiOrSpeech(), 'AI 発話の終わり')
   }
   const share = part => {
     const { min, rest, max } = rig[part], value = pose()[part]?.source === 'ai' ? pose()[part].value : rest
@@ -91,27 +107,33 @@ try {
     assert(changed > 1000, `${name}: ${changed}`)
     pictures[name] = above(picture)
     result.shown[name] = { reachedMs, changed }
-    await over(++count)
+    await overAi(++count)
   }
   assert(differs(pictures.left, pictures.right) > 1000)
 
-  // Disallowed tags must be stripped and must not move parts above the mouth.
-  await ask('[hack][evil]普通です')
+  // Manual mode: only speech mouth moves during speech, pixels above mouth stay identical to still.
+  await mode('手動').dispatchEvent('click')
+  await pressed('手動')
+  await ask('[smile][left]うれしい')
   await new Promise(resolve => setTimeout(resolve, 400))
-  assert.equal(differs(above(still), above(await shown())), 0, '未許可タグでは口より上が動かない')
-  await over(++count)
+  assert.deepEqual(sources(), ['speech'])
+  assert.equal(differs(above(still), above(await shown())), 0, '手動モードの口より上の画素')
+  count++
+  await when(() => ended === count && !Object.keys(pose()).length, '手動モード発話終わり')
+  assert.equal((await shown()).digest, still.digest, '手動モード終了後の画素')
 
-  // Emergency stop immediately clears AI performance and returns pixels to still.digest.
+  // Switching to AI mid-utterance starts performance, and emergency stop clears AI immediately with zero residue.
   await ask('[right]こっち')
-  await when(() => share('yaw') > 0.35, '停止前の演技', 2000)
+  await mode('AI').dispatchEvent('click')
+  await pressed('AI')
+  await when(() => share('yaw') > 0.35, '途中からの演技', 2000)
   await desk.getByText('発話を停止').dispatchEvent('click')
-  result.backAfterStopMs = await when(() => !Object.keys(pose()).length, '停止後の戻り', 1500)
-  assert.equal((await shown()).digest, still.digest, '停止後の画素')
+  result.backAfterStopMs = await when(noAiOrSpeech, '停止後の戻り', 1500)
 
   // Next utterance after stop runs cleanly with zero residue from the stopped utterance.
   await ask('[left]次の発話')
   await when(() => share('yaw') < -0.35, '停止後の次発話', 2000)
-  await over(++count)
+  await overAi(++count)
 
   assert.deepEqual(session.errors, [])
   result.passed = true

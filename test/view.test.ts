@@ -33,6 +33,7 @@ function snap(revision: number, modelId?: string, loadRevision = 1, mouth = 0, p
     sentAtMs: revision * 10,
     scene: { id: 'default', x: 0, y: 0, scale: 1 },
     physics,
+    mode: 'ai',
     speech: { epoch: 0, seq: 0 },
     actor: modelId ? {
       model: {

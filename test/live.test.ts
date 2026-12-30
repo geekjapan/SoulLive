@@ -740,7 +740,11 @@ export const load = async () => ({
     assert.fail('timed out waiting for pose: ' + JSON.stringify(live2.snapshot().actor?.pose))
   }
 
-  // 1. Allowlisted expression + gaze + gesture sync with speech mouth and clear after end.
+  const noSpeechOrAi = () => {
+    const p = live2.snapshot().actor!.pose
+    return p.mouth === undefined && Object.values(p).every(v => v?.source === 'idle')
+  }
+  // 1. Allowlisted expression + gaze + gesture sync with speech mouth and clear AI after end (leaving only idle).
   const r1 = await (await ask2('/talk', { text: '[smile][left][tilt]うれしい' })).json()
   assert.equal(r1.status, 'replied')
   assert.deepEqual(r1.reply.performance, { expression: 'smile', gaze: 'left', gesture: 'tilt' })
@@ -748,8 +752,8 @@ export const load = async () => ({
     const p = live2.snapshot().actor!.pose
     return p.mouth?.source === 'speech' && p.yaw?.source === 'ai' && p.yaw.value < -5 && p.leftEye?.source === 'ai' && p.roll?.source === 'ai'
   })
-  // After utterance ends, pose returns cleanly to empty (zero AI residue).
-  await waitFor(() => packets.some(p => p.kind === 'end') && Object.keys(live2.snapshot().actor!.pose).length === 0)
+  // After utterance ends, AI and speech sources clear cleanly with zero residue.
+  await waitFor(() => packets.some(p => p.kind === 'end') && noSpeechOrAi())
 
   // 2. Interrupt via /stop immediately clears AI performance and mouth with zero residue.
   await ask2('/talk', { text: '[sad][right]ごめんね' })
@@ -758,9 +762,9 @@ export const load = async () => ({
     return p.mouth?.source === 'speech' && p.yaw?.source === 'ai' && p.yaw.value > 5
   })
   assert.equal((await ask2('/stop', {})).status, 204)
-  assert.deepEqual(live2.snapshot().actor!.pose, {}, 'stop must clear AI performance immediately with zero residue')
+  assert.equal(noSpeechOrAi(), true, 'stop must clear AI performance and mouth immediately with zero residue')
   await new Promise(r => setTimeout(r, 80))
-  assert.deepEqual(live2.snapshot().actor!.pose, {})
+  assert.equal(noSpeechOrAi(), true)
 
   // 3. Consecutive utterance replaces previous expression/gaze with no old residue.
   const pA = ask2('/talk', { text: '[left]左を見るよ' })
@@ -768,5 +772,64 @@ export const load = async () => ({
   await Promise.all([pA, pB])
   await waitFor(() => (live2.snapshot().actor!.pose.yaw?.value ?? 0) < -5)
   await waitFor(() => (live2.snapshot().actor!.pose.yaw?.value ?? 0) > 5)
-  await waitFor(() => packets.filter(p => p.kind === 'end').length >= 3 && Object.keys(live2.snapshot().actor!.pose).length === 0)
+  await waitFor(() => packets.filter(p => p.kind === 'end').length >= 3 && noSpeechOrAi())
+})
+
+test('手動・追跡・AI モード切替、校正・感度・反転、喪失復帰、待機呼吸瞬き、部位別優先順が機能する', async t => {
+  const { live, post, talk, ended } = await open(t)
+  const inx = header(1, 16, [
+    { name: 'ParamEyeLOpen', uuid: 2, min: [0, 0], max: [1, 1], defaults: [1, 0], bindings: [{}] },
+    { name: 'ParamEyeROpen', uuid: 3, min: [0, 0], max: [1, 1], defaults: [1, 0], bindings: [{}] },
+    { name: 'ParamAngleX', uuid: 4, min: [-30, 0], max: [30, 1], defaults: [0, 0], bindings: [{}] },
+    { name: 'ParamAngleY', uuid: 5, min: [-30, 0], max: [30, 1], defaults: [0, 0], bindings: [{}] },
+    { name: 'ParamAngleZ', uuid: 6, min: [-30, 0], max: [30, 1], defaults: [0, 0], bindings: [{}] }
+  ])
+  const { modelId } = await (await post('/model/inx', inx)).json()
+  assert.equal((await post('/model/commit', { modelId })).status, 204)
+
+  const snap = () => live.snapshot() as ReturnType<typeof live.snapshot> & { mode?: string }
+  assert.equal(snap().mode, 'ai')
+
+  // 1. Idle breathing & blinking runs in AI mode without touching mouth.
+  const waitPose = async (pred: () => boolean, ms = 2500) => {
+    for (const end = Date.now() + ms; Date.now() < end;) {
+      if (pred()) return
+      await new Promise(r => setTimeout(r, 15))
+    }
+    assert.fail('timed out waiting for pose: ' + JSON.stringify(snap().actor?.pose))
+  }
+  await waitPose(() => snap().actor!.pose.pitch?.source === 'idle' && snap().actor!.pose.mouth === undefined)
+
+  // 2. Manual mode disables automatic sources (tracking/ai/idle), leaving only manual holds and speech mouth.
+  assert.equal((await post('/mode', { mode: 'manual' })).status, 204)
+  assert.equal(snap().mode, 'manual')
+  await waitPose(() => Object.keys(snap().actor!.pose).length === 0)
+  assert.equal((await post('/mode', { mode: 'bogus' })).status, 400)
+
+  // 3. Tracking mode applies calibration, sensitivity, inversion, and per-part priority (manual > tracking > idle; speech mouth wins during speech).
+  assert.equal((await post('/mode', { mode: 'tracking' })).status, 204)
+  assert.equal((await post('/track/neutral', { channels: { yaw: 10, pitch: 0, roll: 0, jawOpen: 0, eyeBlinkLeft: 0, eyeBlinkRight: 0 } })).status, 204)
+  assert.equal((await post('/track/tuning', { sensitivity: 1.5, inverted: { yaw: true } })).status, 204)
+  assert.equal((await post('/manual', { modelId, part: 'leftEye', value: 0.25 })).status, 204)
+  assert.equal((await post('/track', { channels: { yaw: 20, pitch: 0, roll: 0, jawOpen: 0.5, eyeBlinkLeft: 0, eyeBlinkRight: 0 }, ageMs: 0 })).status, 204)
+  await waitPose(() => {
+    const p = snap().actor!.pose
+    return p.leftEye?.source === 'manual' && p.leftEye.value === 0.25 &&
+      p.yaw?.source === 'tracking' && p.yaw.value < -5 &&
+      p.mouth?.source === 'tracking' && p.mouth.value > 0
+  })
+
+  // Speech overrides mouth while tracking keeps yaw and manual keeps leftEye.
+  await talk('こんにちは')
+  await waitPose(() => {
+    const p = snap().actor!.pose
+    return p.mouth?.source === 'speech' && p.leftEye?.source === 'manual'
+  })
+  await ended(1)
+
+  // 4. Face loss naturally returns tracking parts back to idle (no tracking source remains after timeout+return).
+  await waitPose(() => {
+    const p = snap().actor!.pose
+    return p.yaw?.source !== 'tracking' && p.mouth?.source !== 'tracking' && p.leftEye?.source === 'manual'
+  }, 2000)
 })

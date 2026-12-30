@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises'
 import { once } from 'node:events'
 import { setTimeout as sleep } from 'node:timers/promises'
 import {
-  acceptsSpeech, defaultScene, maxBytes, parts, receiveSpeech, resolvePart, sceneLimits, syncSpeech,
+  acceptsSpeech, defaultScene, maxBytes, modes, parts, receiveSpeech, resolvePart, sceneLimits, syncSpeech,
   type Begin, type Format, type Inputs, type Missed, type Model, type ModelId, type OutputStatus, type Pose, type Reserved, type Snapshot,
   type SpeechEvent, type SpeechPacket, type SpeechState, type Values
 } from './contract.js'
@@ -28,7 +28,7 @@ const shared = new Map([
   ['/style.css', 'web/style.css']
 ])
 const contentTypes: Record<string, string> = {
-  html: 'text/html', js: 'text/javascript', css: 'text/css', wasm: 'application/wasm'
+  html: 'text/html', js: 'text/javascript', mjs: 'text/javascript', css: 'text/css', wasm: 'application/wasm'
 }
 const uploads: Record<string, Format> = { '/model/inx': 'inx', '/model/inp': 'inp', '/model/iki': 'iki' }
 
@@ -75,7 +75,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
   const now = () => performance.now() - started
   const state: Omit<Snapshot, 'sentAtMs'> = {
     version: 2, sessionId: randomUUID(), revision: 0, atMs: 0,
-    scene: defaultScene, physics: false, speech: { epoch: 0, seq: 0 }, actor: null
+    scene: defaultScene, physics: false, mode: 'ai', speech: { epoch: 0, seq: 0 }, actor: null
   }
   let bytes: Buffer | undefined
   // The last model that the outputs proved to show, apart from the current one. Only another proven model replaces it.
@@ -412,7 +412,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
     speechMouth = undefined
   }
   async function change(url: string, req: IncomingMessage) {
-    const { modelId, part, value, x, y, scale, enabled, output } = JSON.parse((await body(req, 256)).toString())
+    const { modelId, part, value, x, y, scale, enabled, mode, output } = JSON.parse((await body(req, 256)).toString())
     const { actor } = state
     // This is about the pages and not about the picture, so the Snapshot stays as it is.
     if (url === '/output/number') return tellOutputs('number')
@@ -433,6 +433,9 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
     } else if (url === '/physics') {
       if (typeof enabled !== 'boolean') throw new Refusal(400)
       state.physics = enabled
+    } else if (url === '/mode') {
+      if (!modes.includes(mode)) throw new Refusal(400)
+      state.mode = mode
     } else {
       if (!actor || modelId !== actor.model.id) throw new Refusal(409)
       if (url === '/output/reload') {
@@ -450,7 +453,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
     commit()
     if (url.startsWith('/model/')) reportOutputs()
   }
-  const changes = ['/model/commit', '/model/restore', '/manual', '/scene', '/physics', '/output/reload', '/output/number', '/voice']
+  const changes = ['/model/commit', '/model/restore', '/manual', '/scene', '/physics', '/mode', '/output/reload', '/output/number', '/voice']
 
   /** Requests that other modules in this process answer, with the same checks as the changes above. */
   const actions = new Map<string, { limit: number, run: Action }>()
@@ -469,6 +472,13 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
       routes.set('/capture.js', 'web/capture.js')
       routes.set('/conversation/audio.js', 'dist/src/conversation/audio.js')
       routes.set('/model/inspect.js', 'dist/src/model/inspect.js')
+      routes.set('/camera.js', 'dist/src/camera.js')
+      routes.set('/tracking/face.js', 'dist/src/tracking/face.js')
+      routes.set('/mediapipe/face_landmarker.task', '.runtime/face/face_landmarker.task')
+      for (const name of ['vision_bundle.mjs', ...['', '_nosimd'].flatMap(kind =>
+        ['js', 'wasm'].map(type => `wasm/vision_wasm${kind}_internal.${type}`))]) {
+        routes.set('/mediapipe/' + name, 'node_modules/@mediapipe/tasks-vision/' + name)
+      }
     } else {
       for (const name of ['output', 'obs/page', 'obs/receiver', 'obs/turn', 'obs/voice']) {
         routes.set(`/${name}.js`, `dist/src/${name}.js`)

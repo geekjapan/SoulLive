@@ -26,6 +26,9 @@ export const defaultScene: Readonly<Scene> = { id: 'default', x: 0, y: 0, scale:
 export const sceneLimits = { offset: 1, minScale: 0.1, maxScale: 4 } as const
 
 export type Source = 'manual' | 'tracking' | 'ai' | 'idle'
+/** What moves the model automatically. Manual holds and speech mouth take priority in every mode. */
+export const modes = ['manual', 'tracking', 'ai'] as const
+export type Mode = typeof modes[number]
 export type Values = Partial<Record<Part, number>>
 export type Inputs = Partial<Record<Source, Values>>
 
@@ -90,6 +93,7 @@ export interface Snapshot {
   scene: Scene
   /** Whether players advance physics with time. */
   physics: boolean
+  mode: Mode
   /** The current cancellation epoch and the last event issued. Past utterances are never included. */
   speech: { epoch: number, seq: number }
   actor: null | {

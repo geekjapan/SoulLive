@@ -1,4 +1,5 @@
 import { maxBytes, type ManualCommand, type Missed, type OutputStatus, type Snapshot, type SpeechPacket, type VoiceState } from './contract.js'
+import { mountCamera } from './camera.js'
 import { inspectModel } from './model/inspect.js'
 import { openPlayer } from './model/player.js'
 import type { SocketEvents } from './events.js'
@@ -233,6 +234,7 @@ const talk = mountTalk(document.querySelector<HTMLElement>('#talk')!, async (pat
   if (!response.ok) throw Error('送れませんでした。もう一度お試しください。')
   return response
 }, () => operator.device('microphone', 'ended'))
+const face = mountCamera(document.querySelector<HTMLElement>('#face')!, post, event => operator.device('camera', event))
 const operator = mountOperator(document.querySelector<HTMLElement>('#operator')!, {
   outputUrl: async () => (await fetch('/output-url')).text(),
   async applyScene(placement) {
@@ -249,7 +251,15 @@ const operator = mountOperator(document.querySelector<HTMLElement>('#operator')!
     talk.stop(stopped.then(outcome => outcome === 'ok', () => false))
     return stopped
   },
-  devices: { microphone: talk.microphone }
+  setMode: async mode => result(await fetch('/mode', { method: 'POST', headers: headers(), body: JSON.stringify({ mode }) })),
+  devices: {
+    // Opening the camera switches the automatic source to face tracking.
+    async camera() {
+      await face.camera()
+      await post('/mode', JSON.stringify({ mode: 'tracking' })).catch(report)
+    },
+    microphone: talk.microphone
+  }
 })
 /** The stops that wait for their answer. */
 const halting = new Map<number, (outcome?: Outcome) => void>()
@@ -282,6 +292,7 @@ window.addEventListener('snapshot', event => {
   current = detail.actor?.model.id
   enable()
   operator.snapshot(detail)
+  operator.mode(detail.mode)
 })
 // The connection opens again by itself unless it is closed.
 window.addEventListener('disconnect', event => {

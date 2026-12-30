@@ -3,10 +3,13 @@ import { chibi } from './conversation/chibi.js'
 import { Conversation, type Reply, type Turn } from './conversation/session.js'
 import { steady } from './conversation/steady.js'
 import { createActor } from './performance/act.js'
+import { createIdle } from './performance/idle.js'
 import { Refusal, type Live } from './server.js'
 import { chibiVoice, type Voice } from './speech/chibi.js'
 import { onAxis, wav } from './speech/clip.js'
 import { Speech, type Failed, type Refusal as Refused, type Synthesize } from './speech/queue.js'
+import { defaultTuning, faceBindings, readChannels, readTuning, type FaceTuning } from './tracking/face.js'
+import { createTracker, type Channels, type Frame as TrackingFrame } from './tracking/tracker.js'
 
 /** What became of the voice of a reply: its audio is ready, it could not be made, or it was not taken. */
 export type Voiced = 'ready' | 'cancelled' | Failed['reason'] | Refused
@@ -45,7 +48,35 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
       live.begin({ sessionId, epoch, utteranceId, audioId: utteranceId }, notBeforeMs)
   })
   const actor = createActor()
+  const idler = createIdle()
+  const tracker = createTracker()
+  let neutral: Channels = {}
+  let tuning: FaceTuning = { sensitivity: defaultTuning.sensitivity, inverted: {} }
+  let bound: string | undefined
+  let sample: TrackingFrame | undefined
   const lines = new Map<string, { text: string, settle: (voiced: Voiced) => void }>()
+  function applyTick(frame: ReturnType<Speech['update']>) {
+    const snap = live.snapshot()
+    const model = snap.actor?.model
+    if (!model) {
+      bound = undefined
+      actor.reset()
+      return
+    }
+    if (bound !== model.id) {
+      tracker.bind(faceBindings(model.rig, neutral, tuning))
+      actor.reset()
+      bound = model.id
+    }
+    const t = now()
+    const idle = snap.mode === 'manual' ? {} : idler.update(t, model.rig)
+    const ai = actor.update(t, model.rig, snap.mode === 'ai' && frame ? { performance: frame.performance, positionMs: frame.positionMs } : undefined)
+    const fallback = { ...idle, ...ai }
+    // Every tick updates tracking even without a sample so elapsed time handles face-loss return.
+    const tracking = tracker.update(t, snap.mode === 'tracking' ? sample : undefined, fallback)
+    sample = undefined
+    live.perform(model.id, { tracking, ai, idle }, frame ? { ...frame, value: onAxis(model.rig.mouth, frame.mouth) } : undefined)
+  }
   speech.attach({
     event(event) {
       if (event.kind === 'cancelAll') {
@@ -56,10 +87,7 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
       const said = event.kind === 'start' ? { caption: lines.get(event.utteranceId)!.text, audioId: event.utteranceId } : {}
       if (event.kind === 'end') lines.delete(event.utteranceId)
       if (!live.publishSpeech(sessionId, { ...event, ...said })) console.error('発話の順序が合いません。', event)
-      if (event.kind === 'cancelAll') {
-        const model = live.snapshot().actor?.model
-        if (model) live.perform(model.id, { ai: {} })
-      }
+      if (event.kind === 'cancelAll') applyTick(null)
     },
     reserved({ utteranceId, epoch }) {
       live.reserve({ sessionId, epoch, utteranceId, audioId: utteranceId })
@@ -83,23 +111,13 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
     if (refused) drop(reply.utteranceId, refused)
   })
 
-  let activeModelId: string | undefined
-  // The mouth and AI performance follow the voice frame by frame on the same speech clock.
-  const frames = setInterval(() => {
-    const frame = speech.update()
-    const model = live.snapshot().actor?.model
-    if (!model) {
-      activeModelId = undefined
-      actor.reset()
-      return
-    }
-    if (activeModelId !== model.id) {
-      activeModelId = model.id
-      actor.reset()
-    }
-    const ai = actor.update(now(), model.rig, frame ? { performance: frame.performance, positionMs: frame.positionMs } : undefined)
-    live.perform(model.id, { ai }, frame ? { ...frame, value: onAxis(model.rig.mouth, frame.mouth) } : undefined)
-  }, frameMs)
+  // The mouth, tracking, AI performance, and idle breathing/blinking resolve per part at 60 Hz.
+  const frames = setInterval(() => applyTick(speech.update()), frameMs)
+  const channelsIn = (channels: unknown) => {
+    const known = readChannels(channels)
+    if (!known) throw new Refusal(400)
+    return known
+  }
 
   async function hear(input: string | Int16Array, epoch: number): Promise<Turn & { voice?: Voiced }> {
     // Asking again is how the operator goes on after a failure. The history is still there.
@@ -185,6 +203,27 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
     }
     // The body is read like every other, for its size and to leave the connection usable.
     await read()
+  })
+  live.handle('/track', 512, async read => {
+    const arrivedMs = now()
+    const { channels, ageMs } = JSON.parse((await read()).toString())
+    if (!(ageMs >= 0 && ageMs < 60000)) throw new Refusal(400)
+    // Requests can overtake each other; an older capture must not replace a newer one.
+    const next = { atMs: arrivedMs - ageMs, channels: channelsIn(channels) }
+    if (!sample || next.atMs > sample.atMs) sample = next
+  })
+  live.handle('/track/neutral', 512, async read => {
+    neutral = channelsIn(JSON.parse((await read()).toString()).channels)
+    bound = undefined
+  })
+  live.handle('/track/tuning', 512, async read => {
+    const parsed = readTuning(JSON.parse((await read()).toString()))
+    if (!parsed) throw new Refusal(400)
+    tuning = {
+      sensitivity: parsed.sensitivity ?? tuning.sensitivity,
+      inverted: parsed.inverted ? { ...tuning.inverted, ...parsed.inverted } : tuning.inverted
+    }
+    bound = undefined
   })
 
   return {

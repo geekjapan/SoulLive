@@ -80,6 +80,17 @@ npm run verify:stop
 
 実際のモデルと操作画面で、文字と音声の会話、履歴、worker の強制終了後の復帰、作り直せない間の手動継続、停止、声に合わせた口の動きを確認します。マイクの代わりに、合成した日本語音声をページ内の MediaStream に流します。`verify:microphone` は、録音中の切断、破棄、20 秒での停止のそれぞれで、送信を押すまで何も送らないことを確認します。モデルは使いません。実機のマイクとブラウザの許可は確認しません。`verify:stop` は、操作画面を8つのタブで開いて返答待ちで埋め、それぞれのタブから停止し、押してから音が止まるまで 200 ms 未満であることを確認します。停止の確認を待つ表示と、確認できない時の案内、送信と停止の順序の入れ替え、遅れた応答が次の依頼の待機とエラーの表示を消さないことも、実際の操作画面で見ます。推論と声は代役です。音が必要なので、音声出力（仮想でも可）を用意します。`npm test` の実 chibi 試験は、`SOULLIVE_CHIBI_RUNTIME=node_modules/chibi-runtime`、`SOULLIVE_CHIBI_MODELS` と `SOULLIVE_CHIBI_VOICES` に `.runtime/chibi` を指定すると動きます。
 
+## 顔追跡と会話演技を測る
+
+```sh
+npm run face
+npm run verify:tracking -- "$work/stella.inx" /path/to/face.webm "$work/check-tracking-inx"
+npm run verify:performance -- "$work/stella.inx" "$work/check-performance-inx"
+```
+
+- `verify:tracking` は操作画面内で実 MediaPipe 検出器を動かし、合成顔動画（`face.webm`）を仮想カメラとして流します。正面校正、左右・上下・傾き・左右まばたき・口の画素変化、反転設定、口の手動固定優先、顔喪失時の待機動作への自然復帰、カメラ停止・再開始・切断、送信ペイロードが数値のみ（300 バイト未満）であることを INX・INP・Iki の3形式で検証します。物理カメラ実機は未確認です。
+- `verify:performance` は許可リストの表情・視線・動作（smile、sad、left、right、nod、shake、tilt）が発話時計と字幕・口に同期して実モデル画素を動かすこと、手動・AI モード切替、待機呼吸、終了・停止・次発話で AI 演技が残留しないことを INX・INP・Iki の3形式で検証します。
+
 ## 配信画面の声と字幕を測る
 
 ```sh

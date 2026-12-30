@@ -34,7 +34,7 @@ test('取消後の古い世代を識別できる', () => {
 })
 
 const snapshot = (epoch: number, seq: number, sessionId = 's1'): Snapshot => ({
-  version: 2, sessionId, revision: 0, atMs: 0, sentAtMs: 0, scene: defaultScene, physics: false,
+  version: 2, sessionId, revision: 0, atMs: 0, sentAtMs: 0, scene: defaultScene, physics: false, mode: 'ai',
   speech: { epoch, seq }, actor: null
 })
 const say = (utteranceId: string, epoch: number, seq: number, kind: 'start' | 'end' = 'start', sessionId = 's1'): SpeechPacket =>
