@@ -20,7 +20,7 @@ const timedOut = '顔追跡の準備が時間内に終わりませんでした�
 const stalledText = 'カメラの映像が止まっています。映像が再開すると追跡を再開します。'
 const hiddenText = '操作画面が背面にあり、顔追跡が途切れる場合があります。前面に戻すと再開します。'
 
-export type TuningState = Partial<FaceTuning> & { version?: number }
+export type TuningState = Partial<FaceTuning> & { version?: number, sessionId?: string }
 type VisionModule = typeof import('@mediapipe/tasks-vision')
 
 export interface CameraOptions {
@@ -50,7 +50,7 @@ function closeDetector(detector: FaceLandmarker | undefined) {
  */
 export function mountCamera(
   host: HTMLElement,
-  ask: (path: string, body: BodyInit) => Promise<unknown>,
+  ask: (path: string, body: BodyInit, refused?: string) => Promise<unknown>,
   closed: (event: 'ended' | 'off') => void,
   options: CameraOptions = {}
 ) {
@@ -80,8 +80,19 @@ export function mountCamera(
   let sendingTuning = false
   let inFlightSensitivity = false
   const inFlightInverted = new Set<Part>()
+  let remoteSession: string | undefined
+  /** Sessions that a later one has replaced. A late answer of theirs speaks of a service that is gone. */
+  const replacedSessions = new Set<string>()
   let remoteVersion = -1
   let latestRemote: TuningState | undefined
+  let tuningError = false
+
+  /** The line below the buttons tells the result of the last thing the operator did. */
+  function noteResult(text: string, ofTuning = false) {
+    const result = host.querySelector('#neutral-status')
+    if (result) result.textContent = text
+    tuningError = ofTuning
+  }
 
   function renderRemote() {
     if (!latestRemote) return
@@ -99,7 +110,14 @@ export function mountCamera(
   }
 
   function applyTuning(remote: TuningState | undefined) {
-    if (!remote) return
+    if (!remote || remote.sessionId && replacedSessions.has(remote.sessionId)) return
+    // Versions start again with the service, so a lower one of a new session is not old.
+    if (remote.sessionId && remoteSession && remote.sessionId !== remoteSession) {
+      replacedSessions.add(remoteSession)
+      remoteVersion = -1
+      latestRemote = undefined
+    }
+    if (remote.sessionId) remoteSession = remote.sessionId
     if (typeof remote.version === 'number') {
       if (remote.version < remoteVersion) return
       remoteVersion = remote.version
@@ -108,6 +126,7 @@ export function mountCamera(
     }
     latestRemote = {
       ...latestRemote,
+      ...remote.sessionId !== undefined && { sessionId: remote.sessionId },
       ...remote.sensitivity !== undefined && { sensitivity: remote.sensitivity },
       ...remote.inverted !== undefined && { inverted: { ...remote.inverted } },
       ...remote.version !== undefined && { version: remote.version }
@@ -115,13 +134,22 @@ export function mountCamera(
     renderRemote()
   }
 
+  /** Returns false when the answer could not be read, so what the service holds now is not known. */
   async function readTuningResponse(res: unknown) {
     if (res && typeof (res as Response).json === 'function') {
       try {
         const data = await (res as Response).json()
         if (data && typeof data === 'object') applyTuning(data as TuningState)
-      } catch {}
+      } catch {
+        return false
+      }
     }
+    return true
+  }
+
+  /** Asks what the service holds now. An edit that still waits brings its own answer. */
+  function resync() {
+    if (pendingSensitivity === undefined && Object.keys(pendingInverted).length === 0) void syncTuning().catch(() => {})
   }
 
   async function flushTuning() {
@@ -145,17 +173,18 @@ export function mountCamera(
           for (const [part] of entries) inFlightInverted.add(part)
         }
         try {
-          const res = await ask('/track/tuning', JSON.stringify(patch))
+          const res = await ask('/track/tuning', JSON.stringify(patch), '感度・反転を反映できませんでした。')
           inFlightSensitivity = false
           inFlightInverted.clear()
-          await readTuningResponse(res)
-          renderRemote()
+          if (tuningError) noteResult('')
+          if (await readTuningResponse(res)) renderRemote()
+          else resync()
         } catch (error) {
           inFlightSensitivity = false
           inFlightInverted.clear()
+          noteResult(error instanceof Error ? error.message : '感度・反転を反映できませんでした。', true)
           renderRemote()
-          const result = host.querySelector('#neutral-status')
-          if (result) result.textContent = error instanceof Error ? error.message : '感度・反転を反映できませんでした。'
+          resync()
         }
       }
     } finally {
@@ -208,6 +237,7 @@ export function mountCamera(
       }
       handle.phase = 'fetch'
       const taskRes = await fetch('/mediapipe/face_landmarker.task', { method: 'GET', signal: controller.signal })
+      void taskRes.body?.cancel?.().catch(() => {})
       if (!taskRes.ok) throw Error(missing)
       if (handle.abandoned) throw Error('顔追跡を中断しました。')
       handle.phase = 'import'
@@ -272,7 +302,17 @@ export function mountCamera(
     let lastFrameAt = performance.now()
     let lastTickAt = lastFrameAt
     let slow = 0
+    let detectFailures = 0
+    let activeDetector: FaceLandmarker | undefined
     let onVisibility = () => {}
+
+    function discardBrokenDetector() {
+      if (!activeDetector) return
+      const broken = activeDetector
+      activeDetector = undefined
+      if (cachedDetector === broken) cachedDetector = undefined
+      closeDetector(broken)
+    }
 
     function release() {
       open = false
@@ -287,6 +327,7 @@ export function mountCamera(
       video.srcObject = null
       neutral.disabled = stop.hidden = true
       recent = []
+      if (detectFailures > 0) discardBrokenDetector()
       if (close === stopThis) close = undefined
     }
 
@@ -356,6 +397,7 @@ export function mountCamera(
 
     clearTimeout(startupTimer)
     startupTimer = undefined
+    activeDetector = detector
     ready = true
     neutral.disabled = false
     lastFrameAt = lastTickAt = performance.now()
@@ -376,7 +418,27 @@ export function mountCamera(
         if (video.currentTime !== last) {
           last = video.currentTime
           lastFrameAt = at
-          const channels = channelsOf(detector.detectForVideo(video, at))
+          let detected
+          try {
+            detected = detector.detectForVideo(video, at)
+            detectFailures = 0
+          } catch (error) {
+            detectFailures++
+            console.error('顔検出器が失敗しました。', error)
+            if (detectFailures >= 3) {
+              discardBrokenDetector()
+              // The device is still there, so this is a stop and not a lost connection.
+              if (open) {
+                release()
+                say('顔検出に連続して失敗したため、カメラを停止しました。もう一度「カメラを開始」を押してください。')
+                closed('off')
+              }
+            } else if (open && attempt === currentAttempt) {
+              say('顔の検出に失敗しました。繰り返す場合はカメラを再試行してください。')
+            }
+            return
+          }
+          const channels = channelsOf(detected)
           recent = recent.filter(sample => at - sample.at < neutralMs).slice(1 - neutralFrames)
           if (channels) {
             recent.push({ at, channels })
@@ -424,16 +486,15 @@ export function mountCamera(
     const sums: Record<string, number[]> = {}
     for (const { channels } of recent) for (const [name, value] of Object.entries(channels)) (sums[name] ??= []).push(value!)
     const mean = Object.fromEntries(Object.entries(sums).map(([name, all]) => [name, all.reduce((a, b) => a + b, 0) / all.length]))
-    const result = host.querySelector('#neutral-status')!
     if (recent.length < 3) {
-      result.textContent = '顔が見つからないため、登録できません。'
+      noteResult('顔が見つからないため、登録できません。')
       return
     }
     try {
       await ask('/track/neutral', JSON.stringify({ channels: mean }))
-      result.textContent = '今の顔を正面として登録しました。'
+      noteResult('今の顔を正面として登録しました。')
     } catch (error) {
-      result.textContent = error instanceof Error ? error.message : '登録できませんでした。'
+      noteResult(error instanceof Error ? error.message : '登録できませんでした。')
     }
   }
   stop.onclick = () => close?.('off')

@@ -39,21 +39,62 @@ function iki(image: Buffer = png(2, 2), changes: object = {}) {
   }))
 }
 
-test('Iki v1 の口・顔を読み、復号できない画像と口のないモデルを確定前に断る', async () => {
+test('Iki v1 の口・顔を読み、未割当部位を省き、復号できない画像と口のないモデルを確定前に断る', async () => {
   assert.equal(ikiMaxBytes, maxBytes)
-  const { mouth, yaw, ...others } = await inspectModel(iki(), 'iki')
+  // Unbound ParamAngleX must be omitted from rig per docs/contract.md.
+  const unboundRig = await inspectModel(iki(), 'iki')
+  assert.deepEqual(unboundRig, {
+    mouth: { uuid: 2, name: 'ParamMouthOpenY', min: 0, max: 1, rest: 0 }
+  })
+  // Bound ParamAngleX (via part binding) is included in rig.
+  const basePart = JSON.parse(iki().toString()).parts[0]
+  const boundIki = iki(undefined, {
+    parts: [{
+      ...basePart,
+      bindings: [
+        ...basePart.bindings,
+        { parameter: 'ParamAngleX', channel: 'translateX', from: -10, to: 10 }
+      ]
+    }]
+  })
+  const { mouth, yaw, ...others } = await inspectModel(boundIki, 'iki')
   assert.deepEqual([mouth, yaw, others], [
     { uuid: 2, name: 'ParamMouthOpenY', min: 0, max: 1, rest: 0 }, { uuid: 1, name: 'ParamAngleX', min: -30, max: 30, rest: 0 }, {}
   ])
+  // How much of a part another one covers is a binding too: here the eye closes behind the mouth's mesh.
+  const covered = iki(undefined, {
+    parameters: [...JSON.parse(iki().toString()).parameters, { id: 'ParamEyeLOpen', min: 0, max: 1, default: 1 }],
+    parts: [
+      { ...basePart, mesh: { vertices: [0, 0, 10, 0, 0, 10], uvs: [0, 0, 1, 0, 0, 1], indices: [0, 1, 2] } },
+      {
+        id: 'eye', color: [1, 1, 1, 1], width: 10, height: 10, transform: { x: 0, y: 0 }, order: 1,
+        occlusion: { by: ['mouth'], parameter: 'ParamEyeLOpen', stops: [{ value: 0, amount: 1 }, { value: 1, amount: 0 }] }
+      }
+    ]
+  })
+  assert.deepEqual((await inspectModel(covered, 'iki')).leftEye, { uuid: 3, name: 'ParamEyeLOpen', min: 0, max: 1, rest: 1 })
   await inspectModel(iki(png(3, 3, deflateSync(Buffer.alloc(50)), 1)), 'iki')
   const badCrc = png(2, 2)
   badCrc[45]! ^= 1
+  // Bit depth 0 with a right IHDR checksum, so only the pixel check sees it.
+  const zeroDepthHeader = Buffer.alloc(13)
+  zeroDepthHeader.writeUInt32BE(2)
+  zeroDepthHeader.writeUInt32BE(2, 4)
+  zeroDepthHeader.set([0, 6, 0, 0, 0], 8)
+  const badDepthPng = Buffer.concat([
+    Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'),
+    chunk('IHDR', zeroDepthHeader),
+    chunk('IDAT', deflateSync(Buffer.alloc(2))),
+    chunk('IEND', Buffer.alloc(0))
+  ])
   const refused = {
     crc: iki(badCrc),
     // The checksums of the next three files are right. Only their pixels are not.
     garbage: iki(png(2, 2, Buffer.from('not a zlib stream'))),
     short: iki(png(2, 2, deflateSync(Buffer.alloc(17)))),
     long: iki(png(2, 2, deflateSync(Buffer.alloc(1 << 20)))),
+    depthZero: iki(badDepthPng),
+    badBase64: iki(undefined, { textures: [{ source: 'data:image/png;base64,!!!invalid!!!' }] }),
     dimensions: iki(png(8193, 1)),
     unbound: iki(undefined, { parts: [{ ...JSON.parse(iki().toString()).parts[0], bindings: [] }] }),
     version: iki(undefined, { version: 2 }),
@@ -87,6 +128,7 @@ test('読めないファイルには、原因に合った日本語の対処を�
     ['外部画像の Iki', iki(undefined, { textures: [{ source: 'https://example.com/a.png' }] }), 'iki', /外部.*埋め込/],
     ['相対パスの Iki', iki(undefined, { textures: [{ source: '/outside.png' }] }), 'iki', /外部.*埋め込/],
     ['JPEG の Iki', iki(undefined, { textures: [{ source: 'data:image/jpeg;base64,/9j/' }] }), 'iki', /PNG/],
+    ['base64 が壊れた Iki', iki(undefined, { textures: [{ source: 'data:image/png;base64,!!!invalid!!!' }] }), 'iki', /PNG/],
     ['別の誤りがある Iki', iki(undefined, { parts: [{ ...model.parts[0], width: 'wide' }] }), 'iki', /定義が正しくありません/],
     ['配列だけの Iki', Buffer.from('[]'), 'iki', /Iki v1/],
     ['大きすぎる Iki', Buffer.alloc(maxBytes + 1, ' '), 'iki', /32 MiB/]

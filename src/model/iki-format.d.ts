@@ -11,6 +11,7 @@ interface IkiNode {
   warps?: Binding[]
   warp2d?: Binding
   warps2d?: Binding[]
+  occlusion?: Binding
 }
 
 export function parseIkiModel(input: unknown): {

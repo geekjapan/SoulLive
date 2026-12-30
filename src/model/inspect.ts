@@ -19,9 +19,9 @@ export async function inspectModel(bytes: Uint8Array, format: Format): Promise<R
   if (format !== 'iki') return inspect(bytes)
   // Pages that only open Soul2D files do not load the Iki reader.
   const { checkPixels, readIki } = await import('./iki.js')
-  const { mouth, axes, model } = readIki(bytes)
+  const { mouth, boundAxes, model } = readIki(bytes)
   await checkPixels(model.textures ?? [])
-  return rigOf(mouth, name => axes.find(axis => axis.name === name))
+  return rigOf(mouth, name => boundAxes.find(axis => axis.name === name))
 }
 
 function requireModel(valid: unknown): asserts valid {

@@ -1243,6 +1243,86 @@ test('openOutput の非終了時非表示は /voice を直列化し並列送信�
   assert.deepEqual(asked.at(-1), { count: asked.at(-1)!.count, sound: 'off', ability: 'hidden' })
 })
 
+/** An output page with a fake device and nothing to play, asking a service that the test answers. */
+async function openQuiet(t: TestContext, answer: (n: number) => Promise<boolean>) {
+  const { openOutput } = await import('../src/obs/page.js')
+  const saved = {
+    document: globalThis.document,
+    window: globalThis.window,
+    AudioContext: globalThis.AudioContext,
+    AudioWorkletNode: globalThis.AudioWorkletNode,
+    AudioBufferSourceNode: globalThis.AudioBufferSourceNode,
+    OscillatorNode: globalThis.OscillatorNode,
+    GainNode: globalThis.GainNode
+  }
+  t.after(() => Object.assign(globalThis, saved))
+  const win = new EventTarget()
+  const doc = Object.assign(new EventTarget(), {
+    hidden: false,
+    createElement: () => ({ className: '', hidden: true, textContent: '' })
+  })
+  class FakeNode { connect(next: unknown) { return next } disconnect() {} }
+  class FakeSource extends FakeNode { start() {} stop() {} }
+  class FakeGain extends FakeNode {
+    gain = { value: 1, cancelScheduledValues() {}, setValueAtTime() { return this }, linearRampToValueAtTime() { return this } }
+  }
+  class FakeWorklet extends FakeNode { port = { postMessage() {}, onmessage: undefined } }
+  class FakeAudioContext {
+    state = 'running'; sampleRate = 48000; destination = {}; outputLatency = 0.05; baseLatency = 0.01; currentTime = 1
+    audioWorklet = { addModule: async () => {} }
+    resume = async () => {}
+    decodeAudioData = async (d: ArrayBuffer) => d as unknown as AudioBuffer
+  }
+  Object.assign(globalThis, {
+    document: doc, window: win, AudioContext: FakeAudioContext, AudioWorkletNode: FakeWorklet,
+    AudioBufferSourceNode: FakeSource, OscillatorNode: FakeSource, GainNode: FakeGain
+  })
+  const asked: { count: number, sound: string, ability: string }[] = []
+  openOutput({
+    parent: { append() {} } as unknown as HTMLElement,
+    load: async () => new ArrayBuffer(0),
+    ask: async state => answer(asked.push(state)),
+    began: async () => true
+  })
+  t.after(() => win.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: false })))
+  return {
+    asked,
+    hide() {
+      doc.hidden = true
+      doc.dispatchEvent(new Event('visibilitychange'))
+    }
+  }
+}
+
+/** A request that fails as one to a stopped service does: not at once, and every time. */
+const unreachable = async () => {
+  await new Promise(resolve => setTimeout(resolve, 5))
+  throw Error('unreachable')
+}
+
+test('openOutput はサービスに届かない間、非表示になっても問い合わせを連打しない', async t => {
+  const { asked, hide } = await openQuiet(t, async n => n === 1 || unreachable())
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const before = asked.length
+  hide()
+  await new Promise(resolve => setTimeout(resolve, 200))
+  // The notice of silence and one more at once. The next one waits for the ordinary period.
+  assert.equal(asked.length - before, 2)
+  assert(asked.slice(before).every(a => a.sound === 'off' && a.ability === 'hidden'))
+})
+
+test('openOutput は問い合わせ中に非表示になった時の無音通知が失敗しても、周期を待たず一度だけ送り直す', async t => {
+  let release!: (granted: boolean) => void
+  const { asked, hide } = await openQuiet(t, n => n === 1 ? new Promise<boolean>(resolve => { release = resolve }) : unreachable())
+  await new Promise(resolve => setTimeout(resolve, 10))
+  hide()
+  assert.equal(asked.length, 1, 'the request in flight is not doubled')
+  release(true)
+  await new Promise(resolve => setTimeout(resolve, 200))
+  assert.equal(asked.length - 1, 2)
+  assert(asked.slice(1).every(a => a.sound === 'off' && a.ability === 'hidden'))
+})
+
 test('Turn の #counts は非選択・非担当の古い出力を上限内に収め、担当と選択出力の順序保護は維持する', () => {
   let nowMs = 0
   const turn = new Turn(() => nowMs)

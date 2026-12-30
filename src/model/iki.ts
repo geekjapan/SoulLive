@@ -13,10 +13,18 @@ function checkImage(ok: unknown): asserts ok {
   if (!ok) throw Error('Iki v1 の埋め込み PNG 画像を確認してください。')
 }
 
+function decodeBase64(value: string) {
+  try {
+    return atob(value)
+  } catch {
+    checkImage(false)
+  }
+}
+
 // Check sizes before the browser decodes any atlas. Decoders can silently ignore bad CRCs.
 function pngSize(source: string) {
   checkImage(source.startsWith(pngPrefix))
-  const raw = atob(source.slice(pngPrefix.length))
+  const raw = decodeBase64(source.slice(pngPrefix.length))
   checkImage(raw.startsWith('\x89PNG\r\n\x1a\n') && raw.length >= 45)
   const word = (at: number) => ((raw.charCodeAt(at) << 24) | (raw.charCodeAt(at + 1) << 16) |
     (raw.charCodeAt(at + 2) << 8) | raw.charCodeAt(at + 3)) >>> 0
@@ -57,8 +65,9 @@ export async function checkPixels(textures: readonly { source: string }[]) {
     for (let p = 8; p < raw.length; p += view.getUint32(p) + 12) {
       if (view.getUint32(p + 4) === 0x49444154) parts.push(raw.subarray(p + 8, p + 8 + view.getUint32(p)))
     }
-    const depth = raw[24]!, channels = [1, 0, 3, 1, 2, 0, 4][raw[25]!], interlaced = raw[28] !== 0
-    checkImage(channels)
+    const depth = raw[24]!, colorType = raw[25]!, channels = [1, 0, 3, 1, 2, 0, 4][colorType], interlaced = raw[28] !== 0
+    const validDepths: Record<number, readonly number[]> = { 0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16] }
+    checkImage(channels && validDepths[colorType]?.includes(depth))
     // Every row starts with one filter byte. Interlacing splits the picture into up to twice as many rows.
     const expected = (Math.ceil(view.getUint32(16) * depth * channels / 8) + 1) * view.getUint32(20)
     let length = 0
@@ -127,12 +136,14 @@ export function readIki(bytes: Uint8Array) {
     }
     return { uuid: i + 1, name: p.id, min: p.min, max: p.max, rest: p.default }
   })
-  const name = 'ParamMouthOpenY'
-  const mouth: Axis | undefined = axes.find(a => a.name === name)
-  const bound = model.parts.concat(model.deformers ?? []).some(node => {
-    const bindings = [node.warp2d, ...(node.bindings ?? []), ...(node.warps ?? []), ...(node.warps2d ?? [])]
-    return bindings.some(b => b && (b.parameter === name || b.parameterY === name))
+  // Only what changes the picture counts: transforms, mesh shapes, and how much of a part others cover.
+  const nodes = model.parts.concat(model.deformers ?? [])
+  const isBound = (paramName: string) => nodes.some(node => {
+    const bindings = [node.warp2d, node.occlusion, ...(node.bindings ?? []), ...(node.warps ?? []), ...(node.warps2d ?? [])]
+    return bindings.some(b => b && (b.parameter === paramName || b.parameterY === paramName))
   })
-  if (!mouth || !bound) throw Error(noMouth)
-  return { model, axes, mouth, largestTexture }
+  const boundAxes = axes.filter(a => isBound(a.name))
+  const mouth: Axis | undefined = boundAxes.find(a => a.name === 'ParamMouthOpenY')
+  if (!mouth) throw Error(noMouth)
+  return { model, axes, boundAxes, mouth, largestTexture }
 }

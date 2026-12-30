@@ -13,6 +13,8 @@ export async function resolve(specifier, context, nextResolve) {
   if (context.parentURL?.includes('/dist/src/control.js')) {
     if (specifier === './view.js') return { shortCircuit: true, url: 'talk-test://view' }
     if (specifier === './model/player.js') return { shortCircuit: true, url: 'talk-test://player' }
+    // Only the device test drives the camera itself.
+    if (specifier === './camera.js' && context.parentURL.includes('unit=devices')) return { shortCircuit: true, url: 'talk-test://camera' }
   }
   return nextResolve(specifier, context)
 }
@@ -29,6 +31,13 @@ export async function load(url, context, nextLoad) {
       shortCircuit: true,
       format: 'module',
       source: 'export const openPlayer = async () => ({ dispose() {} })'
+    }
+  }
+  if (url === 'talk-test://camera') {
+    return {
+      shortCircuit: true,
+      format: 'module',
+      source: 'export const mountCamera = () => ({ camera: () => globalThis.__controlTestCamera(), applyTuning() {}, syncTuning: async () => {} })'
     }
   }
   return nextLoad(url, context)
@@ -745,4 +754,238 @@ test('talk.ts は addModule 待ちの期限切れ・切断および初回フレ�
     await p2
     assert.equal(bySelector.get('#record')!.disabled, false)
   })
+})
+
+test('talk.ts は connect 例外・稼働後 AudioContext 終了・手動停止ボタンで資源解放し再試行できる', async t => {
+  const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const saved = {
+    document: globalThis.document,
+    AudioContext: globalThis.AudioContext,
+    AudioWorkletNode: globalThis.AudioWorkletNode
+  }
+  t.after(() => {
+    if (navDesc) Object.defineProperty(globalThis, 'navigator', navDesc)
+    Object.assign(globalThis, saved)
+  })
+  globalThis.document = { createElement: (tag: string) => fakeElement(tag) } as unknown as Document
+
+  class FakeTrack extends EventTarget {
+    readyState: 'live' | 'ended' = 'live'
+    stopped = false
+    onended: (() => void) | null = null
+    stop() { this.stopped = true; this.readyState = 'ended' }
+  }
+  let currentTrack!: FakeTrack
+  let currentNode!: { port: { onmessage: ((e: { data: Float32Array }) => void) | null } }
+  let contexts: FakeAudioContext[] = []
+  let failConnect = false
+
+  class FakeAudioContext extends EventTarget {
+    state: 'running' | 'suspended' | 'closed' = 'running'
+    sampleRate = 16000
+    closed = false
+    audioWorklet = { addModule: async () => {} }
+    constructor() { super(); contexts.push(this) }
+    createMediaStreamSource() {
+      return {
+        connect() {
+          if (failConnect) throw Error('connect failed')
+        }
+      }
+    }
+    async resume() {}
+    async close() { this.closed = true; this.state = 'closed' }
+  }
+  class FakeWorkletNode {
+    port = { onmessage: null as ((e: { data: Float32Array }) => void) | null }
+    constructor() { currentNode = this }
+  }
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        async getUserMedia() {
+          currentTrack = new FakeTrack()
+          return { getTracks: () => [currentTrack], getAudioTracks: () => [currentTrack] }
+        }
+      }
+    }
+  })
+  Object.assign(globalThis, { AudioContext: FakeAudioContext, AudioWorkletNode: FakeWorkletNode })
+
+  // 1. Synchronous connect() throw cleans up immediately and allows retry.
+  failConnect = true
+  const { host, bySelector } = makeTalkHost()
+  const micStop = fakeElement('button')
+  micStop.hidden = true
+  bySelector.set('#mic-stop', micStop)
+  const closedEvents: unknown[] = []
+  const talk = mountTalk(host, async () => new Response('{}'), (ev?: unknown) => closedEvents.push(ev ?? 'ended'))
+
+  await assert.rejects(() => talk.microphone(), /connect failed/)
+  assert.equal(currentTrack.stopped, true)
+  assert.equal(contexts[0]!.closed, true)
+
+  // 2. After connect succeeds, AudioContext statechange -> closed triggers ended and releases track.
+  failConnect = false
+  const p2 = talk.microphone()
+  await new Promise(r => setTimeout(r, 10))
+  currentNode.port.onmessage?.({ data: new Float32Array(128) })
+  await p2
+  assert.equal(micStop.hidden, false, '#mic-stop must appear once microphone is active')
+  const ctx2 = contexts[1]!
+  const track2 = currentTrack
+  ctx2.state = 'closed'
+  ctx2.dispatchEvent(new Event('statechange'))
+  assert.equal(track2.stopped, true, 'runtime AudioContext closure must stop microphone track')
+  assert.equal(closedEvents.at(-1), 'ended')
+  assert.equal(micStop.hidden, true)
+
+  // 3. Clicking #mic-stop stops microphone manually with 'off' event and allows restart.
+  const p3 = talk.microphone()
+  await new Promise(r => setTimeout(r, 10))
+  currentNode.port.onmessage?.({ data: new Float32Array(128) })
+  await p3
+  assert.equal(micStop.hidden, false)
+  const track3 = currentTrack
+  const ctx3 = contexts[2]!
+  ;(micStop.onclick as (() => void) | null)?.()
+  assert.equal(track3.stopped, true)
+  assert.equal(ctx3.closed, true)
+  assert.equal(micStop.hidden, true)
+  assert.equal(closedEvents.at(-1), 'off')
+})
+
+/** The control page on a fake DOM, talking to a service of its own. answer may hold or replace a request. */
+async function openControl(t: TestContext, unit: string,
+  answer: (path: string, init: RequestInit | undefined, pass: () => Promise<Response>) => Promise<Response>) {
+  const live = await start(0, 0)
+  const { origin, hash } = new URL(live.control)
+  const realFetch = globalThis.fetch
+  const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const saved = {
+    window: globalThis.window,
+    document: globalThis.document,
+    location: globalThis.location,
+    fetch: globalThis.fetch,
+    localStorage: globalThis.localStorage,
+    EventSource: globalThis.EventSource
+  }
+  t.after(() => {
+    if (navDesc) Object.defineProperty(globalThis, 'navigator', navDesc)
+    Object.assign(globalThis, saved)
+    delete (globalThis as Record<string, unknown>).__controlTestSend
+    delete (globalThis as Record<string, unknown>).__controlTestCamera
+    live.close()
+  })
+  const win = new EventTarget()
+  const buttons: ReturnType<typeof fakeElement>[] = []
+  const outputAlert = fakeElement('div')
+  outputAlert.querySelector = () => fakeElement('button')
+  const elements = new Map<string, ReturnType<typeof fakeElement>>([
+    ['#mouth', fakeElement('input')],
+    ['fieldset', fakeElement('fieldset')],
+    ['#output-alert', outputAlert],
+    ['#talk', makeTalkHost().host as unknown as ReturnType<typeof fakeElement>]
+  ])
+  const doc = {
+    querySelector: (selector: string) => {
+      if (!elements.has(selector)) elements.set(selector, fakeElement())
+      return elements.get(selector)!
+    },
+    createElement: (tag: string) => {
+      const el = fakeElement(tag)
+      if (tag === 'button') buttons.push(el)
+      return el
+    }
+  }
+  const fakeFetch = (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input)
+    const reqInit: RequestInit = init?.method === 'POST'
+      ? { ...init, headers: { Origin: origin, ...(init.headers as Record<string, string> | undefined) } }
+      : { ...init }
+    return answer(path, init, () => realFetch(path.startsWith('/') ? origin + path : path, reqInit))
+  }
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { clipboard: { writeText: async () => {} } } })
+  Object.assign(globalThis, {
+    window: win,
+    document: doc,
+    location: { hash, origin, reload() {} },
+    fetch: fakeFetch,
+    localStorage: { getItem: () => null, setItem() {} },
+    EventSource: { CLOSED: 2 },
+    __controlTestSend: () => false
+  })
+  const controlSpec = `../src/control.js?unit=${unit}`
+  await import(controlSpec)
+  const click = (label: string) => {
+    const button = buttons.find(b => b.textContent === label || (b.children as unknown[]).includes(label))
+    assert(button, label)
+    ;(button.dispatch as (name: string) => void)('click')
+  }
+  return { live, win, elements, click }
+}
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+test('control.ts はカメラの準備中に選んだモードを上書きせず、続けて選んだモードは選んだ順に届ける', async t => {
+  let held: (() => void) | undefined
+  let holdNext = false
+  const { live, click } = await openControl(t, 'devices', (path, _init, pass) => {
+    if (path !== '/mode' || !holdNext) return pass()
+    holdNext = false
+    return new Promise<void>(resolve => { held = resolve }).then(pass)
+  })
+  const hooks = globalThis as Record<string, unknown>
+  let cameraReady!: () => void
+  hooks.__controlTestCamera = () => new Promise<void>(resolve => { cameraReady = resolve })
+  click('カメラを開始')
+  click('手動')
+  await sleep(30)
+  assert.equal(live.snapshot().mode, 'manual')
+  cameraReady()
+  await sleep(30)
+  assert.equal(live.snapshot().mode, 'manual', 'the choice made while the camera started stays')
+
+  // Without a choice in between, starting the camera switches to tracking.
+  hooks.__controlTestCamera = async () => {}
+  click('カメラを開始')
+  await sleep(30)
+  assert.equal(live.snapshot().mode, 'tracking')
+
+  // The first request is late on its way. The later choice must not be overtaken by it.
+  holdNext = true
+  click('AI')
+  click('手動')
+  await sleep(30)
+  held!()
+  await sleep(30)
+  assert.equal(live.snapshot().mode, 'manual')
+})
+
+test('control.ts は送信中の口スライダーを、遅れて届いた姿勢の値へ戻さない', async t => {
+  let respond: (() => void) | undefined
+  const { win, elements } = await openControl(t, 'mouth', (path, _init, pass) => path !== '/manual' ? pass()
+    : new Promise<Response>(resolve => { respond = () => resolve(new Response(null, { status: 204 })) }))
+  const pose = (value: number) => win.dispatchEvent(new CustomEvent('pose', { detail: { actor: {
+    model: { id: 'sha256:' + '0'.repeat(64), format: 'inx', rig: { mouth: { uuid: 1, name: 'ParamMouthOpenY', min: 0, max: 1, rest: 0 } } },
+    pose: { mouth: { value, source: 'manual' } },
+    manual: {}
+  } } }))
+  const slider = elements.get('#mouth')!
+  pose(0.2)
+  assert.equal(slider.value, '0.2')
+  slider.value = '0.8'
+  slider.valueAsNumber = 0.8
+  ;(slider.oninput as () => void)()
+  await sleep(10)
+  pose(0.2)
+  assert.equal(slider.value, '0.8', 'a pose from before the change does not move the slider back')
+  pose(0.8)
+  respond!()
+  await sleep(10)
+  assert.equal(slider.value, '0.8')
+  pose(0.5)
+  assert.equal(slider.value, '0.5', 'once the edit is through, the slider follows the model again')
 })

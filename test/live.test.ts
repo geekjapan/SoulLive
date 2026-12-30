@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { Agent, request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10,6 +10,7 @@ import type { Worker } from 'node:worker_threads'
 import type { SpeechPacket } from '../src/contract.js'
 import { connect } from '../src/live.js'
 import { start, type Live } from '../src/server.js'
+import { fileSettings, type SettingsStore } from '../src/settings.js'
 import { header } from './header.js'
 
 /** A stand-in for chibi-runtime. The words it hears choose how its worker behaves. */
@@ -43,7 +44,7 @@ export const load = async () => ({
 })`
 const asr = `export const load = async () => ({ recognize: samples => JSON.stringify({ sel: '音声' + samples.length }) })`
 
-async function open(t: TestContext, timeoutMs?: number) {
+async function open(t: TestContext, timeoutMs?: number, settings?: SettingsStore) {
   const runtime = await mkdtemp(join(tmpdir(), 'soullive-live-'))
   await mkdir(join(runtime, 'js'))
   await writeFile(join(runtime, 'package.json'), JSON.stringify({ name: 'chibi-runtime', version: '0.6.0' }))
@@ -51,10 +52,17 @@ async function open(t: TestContext, timeoutMs?: number) {
   await writeFile(join(runtime, 'js/asr.mjs'), asr)
   await writeFile(join(runtime, 'js/tts.mjs'), tts)
   const live = await start(0, 0)
-  const joined = connect(live, { runtime, models: runtime, ...timeoutMs && { timeoutMs } })
-  t.after(async () => {
+  const joined = connect(live, { runtime, models: runtime, ...timeoutMs && { timeoutMs }, ...settings && { settings } })
+  let stopped = false
+  /** Ends this service as a restart does. */
+  const stop = () => {
+    if (stopped) return
+    stopped = true
     joined.close()
     live.close()
+  }
+  t.after(async () => {
+    stop()
     await rm(runtime, { recursive: true })
   })
   const { origin, hash } = new URL(live.control)
@@ -75,7 +83,7 @@ async function open(t: TestContext, timeoutMs?: number) {
   const ended = async (count: number) => {
     while (speech.filter(({ kind }) => kind === 'end').length < count) await new Promise(resolve => setTimeout(resolve, 5))
   }
-  return { ...joined, live, origin, runtime, headers, issue, post, talk, speech, ended }
+  return { ...joined, stop, live, origin, runtime, headers, issue, post, talk, speech, ended }
 }
 
 test('操作側だけから会話し、返答を発話として1件ずつ発行する', async t => {
@@ -870,22 +878,22 @@ export const load = async () => ({
   // Read current tuning, partial merge across tabs, and out-of-order seq protection.
   const initRes = await post2('/track/tuning', {})
   assert.equal(initRes.status, 200, 'POST /track/tuning {} must return current tuning JSON')
-  assert.deepEqual(await initRes.json(), { sensitivity: 1, inverted: {}, version: 0 })
+  assert.deepEqual(await initRes.json(), { sessionId: live.sessionId, sensitivity: 1, inverted: {}, version: 0 })
 
   const rA = await post2('/track/tuning', { client: 'tabA', seq: 1, sensitivity: 1.8 })
   assert.equal(rA.status, 200)
-  assert.deepEqual(await rA.json(), { sensitivity: 1.8, inverted: {}, version: 1 })
+  assert.deepEqual(await rA.json(), { sessionId: live.sessionId, sensitivity: 1.8, inverted: {}, version: 1 })
 
   // Tab B sets inverted.mouth without touching sensitivity.
   const rB = await post2('/track/tuning', { client: 'tabB', seq: 1, inverted: { mouth: true } })
   assert.equal(rB.status, 200)
-  assert.deepEqual(await rB.json(), { sensitivity: 1.8, inverted: { mouth: true }, version: 2 })
+  assert.deepEqual(await rB.json(), { sessionId: live.sessionId, sensitivity: 1.8, inverted: { mouth: true }, version: 2 })
 
   // Out-of-order POST from tabA: seq 3 arrives BEFORE seq 2 -> seq 2 must be ignored!
   const r3 = await post2('/track/tuning', { client: 'tabA', seq: 3, sensitivity: 2.2 })
-  assert.deepEqual(await r3.json(), { sensitivity: 2.2, inverted: { mouth: true }, version: 3 })
+  assert.deepEqual(await r3.json(), { sessionId: live.sessionId, sensitivity: 2.2, inverted: { mouth: true }, version: 3 })
   const r2 = await post2('/track/tuning', { client: 'tabA', seq: 2, sensitivity: 0.4 })
-  assert.deepEqual(await r2.json(), { sensitivity: 2.2, inverted: { mouth: true }, version: 3 }, 'stale lower seq must not overwrite newer intent')
+  assert.deepEqual(await r2.json(), { sessionId: live.sessionId, sensitivity: 2.2, inverted: { mouth: true }, version: 3 }, 'stale lower seq must not overwrite newer intent')
 
   // Control serves cache-busted vision_bundle.mjs retry query; output and invalid query return 404.
   assert.equal((await fetch(origin + '/mediapipe/vision_bundle.mjs?try=2')).status, 200)
@@ -908,10 +916,10 @@ export const load = async () => ({
     assert.fail(msg + ': ' + JSON.stringify(live.snapshot().actor?.pose))
   }
   await wait(() => wsEvents.some(e => e.name === 'tuning'), 1500, 'WS must send tuning on connect')
-  assert.deepEqual(wsEvents.find(e => e.name === 'tuning')!.data, { sensitivity: 2.2, inverted: { mouth: true }, version: 3 })
+  assert.deepEqual(wsEvents.find(e => e.name === 'tuning')!.data, { sessionId: live.sessionId, sensitivity: 2.2, inverted: { mouth: true }, version: 3 })
   await post2('/track/tuning', { client: 'tabB', seq: 2, inverted: { yaw: true } })
   await wait(() => wsEvents.filter(e => e.name === 'tuning').length >= 2, 1500, 'WS must broadcast tuning updates')
-  assert.deepEqual(wsEvents.filter(e => e.name === 'tuning').at(-1)!.data, { sensitivity: 2.2, inverted: { mouth: true, yaw: true }, version: 4 })
+  assert.deepEqual(wsEvents.filter(e => e.name === 'tuning').at(-1)!.data, { sessionId: live.sessionId, sensitivity: 2.2, inverted: { mouth: true, yaw: true }, version: 4 })
 
   // Tuning/neutral update during AI utterance must not reset active AI performance.
   await post2('/track/tuning', { sensitivity: 1, inverted: { mouth: false, yaw: false } })
@@ -951,4 +959,47 @@ export const load = async () => ({
   assert.equal((await post2('/mode', { mode: 'ai' })).status, 204)
   await wait(() => live.snapshot().actor!.pose.yaw?.source !== 'tracking' && live.snapshot().actor!.pose.mouth?.source !== 'tracking', 100,
     'switching tracking -> ai must clear tracking pose within 100ms')
+})
+
+test('出演モード・感度・反転・正面校正はサービスを起動し直しても残り、そのまま追跡に効く', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'soullive-settings-'))
+  t.after(() => rm(dir, { recursive: true }))
+  const file = join(dir, 'settings.json')
+  const first = await open(t, undefined, fileSettings(file))
+  assert.equal(first.live.snapshot().mode, 'ai')
+  assert.equal((await first.post('/mode', { mode: 'tracking' })).status, 204)
+  assert.equal((await first.post('/track/neutral', { channels: { yaw: 10 } })).status, 204)
+  assert.equal((await first.post('/track/tuning', { sensitivity: 1.5, inverted: { yaw: true } })).status, 200)
+  first.stop()
+
+  const next = await open(t, undefined, fileSettings(file))
+  assert.equal(next.live.snapshot().mode, 'tracking')
+  const tuning = await (await next.post('/track/tuning', {})).json()
+  assert.deepEqual(tuning, { sessionId: next.live.sessionId, sensitivity: 1.5, inverted: { yaw: true }, version: 0 })
+  const inx = header(1, 16, [{ name: 'ParamAngleX', uuid: 4, min: [-30, 0], max: [30, 1], defaults: [0, 0], bindings: [{}] }])
+  const { modelId } = await (await next.post('/model/inx', inx)).json()
+  assert.equal((await next.post('/model/commit', { modelId })).status, 204)
+  assert.equal((await next.post('/track', { channels: { yaw: 20 }, ageMs: 0 })).status, 204)
+  // Calibrated at 10 and inverted, a turn to 20 looks the other way. Without the saved settings it would give +20.
+  let yaw
+  for (const end = Date.now() + 2000; Date.now() < end; await new Promise(resolve => setTimeout(resolve, 15))) {
+    yaw = next.live.snapshot().actor!.pose.yaw
+    if (yaw?.source === 'tracking' && Math.abs(yaw.value + 15) < 0.5) break
+  }
+  assert.equal(yaw?.source, 'tracking')
+  assert(Math.abs(yaw.value + 15) < 0.5, `yaw ${yaw.value}`)
+})
+
+test('壊れた設定は使わずに既定値で起動し、次の変更で正しい内容に置き換える', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'soullive-settings-'))
+  t.after(() => rm(dir, { recursive: true }))
+  const file = join(dir, 'settings.json')
+  await writeFile(file, '{"version":1,"mode":')
+  const said = t.mock.method(console, 'error', () => {})
+  const service = await open(t, undefined, fileSettings(file))
+  assert.equal(said.mock.callCount(), 1)
+  assert.equal(service.live.snapshot().mode, 'ai')
+  assert.equal((await service.post('/mode', { mode: 'manual' })).status, 204)
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')),
+    { version: 1, mode: 'manual', tuning: { sensitivity: 1, inverted: {} }, neutral: {} })
 })

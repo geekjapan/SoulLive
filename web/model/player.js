@@ -304,7 +304,7 @@ async function openNicx(bytes, format, axis) {
     return { canvas, axes, draw, drawPose, dispose }
   } catch (error) {
     noteLoss(error, canvas)
-    dispose()
+    try { dispose() } catch {}
     throw error
   }
 }

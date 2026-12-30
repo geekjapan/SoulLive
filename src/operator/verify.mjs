@@ -1,8 +1,10 @@
 // npm run build && node src/operator/verify.mjs DIRECTORY MODEL
 // Drives the operator panel in the real control page, with a model on a real output. No device is opened.
 import assert from 'node:assert/strict'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { connect } from '../../dist/src/live.js'
 import { start } from '../../dist/src/server.js'
+import { fileSettings } from '../../dist/src/settings.js'
 import { choose, open, read, until } from '../../tools/browser.mjs'
 
 const [dir, model] = process.argv.slice(2)
@@ -10,6 +12,7 @@ if (!dir || !model) throw Error('node src/operator/verify.mjs DIRECTORY MODEL')
 await mkdir(dir, { recursive: true })
 const session = await open()
 const services = [session.live]
+const joins = []
 const ports = [session.live.control, session.live.output].map(url => Number(new URL(url).port))
 const keyOf = live => new URL(live.control).hash.slice(1)
 const passed = []
@@ -211,9 +214,64 @@ try {
   assert.equal(await wrong.locator('#url').inputValue(), live.output)
   pass('操作用 URL やキー付きの URL を出力 URL として表示せず、再取得で回復する')
 
+  // The conversation side keeps the mode and the face settings. It comes on the same ports, as after a restart of SoulLive.
+  const file = dir + '/settings.json'
+  await rm(file, { force: true })
+  const restart = async () => {
+    live.close()
+    joins.at(-1)?.close()
+    live = await start(...ports)
+    services.push(live)
+    joins.push(connect(live, { runtime: '.', models: '.', settings: fileSettings(file) }))
+  }
+  await restart()
+  // Asking a device for input is the only way to a permission prompt, so every attempt is counted.
+  const spy = () => {
+    window.deviceCalls = []
+    const devices = navigator.mediaDevices
+    const real = devices.getUserMedia.bind(devices)
+    devices.getUserMedia = constraints => {
+      window.deviceCalls.push(Object.keys(constraints).filter(name => constraints[name]))
+      return real(constraints)
+    }
+  }
+  const desk = await session.page(live.control, { init: spy, width: 1080, height: 720 })
+  await says(desk.locator('#link'), 'サービスに接続中')
+  await desk.getByRole('button', { name: '追跡' }).click()
+  await desk.locator('#track-sensitivity').focus()
+  for (let i = 0; i < 5; i++) await desk.keyboard.press('ArrowRight')
+  await desk.getByLabel('左右').check()
+  assert.equal((await fetch(new URL('/track/neutral', live.control), { method: 'POST',
+    headers: { Origin: new URL(live.control).origin, 'X-Control-Key': keyOf(live) },
+    body: JSON.stringify({ channels: { yaw: 10 } }) })).status, 204)
+  const settings = { version: 1, mode: 'tracking', tuning: { sensitivity: 1.5, inverted: { yaw: true } }, neutral: { yaw: 10 } }
+  const saved = () => readFile(file, 'utf8').then(JSON.parse).catch(() => undefined)
+  for (const end = Date.now() + 5000; JSON.stringify(await saved()) !== JSON.stringify(settings) && Date.now() < end;) {
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  assert.deepEqual(await saved(), settings)
+
+  await restart()
+  await says(desk.locator('#link'), 'サービスが再起動しました。')
+  await desk.goto(live.control)
+  await says(desk.locator('#link'), 'サービスに接続中')
+  await desk.getByRole('button', { name: '追跡', pressed: true }).waitFor()
+  await until(desk, () => document.querySelector('#track-sensitivity').value === '1.5' &&
+    document.querySelector('#track-sensitivity-value').textContent === '1.5' &&
+    document.querySelector('[data-invert="yaw"]').checked)
+  await says(desk.locator('#camera'), '停止中')
+  await says(desk.locator('#microphone'), '停止中')
+  // A restored tracking mode must not open the camera, at once or a little later.
+  await desk.waitForTimeout(1500)
+  assert.deepEqual(await desk.evaluate(() => window.deviceCalls), [])
+  assert.equal(live.snapshot().mode, 'tracking')
+  await desk.screenshot({ path: dir + '/settings.png', fullPage: true })
+  pass('追跡モード・感度・反転・正面校正をサービスの再起動後も復元し、カメラとマイクは開かない')
+
   assert.deepEqual(session.errors, [])
   await writeFile(dir + '/result.json', JSON.stringify({ browser: session.browser.version(), passed }, null, 2) + '\n')
 } finally {
   await session.close()
+  for (const joined of joins) joined.close()
   for (const live of services) live.close()
 }

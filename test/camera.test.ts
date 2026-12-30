@@ -164,6 +164,7 @@ function setupBrowserEnv(t: test.TestContext, options: {
 
 test('video.play 固着は期限で失敗・資源解放して再試行でき、load 固着は停止・切断で即中断し遅延解決で復活しない', async t => {
   const { host, stop, status } = makeFaceHost()
+  t.after(() => (stop.dispatch as (name: string) => void)('click'))
   const events: ('ended' | 'off')[] = []
   const tracks: ReturnType<typeof makeTrack>[] = []
   let playBehavior: 'hang' | 'ok' = 'hang'
@@ -494,6 +495,7 @@ test('2画面で同一項目をほぼ同時変更しても応答と通知の順�
 
 test('検出器読込が毎回期限超えでも再試行で開始でき、import()固着・読込固着からも復帰し遅延完了を解放する', async t => {
   const { host, stop, status } = makeFaceHost()
+  t.after(() => (stop.dispatch as (name: string) => void)('click'))
   const tracks: ReturnType<typeof makeTrack>[] = []
   setupBrowserEnv(t, {
     getUserMedia: async () => {
@@ -595,5 +597,182 @@ test('検出器読込が毎回期限超えでも再試行で開始でき、impor
   hungInitResolve({ detectForVideo: () => faceDetection(), close() { hungInitClosed++ } } as unknown as FaceLandmarker)
   await new Promise(r => setTimeout(r, 20))
   assert.equal(hungInitClosed, 1, 'abandoned hung init detector must be closed when it resolves late')
+  ;(stop.dispatch as (name: string) => void)('click')
+})
+
+test('調整送信の失敗・拒否時に現在値を再取得して復元し、成功で案内を消し、再起動後の版低下でも再同期する', async () => {
+  const { host, sensitivity, sensitivityValue, boxes, neutralStatus } = makeFaceHost()
+  let serverState = { sessionId: 'sess-1', sensitivity: 1.2, inverted: { yaw: true } as Record<string, boolean>, version: 5 }
+  let failWrites = true
+  const calls: { body: Record<string, unknown>, refused?: string }[] = []
+
+  const face = mountCamera(host, async (_path, body, refused?: string) => {
+    const parsed = JSON.parse(String(body)) as Record<string, unknown>
+    calls.push({ body: parsed, refused })
+    if (Object.keys(parsed).length === 0) {
+      return { ok: true, json: async () => ({ ...serverState, inverted: { ...serverState.inverted } }) }
+    }
+    if (failWrites) throw Error(refused ?? '変更できません。')
+    if (typeof parsed.sensitivity === 'number') serverState.sensitivity = parsed.sensitivity
+    if (parsed.inverted && typeof parsed.inverted === 'object') {
+      serverState.inverted = { ...serverState.inverted, ...(parsed.inverted as Record<string, boolean>) }
+    }
+    serverState.version++
+    return { ok: true, json: async () => ({ ...serverState, inverted: { ...serverState.inverted } }) }
+  }, () => {})
+
+  // Case 1: Write fails BEFORE any WS event (latestRemote is undefined) -> must call syncTuning ({}) and revert UI!
+  sensitivity.value = '2.4'
+  ;(sensitivity.dispatch as (name: string) => void)('input')
+  await new Promise(r => setTimeout(r, 30))
+  assert.equal(sensitivity.value, '1.2', `failed write must re-sync UI to server 1.2, got ${sensitivity.value}`)
+  assert.equal(sensitivityValue.textContent, '1.2')
+  assert.equal(boxes.get('yaw')!.checked, true)
+  assert.match(String(neutralStatus.textContent), /感度|反転/)
+  assert.equal(calls.some(c => Object.keys(c.body).length === 0), true, 'must re-fetch /track/tuning {} on failure')
+
+  // Subsequent successful write clears the prior tuning error text in #neutral-status.
+  failWrites = false
+  sensitivity.value = '1.7'
+  ;(sensitivity.dispatch as (name: string) => void)('input')
+  await new Promise(r => setTimeout(r, 30))
+  assert.equal(sensitivity.value, '1.7')
+  assert.equal(neutralStatus.textContent, '', 'successful tuning update must clear previous tuning error text')
+
+  // Case 2: Service restart lowers version from 6 back to 0 with a new sessionId -> MUST re-sync!
+  face.applyTuning({ sessionId: 'sess-2', sensitivity: 0.8, inverted: { mouth: true }, version: 0 })
+  assert.equal(sensitivity.value, '0.8', 'new sessionId with version 0 must re-sync even after higher prior version')
+  assert.equal(sensitivityValue.textContent, '0.8')
+  assert.equal(boxes.get('mouth')!.checked, true)
+  assert.equal(boxes.get('yaw')!.checked, false)
+
+  // Within the same new session 'sess-2', an older version is still rejected.
+  face.applyTuning({ sessionId: 'sess-2', sensitivity: 2.1, inverted: { yaw: true }, version: 2 })
+  assert.equal(sensitivity.value, '2.1')
+  face.applyTuning({ sessionId: 'sess-2', sensitivity: 0.5, inverted: {}, version: 1 })
+  assert.equal(sensitivity.value, '2.1', 'stale version within same session must still be ignored')
+
+  // A late answer of the service that was replaced is older than anything the new one says, whatever its version.
+  face.applyTuning({ sessionId: 'sess-1', sensitivity: 2.4, inverted: { roll: true }, version: 9 })
+  assert.equal(sensitivity.value, '2.1')
+  assert.equal(boxes.get('roll')!.checked, false)
+  face.applyTuning({ sessionId: 'sess-2', sensitivity: 1.1, inverted: {}, version: 3 })
+  assert.equal(sensitivity.value, '1.1')
+})
+
+test('調整の応答を読めない時は現在値を問い直し、正面登録の結果は後の調整の成功で消さない', async () => {
+  const { host, neutral, sensitivity, boxes, neutralStatus } = makeFaceHost()
+  const serverState = { sessionId: 'sess-1', sensitivity: 1, inverted: {} as Record<string, boolean>, version: 1 }
+  let mode: 'unreadable' | 'refused' | 'ok' = 'unreadable'
+  let reads = 0
+  const face = mountCamera(host, async (_path, body) => {
+    const parsed = JSON.parse(String(body)) as { sensitivity?: number }
+    if (parsed.sensitivity === undefined) {
+      reads++
+      return { ok: true, json: async () => ({ ...serverState }) }
+    }
+    if (mode === 'refused') throw Error('感度・反転を反映できませんでした。')
+    // The service took the edit, limited it, and the body was cut off on the way.
+    serverState.sensitivity = Math.min(parsed.sensitivity, 2)
+    serverState.version++
+    return { ok: true, json: async () => {
+      if (mode === 'unreadable') throw Error('truncated')
+      return { ...serverState }
+    } }
+  }, () => {})
+  face.applyTuning({ ...serverState })
+  const input = async (value: string) => {
+    sensitivity.value = value
+    ;(sensitivity.dispatch as (name: string) => void)('input')
+    await new Promise(r => setTimeout(r, 30))
+  }
+
+  await input('2.3')
+  assert.equal(reads, 1)
+  assert.equal(sensitivity.value, '2', 'the value the service holds, not the one shown before the edit')
+
+  // The line shows a tuning failure, then the result of the neutral button, which has to stay.
+  mode = 'refused'
+  await input('1.5')
+  assert.match(String(neutralStatus.textContent), /感度/)
+  ;(neutral.dispatch as (name: string) => void)('click')
+  await new Promise(r => setTimeout(r, 10))
+  assert.equal(neutralStatus.textContent, '顔が見つからないため、登録できません。')
+  mode = 'ok'
+  await input('1.5')
+  assert.equal(sensitivity.value, '1.5')
+  assert.equal(neutralStatus.textContent, '顔が見つからないため、登録できません。')
+  assert.equal(boxes.get('yaw')!.checked, false)
+})
+
+test('実行中に detectForVideo が恒久失敗した検出器を破棄して閉じ、再開時に新しい検出器を取得する', async t => {
+  const { host, stop, status } = makeFaceHost()
+  t.after(() => (stop.dispatch as (name: string) => void)('click'))
+  const events: ('ended' | 'off')[] = []
+  let videoEl!: ReturnType<typeof fakeEl>
+  let frame = 0
+  setupBrowserEnv(t, {
+    getUserMedia: async () => {
+      const track = makeTrack()
+      return { getVideoTracks: () => [track], getTracks: () => [track] }
+    },
+    onVideo: video => {
+      videoEl = video
+      video.currentTime = ++frame
+      video.play = async () => {}
+    }
+  })
+
+  let loadCalls = 0
+  let brokenClosed = 0
+  let failDetector = false
+  let freshDetects = 0
+  const face = mountCamera(host, async () => ({ ok: true, json: async () => ({ sensitivity: 1, inverted: {} }) }), ev => events.push(ev), {
+    startupMs: 200,
+    load: async () => {
+      const idx = ++loadCalls
+      if (idx === 1) {
+        return {
+          detectForVideo() {
+            if (failDetector) throw Error('mediapipe graph failed')
+            return faceDetection()
+          },
+          close() { brokenClosed++ }
+        } as unknown as FaceLandmarker
+      }
+      return {
+        detectForVideo() {
+          freshDetects++
+          return faceDetection()
+        },
+        close() {}
+      } as unknown as FaceLandmarker
+    }
+  })
+
+  await face.camera()
+  await new Promise(r => setTimeout(r, 40))
+  assert.equal(status.textContent, '顔を追跡しています。')
+  assert.equal(loadCalls, 1)
+
+  // Trigger permanent detectForVideo failures across advancing frames -> must close & discard broken detector!
+  failDetector = true
+  for (let i = 0; i < 5; i++) {
+    videoEl.currentTime = ++frame
+    await new Promise(r => setTimeout(r, 45))
+  }
+  assert.equal(brokenClosed, 1, 'permanently failing cached detector must be closed and discarded')
+  assert.equal(stop.hidden, true, 'camera must stop cleanly after permanent detector failure')
+  // The camera was not disconnected, so the operator panel does not say that it was.
+  assert.equal(events.at(-1), 'off')
+  assert.match(String(status.textContent), /顔検出に連続して失敗したため、カメラを停止しました/)
+
+  // Reopening camera must load a fresh detector (loadCalls === 2) and resume tracking cleanly.
+  await face.camera()
+  videoEl.currentTime = ++frame
+  await new Promise(r => setTimeout(r, 50))
+  assert.equal(loadCalls, 2, 'restart after detector failure must create a brand-new detector')
+  assert(freshDetects > 0, 'fresh detector must resume tracking')
+  assert.equal(status.textContent, '顔を追跡しています。')
   ;(stop.dispatch as (name: string) => void)('click')
 })

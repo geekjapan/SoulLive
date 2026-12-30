@@ -678,7 +678,29 @@ test('サービスを終える前に無音を確かめると、次の起動は�
   // A page that does not answer stays written down.
   assert.equal(await live.silence(50), false)
   assert.equal(saved?.holder?.number, 1)
+  let stopped = 0
+  live.handle('/stop', 256, async read => {
+    await read()
+    stopped++
+  })
   const silent = live.silence()
+  // During shutdown silence wait, control mutations (such as /voice) must be refused so holder cannot be re-selected.
+  assert.equal(await post('/voice', { output: 1 }), 503)
+  // Stop only silences, so it still works, over HTTP and over the control connection.
+  assert.equal(await post('/stop', {}), 204)
+  const control = new URL(live.control)
+  const { createConnection } = await import('node:net')
+  const socket = createConnection(Number(control.port), '127.0.0.1')
+  t.after(() => socket.destroy())
+  let heard = ''
+  socket.on('data', chunk => { heard += chunk.toString() })
+  socket.write(`GET /events HTTP/1.1\r\nHost: ${control.host}\r\nOrigin: ${control.origin}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`)
+  const text = Buffer.from(JSON.stringify({ stop: 1, key: control.hash.slice(1) }))
+  const mask = Buffer.from([1, 2, 3, 4])
+  socket.write(Buffer.concat([Buffer.from([0x81, 0x80 | text.length]), mask, text.map((byte, i) => byte ^ mask[i % 4]!)]))
+  for (const until = Date.now() + 1000; !heard.includes('event: stopped') && Date.now() < until;) await new Promise(r => setTimeout(r, 10))
+  assert.match(heard, /event: stopped\ndata: \{"id":1,"outcome":"ok"\}/)
+  assert.equal(stopped, 2)
   await page.ask('on')
   await page.ask('off')
   assert.equal(await silent, true)

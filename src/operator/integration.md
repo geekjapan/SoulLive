@@ -29,10 +29,12 @@
 
 ページを開いて最初の Snapshot が初期位置なら、保存値を一度だけ送ります。初期位置以外なら、サービスの値を優先します。読めない保存内容は使わず、次の保存まで残します。
 
+モードと顔追跡の感度・反転・正面校正はサービス側の値なので、ここでは保存しません。[サービスの設定の保存](../../docs/contract.md#設定の保存)を参照してください。
+
 ## 確認
 
 ```sh
 npm run verify:operator -- DIRECTORY MODEL.inx
 ```
 
-実際の操作画面と出力で、反映、保存、復元、キーの不混入を確認します。出力は 640×640 で、キャンバスの配置と画素も調べます。ブラウザの指定は[ブラウザの確認](../../docs/verification.md)と同じです。コピー先のクリップボードは試験用の関数です。停止とマイクは `npm run verify:talk`、`npm run verify:microphone`、`npm run verify:stop` で、モード切替と会話演技は `npm run verify:performance` で、カメラ追跡は `npm run verify:tracking` で確認します。マイクとカメラはページ内の合成音声・合成顔動画を使い、実機デバイスではありません。
+実際の操作画面と出力で、反映、保存、復元、キーの不混入を確認します。モードと顔追跡の設定がサービスの再起動後も戻り、カメラとマイクを開かないことも確認します。出力は 640×640 で、キャンバスの配置と画素も調べます。ブラウザの指定は[ブラウザの確認](../../docs/verification.md)と同じです。コピー先のクリップボードは試験用の関数です。停止とマイクは `npm run verify:talk`、`npm run verify:microphone`、`npm run verify:stop` で、モード切替と会話演技は `npm run verify:performance` で、カメラ追跡は `npm run verify:tracking` で確認します。マイクとカメラはページ内の合成音声・合成顔動画を使い、実機デバイスではありません。

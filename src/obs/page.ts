@@ -38,6 +38,8 @@ export function openOutput({ parent, load, ask, began }: PageOptions) {
   let count = 0
   let asking = false
   let again = false
+  /** A call that came while another was asking and may not get lost. It is passed on to the next request, only once. */
+  let retryAgain = false
   /** How often the page left the air. What it was allowed before is over, however soon it comes back. */
   let left = 0
   /** Asks one request at a time, so that an answer is never older than the state it changes. */
@@ -46,10 +48,12 @@ export function openOutput({ parent, load, ask, began }: PageOptions) {
     if (leaving) return
     if (asking) {
       again = true
+      if (retryOnError) retryAgain = true
       return
     }
     asking = true
     again = false
+    retryAgain = false
     const sentAtMs = performance.now(), leftBefore = left
     let granted: boolean | undefined
     try {
@@ -67,10 +71,12 @@ export function openOutput({ parent, load, ask, began }: PageOptions) {
     else if (granted === false || !shown) voice.hold()
     else if (granted) voice.hold(sentAtMs + leaseMs)
     asking = false
+    const nextRetry = again && retryAgain
+    retryAgain = false
     const dueMs = performance.now() + (again ? 0 : askEveryMs), ending = voice.ending
     const wait = () => {
       const leftMs = dueMs - performance.now()
-      if (leftMs <= 0 || ending && !voice.sounding) void askVoice()
+      if (leftMs <= 0 || ending && !voice.sounding) void askVoice(nextRetry)
       else next = setTimeout(wait, ending ? Math.min(leftMs, pollMs) : leftMs)
     }
     wait()

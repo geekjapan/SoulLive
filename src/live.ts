@@ -6,6 +6,7 @@ import { steady } from './conversation/steady.js'
 import { createActor } from './performance/act.js'
 import { createIdle } from './performance/idle.js'
 import { Refusal, type Live } from './server.js'
+import type { SettingsStore } from './settings.js'
 import { chibiVoice, type Voice } from './speech/chibi.js'
 import { onAxis, wav } from './speech/clip.js'
 import { Speech, type Failed, type Refusal as Refused, type Synthesize } from './speech/queue.js'
@@ -24,10 +25,11 @@ export interface Options {
   runtime: string
   models: string
   timeoutMs?: number
+  settings?: SettingsStore
 }
 
 /** Joins the conversation to the service. The operator's requests come in here, and all speech goes out in one order. */
-export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
+export function connect(live: Live, { runtime, models, timeoutMs, settings }: Options) {
   const { sessionId, now } = live
   const engines = steady(() => chibi(runtime, models))
   const conversation = new Conversation({ sessionId, now, engines, ...timeoutMs && { timeoutMs } })
@@ -51,11 +53,24 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
   const actor = createActor()
   const idler = createIdle()
   const tracker = createTracker()
-  let neutral: Channels = {}
-  let tuning: FaceTuning = { sensitivity: defaultTuning.sensitivity, inverted: {} }
+  const restored = settings?.load()
+  let neutral: Channels = restored ? { ...restored.neutral } : {}
+  let tuning: FaceTuning = restored
+    ? { sensitivity: restored.tuning.sensitivity, inverted: { ...restored.tuning.inverted } }
+    : { sensitivity: defaultTuning.sensitivity, inverted: {} }
+  if (restored && restored.mode !== live.snapshot().mode) live.setMode(restored.mode)
+  const persistSettings = () => {
+    settings?.save({
+      version: 1,
+      mode: live.snapshot().mode,
+      tuning: { sensitivity: tuning.sensitivity, inverted: { ...tuning.inverted } },
+      neutral: { ...neutral }
+    })
+  }
+  const stopModeListening = live.onMode(() => persistSettings())
   let tuningVersion = 0
   const tuningSeq = new Map<string, number>()
-  const currentTuning = () => ({ sensitivity: tuning.sensitivity, inverted: { ...tuning.inverted }, version: tuningVersion })
+  const currentTuning = () => ({ sessionId, sensitivity: tuning.sensitivity, inverted: { ...tuning.inverted }, version: tuningVersion })
   live.controlEvent('tuning', currentTuning())
   let boundModel: string | undefined
   let rebind = false
@@ -237,6 +252,7 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
   live.handle('/track/neutral', 512, async read => {
     neutral = channelsIn(JSON.parse((await read()).toString()).channels)
     rebind = true
+    persistSettings()
   })
   live.handle('/track/tuning', 512, async (read, from) => {
     const parsed = readTuning(JSON.parse((await read()).toString()))
@@ -256,6 +272,7 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
     }
     tuningVersion++
     rebind = true
+    persistSettings()
     const next = currentTuning()
     live.controlEvent('tuning', next)
     return next
@@ -267,6 +284,7 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
       clearInterval(frames)
       speech.cancelAll()
       stopListening()
+      stopModeListening()
       engines.close()
       void voice?.then(voice => voice.close(), () => {})
     }

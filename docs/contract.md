@@ -13,11 +13,11 @@
 | sentAtMs | この Snapshot を送った時刻。同じ時計の値です。受信時刻との差で、発話などの時刻を受信側の時計に直します。差には配送の遅れが含まれます。 |
 | scene | 初期値は `{id:"default", x:0, y:0, scale:1}`。中央を原点に右・下を正とし、x と y はそれぞれ画面幅・高さに対する移動量（−1～1）、scale は 0.1～4。倍率 1 で初期メッシュの外接矩形を表示領域の 94% 以内に収めます。 |
 | physics | true の間、各画面が毎フレーム単調時計の時刻をプレイヤーに渡します。初期値は false。 |
-| mode | 自動の動きの元。`manual`、`tracking`、`ai` のいずれか。初期値は `ai`。 |
+| mode | 自動の動きの元。`manual`、`tracking`、`ai` のいずれか。初期値は `ai`。[保存した設定](#設定の保存)があればその値で始まります。 |
 | speech | 現在の取消世代 epoch と、発行済みイベントの番号 seq。過去の発話は含みません。 |
 | actor | 未選択時は null。選択後は以下の項目です。 |
 | model.id / format | ファイルそのものの SHA-256 を小文字16進で `sha256:` に続けます。保存し直して内容が変われば別 ID。format は inx、inp、iki。 |
-| model.rig | 部位ごとの実軸の UUID、name、min、max、rest。口は必須で、min が閉口、max が全開です。ほかの部位は、割当のある1軸がなければ項目ごと省きます。UUID はそのモデル内だけで有効です。 |
+| model.rig | 部位ごとの実軸の UUID、name、min、max、rest。口は必須で、min が閉口、max が全開です。ほかの部位は、割当のある1軸がなければ項目ごと省きます。Iki の割当は、パーツかデフォーマの束縛とワープ、パーツの遮蔽のいずれかで見た目が変わることです。UUID はそのモデル内だけで有効です。 |
 | loadRevision | モデルの確定と「出力を読み直す」で変わります。読込に失敗した画面は、この値が変わるまで同じモデルを読み直しません。例外は、[描画の中断からの描き直し](#出力からの報告)だけです。 |
 | manual / pose | 手動固定の値と、優先判定後の値および入力元です。pose にない部位はモデルの rest に戻します。 |
 
@@ -91,7 +91,7 @@ Iki は [src/model/iki-integration.md](../src/model/iki-integration.md) の部�
 | 経路 | 操作 | 出力 |
 | --- | --- | --- |
 | GET / | 選択・操作・プレビュー | 透明な描画面のみ |
-| GET /events | 直近の Snapshot 全体、以後は変更ごと。`speech`、`outputs`、`tuning`（顔追跡の感度・反転と版）、WebSocket 経由の `stopped` イベント | `client`、Snapshot、`speech`、`reserve`、`begin`、`voice`（担当が変わった合図）、`number`（番号を表示する合図）イベント |
+| GET /events | 直近の Snapshot 全体、以後は変更ごと。`speech`、`outputs`、`tuning`（顔追跡の感度・反転と版、起動を表す sessionId）、WebSocket 経由の `stopped` イベント | `client`、Snapshot、`speech`、`reserve`、`begin`、`voice`（担当が変わった合図）、`number`（番号を表示する合図）イベント |
 | GET /report?client=…&session=…&model=…&attempt=…&result=shown\|failed | 404 | 204。上記の「出力からの報告」 |
 | GET /voice?client=…&session=…&count=…&sound=on\|off&state=ready\|blocked\|hidden | 404 | `{granted}`。声を出してよければ true。下記の「音声の担当」 |
 | GET /began?client=…&session=…&utterance=…&at=…\|missed=failed\|late | 404 | 頼まれた発話が聞こえ始めるセッション時計の時刻か、鳴らせない理由。受けたら 204、時刻が範囲外なら 400、もう待っていなければ 409 |
@@ -107,7 +107,8 @@ Iki は [src/model/iki-integration.md](../src/model/iki-integration.md) の部�
 | POST /mode | `{mode}`。`manual`、`tracking`、`ai` のいずれか | 405 |
 | POST /track | `{channels,ageMs}`。操作画面の顔検出から得た 6 数値と遅延（ms） | 405 |
 | POST /track/neutral | `{channels}`。現在の顔を正面姿勢として校正登録 | 405 |
-| POST /track/tuning | `{sensitivity?,inverted?,client?,seq?}`。空 `{}` で現在値取得、指定項目のみ部分更新（感度 0.2～2.5・部位別反転）し、200 で現在の `{sensitivity,inverted,version}` を JSON で返す。同一 client の古い seq は無視。変更時は全操作画面へ `tuning` イベントを配信 | 405 |
+| POST /track/tuning | `{sensitivity?,inverted?,client?,seq?}`。空 `{}` で現在値取得、指定項目のみ部分更新（感度 0.2～2.5・部位別反転）し、200 で現在の `{sessionId,sensitivity,inverted,version}` を JSON で返す。版は起動ごとに 0 から数え、画面は sessionId が変われば数え直す。同一 client の古い seq は無視。変更時は全操作画面へ `tuning` イベントを配信 | 405 |
+| POST /page | `{}`。操作画面の番号と今の世代 `{page,epoch}` を返す。使い方は下記の「会話」 | 405 |
 | POST /talk | `{text}`。会話に渡し、結果（Turn と voice）を JSON で返す。200 文字まで | 405 |
 | POST /hear | 16 kHz モノラル 16 ビットの PCM（リトルエンディアン、20 秒まで）。認識してから /talk と同じ | 405 |
 | POST /say | `{text}`。AI を通さず発話にし、Reply と voice を返す | 405 |
@@ -118,7 +119,13 @@ Iki は [src/model/iki-integration.md](../src/model/iki-integration.md) の部�
 
 JSON を返す経路（`/track/tuning`、`/talk`、`/hear`、`/say`、`/page` は 200、モデルのアップロードは 202）を除き変更の成功は 204、範囲外や不正な形式は 400、古い ID は 409、サイズ超過は 413 です。拒否した本文は 64 MiB まで読み捨てるため、送り終えてから応答を読むブラウザにも番号が届きます。それを超える本文は接続を切ります。/physics に対応する操作画面はまだありません。
 
+終了の操作（Ctrl+C など）を受けて出力の無音を待つ間は、`/stop` 以外の操作側の POST を 503 で断ります。
+
 出力は専用の許可リストから HTML、描画スクリプト、CSS、ランタイムを取得します。操作用スクリプト、操作キー、ファイルのローカルパスは送信しません。出力で使うスクリプトを増やすときは、許可リストに加えてください。
+
+## 設定の保存
+
+位置と倍率は操作画面がブラウザに保存します（[操作部品の説明](../src/operator/integration.md#保存と復元)）。モードと顔追跡の感度・反転・正面校正は、[src/settings.ts](../src/settings.ts) が `.runtime/settings.json` に `{version:1, mode, tuning:{sensitivity,inverted}, neutral}` として保存します。`/mode`、`/track/tuning`、`/track/neutral` で値が変わるたびに、別名で書いてから置き換えます。起動時に読み込み、形式か範囲が違う内容は全体を使わずに既定値で始めます。カメラとマイクの状態は保存せず、起動し直しても機器は開きません。
 
 ## 会話
 
@@ -179,14 +186,15 @@ start、end、cancelAll を出すのは `Speech` だけです。`publishSpeech` 
 
 ## 次の統合単位
 
-共通型、`src/{server,main,control,view}.ts`、`web/{control,output}.html`、`web/style.css`、package.json とロック、tsconfig、ランタイム取得、共通試験、README と本書は統合担当だけが更新します。各領域は次の所有パス内で公開関数とテストを作り、入口への接続や追加依存は統合担当に渡します。各テストの命名は `test/<領域>.test.ts` とします。
+共通型、`src/{server,main,control,view,live,settings}.ts`、`web/{control,output}.html`、`web/style.css`、package.json とロック、tsconfig、ランタイム取得、共通試験、README と本書は統合担当だけが更新します。各領域は次の所有パス内で公開関数とテストを作り、入口への接続や追加依存は統合担当に渡します。各テストの命名は `test/<領域>.test.ts` とします。
 
 | 領域 | 所有パス | 依存と最小検証 |
 | --- | --- | --- |
 | モデル | src/model/、web/model/、test/model.test.ts | Model と Player。Stella の3形式でリグ列挙、目・顔・口の実効値、物理更新と復帰、透明画素、破損・過大入力後の前モデル維持 |
 | 演技 | src/performance/、test/performance.test.ts | Inputs、resolvePart、モデルの軸。実追跡と校正、反転、喪失・再取得、手動固定、発話中の口の優先を部位別に比較 |
 | OBS | src/obs/、web/obs/、test/obs.test.ts | Snapshot、SpeechPacket、Player。明暗合成、再接続、シーン切替、音声一系統。録画 PTS を定常・停止後に分ける |
-| 会話 | src/conversation/、test/conversation.test.ts | SpeechEvent。ローカル推論と音声認識、複数ターン、表情の許可リスト、割り込みと切断後の手動継続 |
+| 追跡 | src/tracking/、src/camera.ts、test/tracking.test.ts、test/camera.test.ts | モデルの軸と MediaPipe の顔検出。合成顔動画で校正、反転、喪失と復帰、検出器の失敗と作り直し |
+| 会話 | src/conversation/、src/talk.ts、web/capture.js、test/conversation.test.ts、test/talk.test.ts | SpeechEvent。ローカル推論と音声認識、複数ターン、表情の許可リスト、割り込みと切断後の手動継続 |
 | 音声 | src/speech/、test/speech.test.ts | SpeechEvent、publishSpeech と演技・OBS の共通時計。日本語合成、同じ録画の声・口・字幕の開始差、準備中・再生中・予約済みの取消から次の発話までの残音 |
 | 操作 | src/operator/、web/operator/、web/control.css、test/operator.test.ts | Snapshot、ManualCommand、scene、physics、各領域の状態。位置と倍率、モード切替、保存再起動、機器なしの復旧、出力 URL にキーが混入しないこと |
 

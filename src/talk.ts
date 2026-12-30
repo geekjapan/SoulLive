@@ -16,11 +16,12 @@ const lost = {
 }
 
 /** The conversation part of the control page. microphone opens the input from a click, and ended tells that it is gone. */
-export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
+export function mountTalk(host: HTMLElement, ask: Ask, ended: (event: 'ended' | 'off') => void) {
   const find = <T extends HTMLElement>(selector: string) => host.querySelector<T>(selector)!
   const line = find<HTMLInputElement>('#line')
   const record = find<HTMLButtonElement>('#record')
   const discard = find<HTMLButtonElement>('#discard')
+  const stopMic = host.querySelector<HTMLButtonElement>('#mic-stop')
   const status = find('#talk-status')
   const log = find('#talk-log')
   /** What the operator reads about each request, and about the microphone. None of them can hide another. */
@@ -161,6 +162,8 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
       void context.close().catch(() => {})
     } catch {}
   }
+  let stopActiveMic: (() => void) | undefined
+  if (stopMic) stopMic.onclick = () => stopActiveMic?.()
   async function microphone() {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
     let context: AudioContext | undefined
@@ -212,23 +215,23 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
           track!.removeEventListener('ended', onEnded)
           activeContext.removeEventListener('statechange', onState)
         }
-        const fail = (message: string) => {
+        const fail = (error: Error) => {
           if (settled) return
           settled = true
           cleanup()
           node.port.onmessage = null
-          reject(Error(message))
+          reject(error)
         }
-        const onEnded = () => fail('マイクの接続が切れました。')
+        const onEnded = () => fail(Error('マイクの接続が切れました。'))
         const onState = () => {
-          if (activeContext.state === 'closed') fail('マイクの音声処理が終了しました。')
+          if (activeContext.state === 'closed') fail(Error('マイクの音声処理が終了しました。'))
           else if (activeContext.state === 'suspended') void activeContext.resume().catch(() => {})
         }
-        const timer = setTimeout(() => fail('マイクの音声が届きませんでした。'), firstFrameMs)
+        const timer = setTimeout(() => fail(Error('マイクの音声が届きませんでした。')), firstFrameMs)
         track!.addEventListener('ended', onEnded, { once: true })
         activeContext.addEventListener('statechange', onState)
         if (activeContext.state === 'suspended') void activeContext.resume().catch(() => {})
-        if (trackEnded()) return fail('マイクの接続が切れました。')
+        if (trackEnded()) return fail(Error('マイクの接続が切れました。'))
         node.port.onmessage = ({ data }: MessageEvent<Float32Array>) => {
           if (!settled) {
             settled = true
@@ -241,7 +244,11 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
           full = true
           tell(microphoneLine, '20 秒に達したため、録音を止めました。まだ送っていません。「話し終えて送る」か「録音を破棄」を選んでください。')
         }
-        activeContext.createMediaStreamSource(stream).connect(node)
+        try {
+          activeContext.createMediaStreamSource(stream).connect(node)
+        } catch (error) {
+          fail(error instanceof Error ? error : Error('マイクの入力を接続できませんでした。'))
+        }
       })
     } catch (error) {
       for (const item of stream.getTracks()) item.stop()
@@ -249,21 +256,32 @@ export function mountTalk(host: HTMLElement, ask: Ask, ended: () => void) {
       throw error
     }
     connected = true
+    if (stopMic) stopMic.hidden = false
     show()
-    const finish = () => {
+    const activeContext = context!
+    const finish = (reason: 'ended' | 'off' = 'ended') => {
       if (!connected) return
       connected = false
+      if (stopActiveMic === stopNow) stopActiveMic = undefined
+      if (stopMic) stopMic.hidden = true
+      activeContext.removeEventListener('statechange', onRuntimeState)
       if (recording && !full) {
         take()
-        tell(microphoneLine, 'マイクの接続が切れたため、途中の録音は破棄しました。送っていません。')
+        tell(microphoneLine, reason === 'off'
+          ? 'マイクを停止したため、途中の録音は破棄しました。送っていません。'
+          : 'マイクの接続が切れたため、途中の録音は破棄しました。送っていません。')
       }
       for (const item of stream.getTracks()) item.stop()
       show()
-      safeClose(context)
-      ended()
+      safeClose(activeContext)
+      ended(reason)
     }
-    track!.onended = finish
-    if (trackEnded()) finish()
+    const stopNow = () => finish('off')
+    const onRuntimeState = () => { if (activeContext.state === 'closed') finish('ended') }
+    stopActiveMic = stopNow
+    activeContext.addEventListener('statechange', onRuntimeState)
+    track!.onended = () => finish('ended')
+    if (trackEnded() || activeContext.state === 'closed') finish('ended')
   }
   return { microphone, stop }
 }

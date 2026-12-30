@@ -5,7 +5,7 @@ import { once } from 'node:events'
 import { setTimeout as sleep } from 'node:timers/promises'
 import {
   acceptsSpeech, defaultScene, maxBytes, modes, parts, receiveSpeech, resolvePart, sceneLimits, syncSpeech,
-  type Begin, type Format, type Inputs, type Missed, type Model, type ModelId, type OutputStatus, type Pose, type Reserved, type Snapshot,
+  type Begin, type Format, type Inputs, type Missed, type Mode, type Model, type ModelId, type OutputStatus, type Pose, type Reserved, type Snapshot,
   type SpeechEvent, type SpeechPacket, type SpeechState, type Values
 } from './contract.js'
 import { openSocket, type Client } from './socket.js'
@@ -446,6 +446,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
     } else if (url === '/mode') {
       if (!modes.includes(mode)) throw new Refusal(400)
       state.mode = mode
+      for (const listener of modeListeners) listener(mode)
     } else {
       if (!actor || modelId !== actor.model.id) throw new Refusal(409)
       if (url === '/output/reload') {
@@ -467,6 +468,18 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
 
   /** Requests that other modules in this process answer, with the same checks as the changes above. */
   const actions = new Map<string, { limit: number, run: Action }>()
+  let closing = false
+  const modeListeners = new Set<(mode: Mode) => void>()
+  function setMode(next: Mode) {
+    if (state.mode === next) return
+    state.mode = next
+    resolvePose()
+    commit()
+  }
+  function onMode(listener: (mode: Mode) => void) {
+    modeListeners.add(listener)
+    return () => { modeListeners.delete(listener) }
+  }
 
   async function listen(port: number, control: boolean) {
     const routes = new Map(shared)
@@ -620,6 +633,8 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
         return
       }
       if (!control || req.method !== 'POST') return fail(405)
+      // Once the service ends, nothing new may make it sound or change it. Stop still works.
+      if (closing && url !== '/stop') return fail(503)
       if (req.headers.origin !== 'http://' + host || req.headers['x-control-key'] !== key) return fail(403)
       try {
         const format = Object.hasOwn(uploads, url) ? uploads[url] : undefined
@@ -694,6 +709,8 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
       perform,
       publishSpeech,
       onSpeech,
+      setMode,
+      onMode,
       controlEvent,
       /** Announces audio to the outputs. serveAudio says what they may read: nothing that has ended or was cancelled. */
       reserve,
@@ -710,6 +727,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
        * Returns false when that page did not say within ms that it is silent.
        */
       async silence(ms = 1500) {
+        closing = true
         turn.select(undefined)
         askAll()
         for (const until = now() + ms; turn.holder && now() < until;) await sleep(20)

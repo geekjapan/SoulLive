@@ -115,7 +115,7 @@ export async function openIki(bytes, axis) {
   } catch (error) {
     // openPlayer tells what this means. Disposing loses the context as well.
     if (gl.isContextLost()) error.lost = true
-    dispose()
+    try { dispose() } catch {}
     throw error
   }
 }

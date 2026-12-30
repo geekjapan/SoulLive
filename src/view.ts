@@ -250,11 +250,14 @@ async function display() {
       requestAnimationFrame(tick)
     }
   } catch (error) {
-    const text = fail(error, asked)
-    if (usable) stopped(error)
-    // A picture that was lost, there or while it opened, is worth another try. A model that fails by itself is not.
-    else if (attempt === attemptOf(latest) && (retries.attempt === attempt || (error as { lost?: boolean }).lost)) retry(asked, text)
-    else failedLoad = { attempt, text }
+    if (usable) {
+      stopped(error)
+    } else {
+      const text = fail(error, asked)
+      // A picture that was lost, there or while it opened, is worth another try. A model that fails by itself is not.
+      if (attempt === attemptOf(latest) && (retries.attempt === attempt || (error as { lost?: boolean }).lost)) retry(asked, text)
+      else failedLoad = { attempt, text }
+    }
   } finally {
     release(next)
     loading = false

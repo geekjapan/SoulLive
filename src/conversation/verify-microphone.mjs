@@ -10,7 +10,7 @@ const session = await open()
 const heard = []
 session.live.handle('/page', 256, async read => {
   await read()
-  return { page: 'stand-in' }
+  return { page: 'stand-in', epoch: 0 }
 })
 session.live.handle('/hear', 1 << 20, async read => {
   heard.push((await read()).length / 2)

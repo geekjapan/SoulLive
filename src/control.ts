@@ -141,12 +141,13 @@ async function setMouth(value: number | null) {
     }
     statusText.textContent = ''
   } catch (error) {
-    // Drop what was queued behind the failure and show the value the service still has.
+    // Drop what was queued behind the failure. The value the service still has is shown below.
     pending = undefined
-    showMouth()
     report(error)
   } finally {
+    // Nothing moved the slider while the edits were on their way.
     sending = false
+    showMouth()
   }
 }
 slider.oninput = () => void setMouth(slider.valueAsNumber)
@@ -223,7 +224,7 @@ function showVoice() {
 function showMouth() {
   if (!actor) return
   const value = actor.pose.mouth?.value ?? actor.model.rig.mouth.rest
-  if (!pending) slider.value = String(value)
+  if (!pending && !sending) slider.value = String(value)
   mouthValue.value = value.toFixed(2)
 }
 const result = ({ ok, status }: Pick<Response, 'ok' | 'status'>) => ok ? 'ok' : status === 403 ? 'forbidden' : 'failed'
@@ -234,8 +235,10 @@ const talk = mountTalk(document.querySelector<HTMLElement>('#talk')!, async (pat
   if (response.status === 410) throw Error('この操作画面は古くなったため、送った内容を使いませんでした。画面を再読み込みしてから、もう一度送ってください。')
   if (!response.ok) throw Error('送れませんでした。もう一度お試しください。')
   return response
-}, () => operator.device('microphone', 'ended'))
+}, event => operator.device('microphone', event))
 const face = mountCamera(document.querySelector<HTMLElement>('#face')!, post, event => operator.device('camera', event))
+let modeSelections = 0
+let modeQueue: Promise<unknown> = Promise.resolve()
 const operator = mountOperator(document.querySelector<HTMLElement>('#operator')!, {
   outputUrl: async () => (await fetch('/output-url')).text(),
   async applyScene(placement) {
@@ -252,12 +255,24 @@ const operator = mountOperator(document.querySelector<HTMLElement>('#operator')!
     talk.stop(stopped.then(outcome => outcome === 'ok', () => false))
     return stopped
   },
-  setMode: async mode => result(await fetch('/mode', { method: 'POST', headers: headers(), body: JSON.stringify({ mode }) })),
+  setMode(mode) {
+    modeSelections++
+    const run = modeQueue.then(async () => result(await fetch('/mode', {
+      method: 'POST', headers: headers(), body: JSON.stringify({ mode })
+    })))
+    modeQueue = run.catch(() => {})
+    return run
+  },
   devices: {
-    // Opening the camera switches the automatic source to face tracking.
+    // Opening the camera switches the automatic source to face tracking unless the operator picked another mode meanwhile.
     async camera() {
+      const before = modeSelections
       await face.camera()
-      await post('/mode', JSON.stringify({ mode: 'tracking' })).catch(report)
+      if (modeSelections === before) {
+        const run = modeQueue.then(() => post('/mode', JSON.stringify({ mode: 'tracking' })).catch(report))
+        modeQueue = run.catch(() => {})
+        await run
+      }
     },
     microphone: talk.microphone
   }
