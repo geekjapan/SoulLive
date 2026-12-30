@@ -9,7 +9,7 @@ import {
   type SpeechEvent, type SpeechPacket, type SpeechState, type Values
 } from './contract.js'
 import { inspectModel } from './model/inspect.js'
-import type { Memory } from './obs/memory.js'
+import { somebody, type Memory } from './obs/memory.js'
 import { Turn, type Ability } from './obs/turn.js'
 
 const shared = new Map([
@@ -41,6 +41,8 @@ const beganUrl = /^\/began\?client=([0-9a-f-]{36})&session=([0-9a-f-]{36})&utter
 /** An output has this long to get an utterance ready. The answer may take answerMs more. */
 const beginMs = 3000
 const answerMs = 500
+/** A record that cannot be read is tried again this often. A failing disk may take its time over it. */
+const rereadMs = 2000
 /** What the operator reads in a list of outputs. */
 function browserName(agent = '') {
   return agent.match(/\b(OBS|Firefox|Edg|Chrome|Safari)\//)?.[1]?.replace('Edg', 'Edge') ?? 'ブラウザー'
@@ -84,23 +86,42 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
   const clients = new Map<ServerResponse, { control: boolean, id: string, last?: Report }>()
   // Every output page of this session by the id of its subscription, which it keeps when it connects again.
   const pages = new Map<string, { number: number, name: string }>()
-  const kept = memory?.load()
-  let lastNumber = kept?.last ?? 0
-  // It comes back under its id when its browser still runs, and then it says by itself that it is silent.
-  const before = kept?.holder
-  if (before) pages.set(before.id, { number: before.number, name: '前回の起動' })
+  let lastNumber = 0
+  /** Without the record nobody knows who may sound. It is left as it is, so that it can still tell once it can be read. */
+  let unreadable = false
+  /** What was to be written down and could not be. */
+  let unwritten = false
   function keep(id: string | undefined) {
+    if (unreadable) return false
     try {
-      memory?.save({ last: lastNumber, ...id && { holder: { id, number: pages.get(id)!.number } } })
-      return true
+      memory?.save({ last: lastNumber, ...id && { holder: id === somebody.id ? somebody : { id, number: pages.get(id)!.number } } })
+      unwritten = false
     } catch (error) {
-      console.error('音声の担当を記録できません。', error)
-      return false
+      if (!unwritten) console.error('音声の担当を記録できません。', error)
+      unwritten = true
     }
+    return !unwritten
   }
-  const turn = new Turn(now, keep, before?.id)
-  // Now this run of the computer is the one that a later restart ends.
-  if (before) keep(before.id)
+  const turn = new Turn(now, keep)
+  function recall() {
+    let kept
+    try {
+      kept = memory?.load()
+    } catch (error) {
+      if (!unreadable) console.error('音声の担当の記録を読めません。', error)
+      unreadable = true
+      return turn.recall(somebody.id)
+    }
+    unreadable = false
+    lastNumber = Math.max(lastNumber, kept?.last ?? 0)
+    // It comes back under its id when its browser still runs, and then it says by itself that it is silent.
+    const before = kept?.holder
+    if (before && before.id !== somebody.id && !pages.has(before.id)) pages.set(before.id, { number: before.number, name: '前回の起動' })
+    turn.recall(before?.id)
+    // Now this run of the computer is the one that a later restart ends.
+    if (before) keep(before.id)
+  }
+  recall()
 
   const stalled = new WeakSet<ServerResponse>()
   function send(client: ServerResponse, data: object, event?: string, id?: string) {
@@ -133,8 +154,8 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
         .map(([page, { number, name }]) => ({ number, name, connected: online.has(page) })),
       voice: {
         output: turn.selected ? pages.get(turn.selected)!.number : null, state: turn.state,
-        holder: turn.holder && (turn.holder !== turn.selected || turn.state === 'lost') ? pages.get(turn.holder)!.number : null,
-        unsaved: turn.unkept, missed
+        holder: turn.holder && (turn.holder !== turn.selected || turn.state === 'lost') ? pages.get(turn.holder)?.number ?? null : null,
+        record: unreadable ? 'unreadable' : turn.holder === somebody.id ? 'broken' : turn.unkept ? 'unsaved' : null, missed
       }
     }
   }
@@ -160,8 +181,18 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
     told = JSON.stringify(status)
     for (const [client, { control }] of clients) if (control) send(client, status, 'outputs')
   }
-  // The state of the voice also changes when nothing arrives any more.
-  const watch = setInterval(() => { if (JSON.stringify(outputStatus()) !== told) reportOutputs() }, 250)
+  // The state of the voice also changes when nothing arrives any more. The page that has to be waited for may be gone too,
+  // so what the disk refused is tried again from here.
+  let readAtMs = 0
+  const watch = setInterval(() => {
+    if (unreadable && now() > readAtMs + rereadMs) {
+      readAtMs = now()
+      recall()
+    }
+    if (turn.settle()) askAll()
+    else if (unwritten) keep(turn.holder)
+    if (JSON.stringify(outputStatus()) !== told) reportOutputs()
+  }, 250)
   watch.unref()
 
   /** The utterance that an output was asked to begin. */
@@ -320,7 +351,8 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
   let audioOf: (audioId: string) => Uint8Array | undefined = () => undefined
   function reserve(next: Reserved) {
     if (next.sessionId !== state.sessionId || next.epoch !== speech.epoch) return
-    for (const [client, { control }] of clients) if (!control) send(client, next, 'reserve')
+    // Only the output that has the voice will need it. Another one that gets the voice before the start loads it then.
+    for (const [client, { id }] of clients) if (id === turn.selected) send(client, next, 'reserve')
   }
 
   function show(next: { model: Model, bytes: Buffer }) {
@@ -412,6 +444,11 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
       res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
       res.setHeader('Referrer-Policy', 'no-referrer')
       res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'")
+      if (!control) {
+        // Lets the page share memory with its audio thread, which is how it knows that it is silent before it closes.
+        res.setHeader('Cross-Origin-Opener-Policy', 'same-origin')
+        res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp')
+      }
       if (req.headers.host !== host) return fail(403)
       if (req.method === 'GET') {
         if (control && url === '/output-url') {

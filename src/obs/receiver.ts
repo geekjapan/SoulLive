@@ -114,6 +114,9 @@ export class Receiver<Sound> {
     else if (this.#session) this.#session.joinedAtMs = this.#options.now() - this.#session.offsetMs
   }
 
+  /** How many utterances it keeps audio for. */
+  get kept() { return this.#reserved.size + this.#voices.size }
+
   /** Optional. An utterance that was not reserved is loaded when it has to begin. */
   reserve({ sessionId, epoch, utteranceId, audioId }: Reserved) {
     const session = this.#session
@@ -158,6 +161,8 @@ export class Receiver<Sound> {
     session.seq = packet.seq
     // A newer generation proves a cancellation, even if its cancelAll never arrived.
     if (packet.epoch > session.epoch) this.#cancel(packet.epoch)
+    // Whoever was to sound it has begun by now. An end that follows a lost start says the same.
+    if (packet.kind !== 'cancelAll') this.#unload(packet.utteranceId)
     if (packet.kind === 'start') this.#start(packet, session)
     if (packet.kind === 'end') {
       const ended = this.#active
@@ -211,9 +216,12 @@ export class Receiver<Sound> {
     this.#begun.clear()
   }
 
-  #unload() {
-    for (const { control } of this.#reserved.values()) control.abort()
-    this.#reserved.clear()
+  /** Gives up what was not begun, or only one of it. */
+  #unload(only?: string) {
+    for (const [utteranceId, { control }] of this.#reserved) if (only === undefined || only === utteranceId) {
+      control.abort()
+      this.#reserved.delete(utteranceId)
+    }
   }
 
   #silence(utteranceId: string) {

@@ -12,6 +12,8 @@ export interface PageOptions {
 }
 
 const askEveryMs = 500
+/** The page that has to give the voice away says so as soon as it is silent. */
+const pollMs = 10
 
 /** Adds the voice and the caption to a read-only output page, and returns what its connection has to feed. */
 export function openOutput({ parent, load, ask, began }: PageOptions) {
@@ -36,6 +38,8 @@ export function openOutput({ parent, load, ask, began }: PageOptions) {
   let count = 0
   let asking = false
   let again = false
+  /** How often the page left the air. What it was allowed before is over, however soon it comes back. */
+  let left = 0
   /** Asks one request at a time, so that an answer is never older than the state it changes. */
   async function askVoice() {
     clearTimeout(next)
@@ -45,20 +49,25 @@ export function openOutput({ parent, load, ask, began }: PageOptions) {
     }
     asking = true
     again = false
-    const sentAtMs = performance.now()
+    const sentAtMs = performance.now(), leftBefore = left
     let granted: boolean | undefined
     try {
-      granted = await ask({ count: ++count, sound: voice.soundingMs ? 'on' : 'off', ability: shown ? voice.ability : 'hidden' },
+      granted = await ask({ count: ++count, sound: voice.sounding ? 'on' : 'off', ability: shown ? voice.ability : 'hidden' },
         AbortSignal.timeout(leaseMs / 2))
     } catch {
       // No answer is no refusal. The permission that is held runs out by itself.
     }
-    if (granted === false || !shown) voice.hold()
+    if (leftBefore !== left) again = true
+    else if (granted === false || !shown) voice.hold()
     else if (granted) voice.hold(sentAtMs + leaseMs)
     asking = false
-    // The page that has to give the voice away says so as soon as it is silent.
-    const quietMs = voice.soundingMs
-    next = setTimeout(askVoice, again ? 0 : Math.min(askEveryMs, quietMs || askEveryMs))
+    const dueMs = performance.now() + (again ? 0 : askEveryMs), ending = voice.ending
+    const wait = () => {
+      const leftMs = dueMs - performance.now()
+      if (leftMs <= 0 || ending && !voice.sounding) void askVoice()
+      else next = setTimeout(wait, ending ? Math.min(leftMs, pollMs) : leftMs)
+    }
+    wait()
   }
   function update() {
     shown = active && !document.hidden
@@ -66,9 +75,13 @@ export function openOutput({ parent, load, ask, began }: PageOptions) {
     if (shown) void askVoice()
     else leave()
   }
-  /** A page that closes may only learn that it is hidden, and nothing of it runs later. So it is silent now and says so. */
+  /**
+   * A page that closes may only learn that it is hidden, and nothing of it runs later. So it is silent now and says so.
+   * One that cannot tell says nothing. If it stays open, it goes on asking and tells as soon as it can.
+   */
   function leave() {
-    if (!voice.finish()) return
+    left++
+    if (!voice.finish()) return void askVoice()
     ask({ count: ++count, sound: 'off', ability: 'hidden' }, AbortSignal.timeout(leaseMs)).catch(() => {})
   }
   document.addEventListener('visibilitychange', update)

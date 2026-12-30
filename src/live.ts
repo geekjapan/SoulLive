@@ -11,7 +11,7 @@ import { Speech, type Failed, type Refusal as Refused, type Synthesize } from '.
 export type Voiced = 'ready' | 'cancelled' | Failed['reason'] | Refused
 
 const frameMs = 1000 / 60
-/** The control pages whose stops are remembered. The one that was not heard from for longest is forgotten. */
+/** How many control pages are known at a time. The one that asked for nothing for longest gives way to a new one. */
 const maxPages = 1024
 
 export interface Options {
@@ -98,22 +98,34 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
     if (typeof text !== 'string') throw new Refusal(400)
     return text
   }
-  /** How often each control page has pressed stop, as far as anything that arrived from it tells. */
-  const stops = new Map<string, number>()
+  /**
+   * How often each control page has pressed stop, as far as anything that arrived from it tells. A page is only in here
+   * from the moment it was given its number. One that is not any more, or was numbered by an earlier start of the
+   * service, can no longer tell what it sent before a stop, so nothing it asks for is spoken.
+   */
+  const stops = new Map<number, number>()
+  let issued = 0
+  live.handle('/page', 256, async read => {
+    await read()
+    stops.set(++issued, 0)
+    if (stops.size > maxPages) stops.delete(stops.keys().next().value!)
+    return { page: `${sessionId}.${issued}` }
+  })
   /**
    * Every request and every stop says from which page it comes and how often stop had been pressed there, itself
    * included. The browser may use a connection for each, so they arrive in any order. Whatever tells of a new stop
    * brings that stop into force at once, and the stop itself then finds nothing left to do. Returns the epoch the request
    * belongs to, which from here on alone decides whether it is wanted, or undefined when it was sent before a stop.
    */
-  function admit(from: string | undefined, least = 0) {
-    const [, page, digits] = from?.match(/^([0-9a-f-]{36})\.(\d{1,9})$/) ?? []
-    const count = Number(digits)
-    if (!page || count < least) throw new Refusal(400)
-    const known = stops.get(page) ?? 0
+  function admit(from: string | undefined) {
+    const [, session, digits, pressed] = from?.match(/^([0-9a-f-]{36})\.(\d{1,15})\.(\d{1,9})$/) ?? []
+    if (!session) throw new Refusal(400)
+    const page = Number(digits), count = Number(pressed)
+    const known = session === sessionId ? stops.get(page) : undefined
+    if (known === undefined) throw new Refusal(410)
+    // The order of the map is the order of the last use, not that of the numbers.
     stops.delete(page)
     stops.set(page, Math.max(known, count))
-    if (stops.size > maxPages) stops.delete(stops.keys().next().value!)
     if (count > known) speech.cancelAll()
     return count < known ? undefined : conversation.epoch
   }
@@ -137,8 +149,14 @@ export function connect(live: Live, { runtime, models, timeoutMs }: Options) {
     return { ...reply, voice: await speak(reply) }
   }, { voice: 'stale' satisfies Voiced })
   live.handle('/stop', 256, async (read, from) => {
-    // Silence does not wait for the body. That is read like every other, for its size and to leave the connection usable.
-    admit(from, 1)
+    // Silence waits for nothing: not for the body, and not for a page that is known. Only a known one can tell that its
+    // stop is in force already.
+    try {
+      admit(from)
+    } catch {
+      speech.cancelAll()
+    }
+    // The body is read like every other, for its size and to leave the connection usable.
     await read()
   })
 

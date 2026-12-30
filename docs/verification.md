@@ -91,6 +91,8 @@ npm run verify:voice -- "$work/stella.inx" "$work/check-voice-broken" broken
 npm run verify:voice -- "$work/stella.inx" "$work/check-voice-frozen" frozen
 npm run verify:voice -- "$work/stella.inx" "$work/check-voice-restart" restart
 npm run verify:voice -- "$work/stella.inx" "$work/check-voice-ended" ended
+npm run verify:voice -- "$work/stella.inx" "$work/check-voice-leave" leave
+npm run verify:voice -- "$work/stella.inx" "$work/check-voice-return" return
 ```
 
 Firefox、X11 の画面、FFmpeg、専用の PulseAudio を使います。既存の音声設定を変えないよう、別の実行ディレクトリで `pulseaudio -n` を起動し、次のモジュールを読み込んで `PULSE_SERVER` をそのソケットに向けます。3つのブラウザの音が、1つの録音の別チャンネルに入ります。
@@ -111,7 +113,10 @@ module-remap-sink sink_name=out3 master=all channels=1 channel_map=mono master_c
 - `restart` は、発話中のブラウザ全体を止めたままサービスを異常終了させ、起動し直します。前の出力が動き出して無音を伝えるまで、新しい出力が鳴らないことを2回確認します。
 - `ended` は、1回目はサービスが出力を無音にしてから終え、次の画面が待たずに鳴ることを見ます。2回目は止めたままのブラウザを強制終了し、どの画面も鳴らず、映像、字幕、手動操作が続くことを見ます。
 
-5つとも、発話ごとに違う高さの音を使います。同時に鳴った時間が 0 ms、担当した画面での再生が1回、ほかの画面では0回であることが条件で、許容値はありません。止まったブラウザは、動き出した瞬間に合成済みの音の残りを数 ms 出すことがあります。これは `rests` に記録し、同時に鳴った時間の計算にも含めます。各行の `soundAfterCutMs` は切替や停止の後に残った声、`silentBeforeMs` は次の発話が始まる前にどの画面も無音だった時間です。`sharedMs` は、1つの録音チャンネルを使う2画面が同時に出した音の長さで、画面側の記録から求めます。
+- `leave` は、発話中の画面を隠す、番組から外す、再読み込みするのそれぞれで、録音で音が止まった後に無音の通知が出ることを見ます。音声スレッドを 400 ms 遅らせた場合と、出力の遅れをブラウザが教えない場合も含みます。続けて、離れる前に頼んだ許可が戻った後に届いても使わないことと、無音を記録できないまま画面が閉じても、書き込めるようになれば次の画面へ渡ることを確認します。隠す操作と番組から外す操作は、ページ内のイベントで模擬します。
+- `return` は、担当の画面を接続を保ったまま止め、保留中に始まった発話の途中で再開することを4回くり返します。その発話は鳴らず、次の発話から鳴ることを見ます。
+
+7つとも、発話ごとに違う高さの音を使います。同時に鳴った時間が 0 ms、担当した画面での再生が1回、ほかの画面では0回であることが条件で、許容値はありません。同じ出力先で2つの音が重なると、録音の振幅が1つの音の最大値を超えます。`peak` でこれを全部の切替について検査します。止まったブラウザや音声スレッドは、動き出した瞬間に合成済みの音の残りを出すことがあります。`rests` に記録し、同じ発話の残りで 50 ms 未満であることを条件にして、同時に鳴った時間の計算にも含めます。ほかの音が鳴れば不合格です。各行の `soundAfterCutMs` は切替や停止の後に残った声、`silentBeforeMs` は次の発話が始まる前にどの画面も無音だった時間です。`sharedMs` は、1つの録音チャンネルを使う2画面が同時に出した音の長さで、画面側の記録から求めます。
 
 PC の再起動は、記録の起動の識別子を差し替えた模擬です。実際の PC は再起動しません。実際の OBS も含みません。
 

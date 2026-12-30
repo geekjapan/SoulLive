@@ -6,12 +6,14 @@ import { mountTalk } from './talk.js'
 
 const key = location.hash.slice(1)
 /**
- * This page and how often stop was pressed in it. Every request carries both, because the browser may send each on a
- * connection of its own, and the service must still know what was asked before a stop and what after it.
+ * The number the service gave to this page, and how often stop was pressed since. Every request carries both, because the
+ * browser may send each on a connection of its own, and the service must still know what was asked before a stop and what
+ * after it. Before there is a number nothing was asked, so a stop needs none.
  */
-const page = crypto.randomUUID()
+let page: string | undefined
 let stops = 0
-const headers = () => ({ 'X-Control-Key': key, 'X-Control-Page': `${page}.${stops}` })
+let numbering: Promise<void> | undefined
+const headers = () => ({ 'X-Control-Key': key, ...page && { 'X-Control-Page': `${page}.${stops}` } })
 const input = document.querySelector<HTMLInputElement>('#file')!
 const slider = document.querySelector<HTMLInputElement>('#mouth')!
 const controls = document.querySelector('fieldset')!
@@ -32,7 +34,13 @@ if (!key) {
 
 const tooLarge = 'ファイルの上限は 32 MiB です。'
 const unreachable = 'サービスに接続できません。SoulLive が起動しているか確認し、もう一度操作してください。'
-const unsaved = '音声の担当を記録できないため、出力先を変えていません。ディスクの空き容量と、SoulLive のフォルダーに書き込めるかを確かめてください。'
+const restart = 'PC を再起動し、SoulLive を起動し直してください（Windows ではシャットダウンではなく「再起動」を選びます）。'
+const records = {
+  unsaved: '音声の担当を記録できないため、出力先を変えていません。ディスクの空き容量と、SoulLive のフォルダーに書き込めるかを確かめてください。直ると自動で続けます。',
+  broken: `前回の音声の担当の記録が壊れていて、どの画面の音声が残っているか分からないため、音声を保留しています。映像、字幕、操作はそのまま使えます。${restart}`,
+  unreadable: '前回の音声の担当の記録を読めず、どの画面の音声が残っているか分からないため、音声を保留しています。映像、字幕、操作はそのまま使えます。' +
+    'SoulLive のフォルダーにある .runtime/voice-holder を読めるように直してください。直ると自動で続けます。'
+}
 async function send(path: string, body: BodyInit, signal?: AbortSignal) {
   const response = await fetch(path, { method: 'POST', headers: headers(), body, signal: signal ?? null })
     .catch(() => { throw Error(unreachable) })
@@ -45,6 +53,16 @@ async function post(path: string, body: BodyInit, refused = '変更できませ�
   if (!response.ok) throw Error(refused)
   return response
 }
+/** A number that did not come is asked for again with the next request. */
+function numbered() {
+  return numbering ??= post('/page', '{}', '送れませんでした。もう一度お試しください。').then(async response => {
+    page = (await response.json()).page
+  }).catch(error => {
+    numbering = undefined
+    throw error
+  })
+}
+if (key) numbered().catch(() => {})
 function enable() {
   controls.disabled = !key || !actor || actor.model.id !== current || input.disabled
 }
@@ -168,12 +186,12 @@ function showVoice() {
   voiceOutput.disabled = !key
   const { holder } = voice
   const note = voice.missed ? '直前の発話は音声を出せませんでした。' + missed[voice.missed] + '字幕と口は続けています。' : ''
-  document.querySelector('#voice-status')!.textContent = note + (voice.unsaved ? unsaved + '直ると自動で続けます。' :
+  document.querySelector('#voice-status')!.textContent = note + (voice.record ? records[voice.record] :
     holder === null ? voiceStates[voice.state] :
     `音声を保留しています。出力 ${holder} の音声が止まったと確認できるまで、どの画面からも音声を出しません。` +
       '映像、字幕、手動操作は続きます。保留中の発話が後から鳴ることはありません。' +
       `タブ名「SoulLive 出力 ${holder}」の画面を応答させるか閉じてください。止まったと確認できれば自動で再開します。` +
-      'それでも再開しないときは、PC を再起動してから SoulLive を起動してください。')
+      'それでも再開しないときは、' + restart)
 }
 
 function showMouth() {
@@ -184,7 +202,10 @@ function showMouth() {
 }
 const outcome = ({ ok, status }: Pick<Response, 'ok' | 'status'>) => ok ? 'ok' : status === 403 ? 'forbidden' : 'failed'
 const talk = mountTalk(document.querySelector<HTMLElement>('#talk')!, async (path, body, signal) => {
+  await numbered()
+  signal.throwIfAborted()
   const response = await send(path, body, signal)
+  if (response.status === 410) throw Error('この操作画面は古くなったため、送った内容を使いませんでした。画面を再読み込みしてから、もう一度送ってください。')
   if (!response.ok) throw Error('送れませんでした。もう一度お試しください。')
   return response
 }, () => operator.device('microphone', 'ended'))
@@ -195,7 +216,7 @@ const operator = mountOperator(document.querySelector<HTMLElement>('#operator')!
       { method: 'POST', headers: { 'X-Control-Key': key }, body: JSON.stringify(placement) }))
   },
   async stop() {
-    stops++
+    if (page) stops++
     // The browser opens only a few connections at a time. What waits for an answer would keep the stop waiting too.
     talk.stop()
     return outcome(await fetch('/stop', { method: 'POST', headers: headers(), body: '{}' }))

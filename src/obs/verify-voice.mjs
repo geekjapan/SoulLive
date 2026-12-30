@@ -1,4 +1,4 @@
-// npm run verify:voice -- MODEL.inx RESULT_DIR switch|broken|frozen|restart|ended
+// npm run verify:voice -- MODEL.inx RESULT_DIR switch|broken|frozen|restart|ended|leave|return
 // One voice in the whole service: four outputs in three Firefox profiles run at once while the operator switches,
 // connections break and processes stop or die. Each browser plays into its own channel of one PulseAudio sink, so a
 // single recording shows on one clock which output sounded when. Needs PulseAudio with the sinks out1 to out3, whose
@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict'
 import { createServer, request } from 'node:http'
 import { once } from 'node:events'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { firefox } from 'playwright'
 import { start } from '../../dist/src/server.js'
@@ -16,8 +16,8 @@ import { choose, until } from '../../tools/browser.mjs'
 import { record, runs, speaker, wall, watch } from './probe.mjs'
 
 const [model, folder, part] = process.argv.slice(2)
-if (!['switch', 'broken', 'frozen', 'restart', 'ended'].includes(part)) {
-  throw Error('npm run verify:voice -- MODEL.inx RESULT_DIR switch|broken|frozen|restart|ended')
+if (!['switch', 'broken', 'frozen', 'restart', 'ended', 'leave', 'return'].includes(part)) {
+  throw Error('npm run verify:voice -- MODEL.inx RESULT_DIR switch|broken|frozen|restart|ended|leave|return')
 }
 await mkdir(folder, { recursive: true })
 // What the service writes to disk, so that its next start knows it.
@@ -26,14 +26,20 @@ const memory = fileMemory(folder + '/voice-holder', () => ({ ...run }))
 let live = await start(0, 0, memory)
 const origin = new URL(live.control).origin
 
-/** Stands between the outputs of the first browser and the service. While cut it keeps connections and moves nothing. */
-const link = { cut: false, open: new Set(), streams: new Set() }
+/**
+ * Stands between the outputs of the first browser and the service. While cut it keeps connections and moves nothing. said
+ * is what its pages told about their sound. The answers to one of them wait while slow holds its id and a promise.
+ */
+const link = { cut: false, open: new Set(), streams: new Set(), said: [], slow: undefined }
 const proxy = createServer((req, res) => {
   link.open.add(res)
   res.on('close', () => link.open.delete(res))
+  const asked = req.url.match(/^\/voice\?client=([^&]*).*&sound=(on|off)&state=(\w+)/)
+  if (asked) link.said.push({ at: wall(), client: asked[1], sound: asked[2], state: asked[3] })
   if (link.cut) return
   const { host } = new URL(live.output)
-  const onward = request(live.output.slice(0, -1) + req.url, { headers: { ...req.headers, host } }, reply => {
+  const onward = request(live.output.slice(0, -1) + req.url, { headers: { ...req.headers, host } }, async reply => {
+    if (asked && asked[1] === link.slow?.client) await link.slow.until
     res.writeHead(reply.statusCode, reply.headers)
     res.flushHeaders()
     reply.on('data', chunk => { if (!link.cut) res.write(chunk) })
@@ -83,7 +89,13 @@ const stopMs = 200
 const earlyMs = 100
 /** How far a voice may be from its caption. By ITU-R BT.1359 a voice that is 125 ms late is noticed. */
 const lateMs = 120
-/** Sound that two pages let out at once. The recording cannot show it when they share a sink, so the pages tell. */
+/** How much of what it had mixed a stopped browser may let out when it goes on. */
+const restMs = 50
+/** Too short to tell its tone from the next one. */
+const shortMs = 10
+/** The highest sample of a tone. Two at once in one channel go beyond it, wherever they come from. */
+const loudest = 9000
+/** Sound that two pages of one sink let out at once, as the pages tell it. */
 let sharedMs = 0
 async function together(...pair) {
   const [x, y] = await Promise.all(pair.map(page => page.evaluate(() => probe.sounds)))
@@ -114,7 +126,7 @@ try {
   const numberOf = async page => Number((await page.title()).match(/^SoulLive 出力 (\d+)$/)[1])
   assert.deepEqual(await Promise.all(pages.map(numberOf)), [1, 2, 3, 4])
   const state = () => desk.locator('#voice-status').innerText()
-  const states = { ready: '音声を出せます', waiting: '音声を保留しています', blocked: 'クリックしてください', lost: '通信できません', none: '音声を出す配信画面がありません' }
+  const states = { ready: '音声を出せます', waiting: '音声を保留しています', blocked: 'クリックしてください', lost: '通信できません', none: '音声を出す配信画面がありません', unsaved: '記録できない' }
   const reaches = async (name, timeout) => {
     await until(desk, ([text, output]) => probe.voice?.output === output &&
       document.querySelector('#voice-status').textContent.includes(text), [states[name], chosen], timeout)
@@ -378,6 +390,103 @@ try {
       await speak('引き継いだ次', 1)
       await alive([b, c])
     }
+  } else if (part === 'leave') {
+    // The page that sounds leaves the air: hidden, out of the program or read again. It may say that it is silent only
+    // after the audio thread is, also when that is held up. Hiding and OBS are events here, the sound is real.
+    for (const page of pages) await page.mouse.click(5, 5)
+    const hidden = value => a1.evaluate(value => {
+      if (value) Object.defineProperty(document, 'hidden', { value, configurable: true })
+      else delete document.hidden
+      document.dispatchEvent(new Event('visibilitychange'))
+    }, value)
+    const program = active => a1.evaluate(active => {
+      dispatchEvent(new CustomEvent('obsSourceActiveChanged', { detail: { active } }))
+    }, active)
+    const ways = {
+      '非表示': [() => hidden(true), () => hidden(false)], '番組から外す': [() => program(false), () => program(true)],
+      '再読込': [() => a1.reload({ waitUntil: 'commit' }), () => ready(a1).then(() => a1.mouse.click(5, 5))]
+    }
+    let number = 1
+    const kinds = [[0, false, ''], [400, false, ' 音声の遅れ'], [0, true, ' 遅延情報なし']]
+    for (const [stallMs, blind, kind] of kinds) for (const [way, [leave, back]] of Object.entries(ways)) {
+      await a1.evaluate(blind => { probe.blind = blind }, blind)
+      await select(number)
+      await reaches('ready')
+      await sounds(a1, way + kind, 0)
+      await sleep(300)
+      const from = link.said.length, client = await a1.evaluate(() => probe.client)
+      if (stallMs) {
+        // What the audio thread had mixed before it was held up comes out when it goes on, as after a stopped process.
+        one.wokeAt = wall() + stallMs
+        await a1.evaluate(ms => { probe.stall(ms) }, stallMs)
+        await sleep(20)
+      }
+      one.cutAt = wall()
+      one.withinMs = stopMs
+      await leave()
+      await select(3)
+      await reaches('ready')
+      await speak(`${way}${kind}の次`, 1)
+      one.toldAt = link.said.slice(from).find(said => said.client === client && said.sound === 'off')?.at
+      await back()
+      if (way === '再読込') number = await numberOf(a1)
+      note(way + kind, { toldAfterMs: one.toldAt - one.cutAt })
+    }
+
+    // It leaves and is back before the answer to what it had asked before. That permission is over.
+    await select(number)
+    await reaches('ready')
+    const client = await a1.evaluate(() => probe.client), late = Promise.withResolvers()
+    link.slow = { client, until: late.promise }
+    const count = link.said.length
+    while (!link.said.slice(count).some(said => said.client === client)) await sleep(5)
+    await hidden(true)
+    await select(3)
+    await reaches('ready')
+    one = await say('離れる前の許可が届く', 1, 2500)
+    await hidden(false)
+    link.slow = undefined
+    const back = link.said.length
+    late.resolve()
+    await one.finish()
+    const asks = link.said.slice(back).filter(said => said.client === client).map(({ sound }) => sound)
+    assert(asks.length > 2)
+    note('離れる前の許可', { asks })
+    assert(!asks.includes('on'), asks.join())
+
+    // It says that it is silent while that cannot be written down, and then it is gone. A folder takes the place of the file.
+    await select(number)
+    await reaches('ready')
+    await mkdir(folder + '/voice-holder.new')
+    await select(3)
+    await reaches('unsaved')
+    await a1.reload()
+    await speak('記録できない間', null)
+    await reaches('unsaved')
+    await rm(folder + '/voice-holder.new', { recursive: true })
+    note('記録の復旧', { waitedMs: -wall() + await reaches('ready') })
+    await speak('記録の復旧の次', 1)
+  } else if (part === 'return') {
+    // The page that sounds stands still and stays selected, with its connection open. What goes on without it meanwhile
+    // stays unheard when it returns in the middle, and the next utterance is heard again.
+    for (const page of pages) await page.mouse.click(5, 5)
+    await select(1)
+    await reaches('ready')
+    for (let i = 0; i < 4; i++) {
+      await sounds(a1, '固まる ' + i, 0)
+      await sleep(300)
+      one.cutAt = wall()
+      A.signal('SIGSTOP')
+      await reaches('waiting')
+      const missed = await say('固まっている間に始まる ' + i, null, 4000)
+      await sleep(1000 + 300 * i)
+      one.wokeAt = wall()
+      A.signal('SIGCONT')
+      await reaches('ready')
+      await missed.finish()
+      await speak('戻った次 ' + i, 0)
+    }
+    note('同じ画面の復帰')
   } else {
     for (const page of pages) await page.mouse.click(5, 5)
     await select(1)
@@ -499,14 +608,18 @@ const tracks = [0, 1, 2].map(channel => runs(wav, channel, 3, said.map(one => on
 const first = said.map((one, i) => ({ one, run: one.track === null ? undefined : tracks[one.track].find(run => run.tone === i) }))
 const offsets = first.filter(({ one, run }) => run && one.seenAt).map(({ one, run }) => run.from - one.seenAt).sort((a, b) => a - b)
 const offset = offsets[offsets.length >> 1]
-// A stopped browser lets out what it had mixed when it goes on. That is no second playback, because it is the rest of
-// the same sound and nobody else may sound yet. It is told apart here to be reported, and it counts for the overlap.
+// A stopped browser or audio thread lets out what it had mixed when it goes on. That is no second playback, because it
+// is the rest of the same sound and nobody else may sound yet. It is told apart here to be reported, and it counts for the overlap.
+// Whatever else is heard then, another sound or a longer rest, is a playback like every other and has no place there.
 const rests = []
 const heardRuns = tracks.map((track, channel) => track.filter(run => {
-  const one = said.find(({ wokeAt, track }) => wokeAt && track === channel && Math.abs(run.from - offset - wokeAt) < 60)
-  if (one) rests.push({ name: one.name, afterWakingMs: run.from - offset - one.wokeAt, lengthMs: run.to - run.from })
+  const lengthMs = run.to - run.from
+  const one = said.find(({ wokeAt, track }, i) => wokeAt && track === channel && Math.abs(run.from - offset - wokeAt) < 60 &&
+    lengthMs < restMs && (run.tone === i || lengthMs < shortMs))
+  if (one) rests.push({ name: one.name, afterWakingMs: run.from - offset - one.wokeAt, lengthMs, to: run.to })
   return !one
 }))
+const peak = Math.max(...tracks.flat().map(run => run.peak))
 let overlapMs = 0
 for (const [i, track] of tracks.entries()) for (const other of tracks.slice(i + 1)) {
   for (const x of track) for (const y of other) overlapMs += Math.max(0, Math.min(x.to, y.to) - Math.max(x.from, y.from))
@@ -517,6 +630,9 @@ const rows = said.map((one, i) => {
     name: one.name, frequency: one.frequency, expected: one.optional && !heard.length ? null : one.track, times: heard.length, channels: heard.map(run => run.channel),
     startMs: heard[0] && heard[0].from - offset - one.at, lengthMs: heard[0] && heard[0].to - heard[0].from, plannedMs: one.ms,
     // Without the cut it would sound for leftMs more, which has to be longer than what is allowed.
+    ...one.toldAt && heard[0] && {
+      toldAfterSilenceMs: one.toldAt + offset - Math.max(heard.at(-1).to, ...rests.filter(({ name }) => name === one.name).map(({ to }) => to))
+    },
     ...one.cutAt && heard[0] && {
       soundAfterCutMs: heard.at(-1).to - offset - one.cutAt, withinMs: one.withinMs ?? leaseMs + guardMs, leftMs: one.at + one.ms - one.cutAt
     }
@@ -529,18 +645,20 @@ for (const [i, row] of rows.entries()) if (row.times) {
   row.silentBeforeMs = at - Math.max(...all.filter(run => run.tone !== i && run.from < at).map(run => run.to))
 }
 const result = {
-  passed: false, time: new Date().toISOString(), leaseMs, guardMs, overlapMs, sharedMs, rests,
+  passed: false, time: new Date().toISOString(), leaseMs, guardMs, overlapMs, sharedMs, peak, rests,
   startSpreadMs: [offsets[0] - offset, offsets.at(-1) - offset], rows, checks
 }
 try {
   if (failure) throw failure
   assert.equal(overlapMs, 0)
   assert.equal(sharedMs, 0)
-  for (const { name, expected, channels, startMs, lengthMs, plannedMs, soundAfterCutMs, withinMs, leftMs } of rows) {
+  assert(peak <= loudest + 1, `同じ出力先で重なった音がある: ${peak}`)
+  for (const { name, expected, channels, startMs, lengthMs, plannedMs, soundAfterCutMs, withinMs, leftMs, toldAfterSilenceMs } of rows) {
     assert.deepEqual(channels, expected === null ? [] : [expected], name)
     if (expected !== null) assert(Math.abs(startMs) < lateMs, `${name}: ${startMs}`)
     if (expected !== null && soundAfterCutMs === undefined) assert(Math.abs(lengthMs - plannedMs) < 15, `${name}: ${lengthMs}`)
     if (soundAfterCutMs !== undefined) {
+      if (part === 'leave') assert(toldAfterSilenceMs > 0, `${name}: 無音より前に通知 ${toldAfterSilenceMs}`)
       assert(soundAfterCutMs > -earlyMs && soundAfterCutMs < withinMs && withinMs < leftMs, `${name}: ${soundAfterCutMs}`)
     }
   }
@@ -548,6 +666,6 @@ try {
   result.passed = true
 } finally {
   await writeFile(folder + '/result.json', JSON.stringify(result, null, 2) + '\n')
-  console.log(JSON.stringify({ passed: result.passed, overlapMs, sharedMs, rests, startSpreadMs: result.startSpreadMs }))
+  console.log(JSON.stringify({ passed: result.passed, overlapMs, sharedMs, peak, rests, startSpreadMs: result.startSpreadMs }))
   for (const row of rows) console.log(JSON.stringify(row))
 }

@@ -59,8 +59,10 @@ async function open(t: TestContext, timeoutMs?: number) {
   })
   const { origin, hash } = new URL(live.control)
   const headers = { Origin: origin, 'X-Control-Key': hash.slice(1) }
+  /** What the service calls a control page that opens now. */
+  const issue = async () => (await (await fetch(origin + '/page', { method: 'POST', headers, body: '{}' })).json()).page as string
   /** Asks as the control page does: a stop counts from the moment it is pressed. */
-  const page = randomUUID()
+  const page = await issue()
   let stops = 0
   const post = (path: string, body: object | Uint8Array, auth: Record<string, string> = headers) => fetch(new URL(path, origin), {
     method: 'POST', headers: { 'X-Control-Page': `${page}.${path === '/stop' ? ++stops : stops}`, ...auth },
@@ -73,7 +75,7 @@ async function open(t: TestContext, timeoutMs?: number) {
   const ended = async (count: number) => {
     while (speech.filter(({ kind }) => kind === 'end').length < count) await new Promise(resolve => setTimeout(resolve, 5))
   }
-  return { ...joined, live, origin, runtime, headers, post, talk, speech, ended }
+  return { ...joined, live, origin, runtime, headers, issue, post, talk, speech, ended }
 }
 
 test('操作側だけから会話し、返答を発話として1件ずつ発行する', async t => {
@@ -88,7 +90,7 @@ test('操作側だけから会話し、返答を発話として1件ずつ発行�
   assert.deepEqual(speech.map(({ kind, seq }) => kind + seq), ['start1', 'end2', 'start3', 'end4', 'start5', 'end6'])
   assert.deepEqual(speech.filter(packet => packet.kind === 'start').map(packet => packet.caption), ['1件目', '3件目', '手動です'])
 
-  for (const path of ['/talk', '/hear', '/say', '/stop']) {
+  for (const path of ['/talk', '/hear', '/say', '/stop', '/page']) {
     assert.equal((await post(path, { text: 'x' }, { ...headers, 'X-Control-Key': 'x' })).status, 403)
     assert.equal((await post(new URL(path, live.output).href, { text: 'x' })).status, 405)
     assert.equal((await fetch(origin + path)).status, 404)
@@ -249,8 +251,8 @@ const nothing = Buffer.from('{}')
 
 for (const { path, body, stale } of ways) {
   test(`${path}: 停止より前の依頼は、停止より先に届いても後に届いても捨て、発話にしない`, async t => {
-    const { live, conversation, speech, ended } = await open(t)
-    const page = randomUUID()
+    const { live, issue, conversation, speech, ended } = await open(t)
+    const page = await issue()
     const early = await begin(live, path, page + '.0', body)
     await early.half()
     assert.equal((await (await begin(live, '/stop', page + '.1', nothing)).finish()).status, 204)
@@ -265,8 +267,8 @@ for (const { path, body, stale } of ways) {
   })
 
   test(`${path}: 停止より後の依頼は、停止より先に届いてもその時に停止を効かせて答え、遅れた停止では消えない`, async t => {
-    const { live, speech, ended } = await open(t)
-    const page = randomUUID()
+    const { live, issue, speech, ended } = await open(t)
+    const page = await issue()
     const before = await begin(live, path, page + '.0', body)
     const next = await begin(live, path, page + '.1', body)
     assert.equal(live.snapshot().speech.epoch, 1)
@@ -281,8 +283,8 @@ for (const { path, body, stale } of ways) {
 }
 
 test('続けて押した停止が逆の順に届いても、最後の停止より後の依頼だけに答える', async t => {
-  const { live, speech, ended } = await open(t)
-  const page = randomUUID()
+  const { live, issue, speech, ended } = await open(t)
+  const page = await issue()
   assert.equal((await (await begin(live, '/stop', page + '.3', nothing)).finish()).status, 204)
   const kept = await begin(live, '/say', page + '.3', line('最後の停止の後'))
   for (const count of [1, 2]) {
@@ -296,8 +298,8 @@ test('続けて押した停止が逆の順に届いても、最後の停止よ�
 })
 
 test('本文の途中で切れた依頼は捨て、停止の前後どちらで切れても次の依頼に答える', async t => {
-  const { live, speech, ended } = await open(t)
-  const page = randomUUID()
+  const { live, issue, speech, ended } = await open(t)
+  const page = await issue()
   const [first, second] = [await begin(live, '/hear', page + '.0', ways[1]!.body), await begin(live, '/talk', page + '.0', ways[0]!.body)]
   await Promise.all([first.half(), second.half()])
   first.cut()
@@ -310,8 +312,8 @@ test('本文の途中で切れた依頼は捨て、停止の前後どちらで�
 })
 
 test('複数の操作画面の間では、サービスに届いた順に停止を効かせる', async t => {
-  const { live, speech, ended } = await open(t)
-  const [one, other] = [randomUUID(), randomUUID()]
+  const { live, issue, speech, ended } = await open(t)
+  const [one, other] = [await issue(), await issue()]
   const before = await begin(live, '/say', one + '.0', line('停止の前に届いた'))
   assert.equal((await (await begin(live, '/stop', other + '.1', nothing)).finish()).status, 204)
   const after = await begin(live, '/say', one + '.0', line('停止の後に届いた'))
@@ -322,8 +324,8 @@ test('複数の操作画面の間では、サービスに届いた順に停止�
 })
 
 test('停止は本文を待たずに効き、本文の長さと上限は他の経路と同じに調べて接続を続けて使える', async t => {
-  const { live } = await open(t)
-  const page = randomUUID()
+  const { live, issue } = await open(t)
+  const page = await issue()
   const epoch = () => live.snapshot().speech.epoch
   const agent = new Agent({ keepAlive: true, maxSockets: 1 })
   t.after(() => agent.destroy())
@@ -343,30 +345,81 @@ test('停止は本文を待たずに効き、本文の長さと上限は他の�
   assert.equal((await (await begin(live, '/say', page + '.4', line('次'), { agent })).finish()).json.voice, 'ready')
 })
 
-test('操作画面の番号と停止回数を検査し、覚える画面の数を限る', async t => {
-  const { live } = await open(t)
-  const page = randomUUID()
-  const status = async (path: string, from: string | undefined) =>
-    (await (await begin(live, path, from, path === '/hear' ? ways[1]!.body : line('文章'))).finish()).status
-  for (const from of [undefined, 'x', page, page + '.', page + '.-1', page + '.1.5', page + '.1e3', page + '.1234567890', page.slice(1) + '.1', page + '.1, ' + page + '.2']) {
-    for (const path of ['/talk', '/hear', '/say', '/stop']) assert.equal(await status(path, from), 400, path + ' ' + from)
-  }
-  assert.equal(await status('/stop', page + '.0'), 400)
-  assert.equal(live.snapshot().speech.epoch, 0)
+/** Asks for path as the page from does, and returns the answer. */
+const asks = async (live: { control: string }, path: string, from: string | undefined, more?: object) =>
+  (await begin(live, path, from, path === '/hear' ? ways[1]!.body : line('文章'), more)).finish()
 
-  // The page that was heard from last stays known however many others there have been.
-  const other = randomUUID()
-  await status('/stop', other + '.2')
-  await status('/stop', page + '.2')
+test('番号の形式が違う依頼は断り、停止はどの操作画面からでも、番号がなくてもすぐに効く', async t => {
+  const { live, issue, headers, post } = await open(t)
+  const page = await issue()
+  const [session, number] = page.split('.') as [string, string]
+  const epoch = () => live.snapshot().speech.epoch
+  const wrong = [undefined, 'x', session, page, page + '.', page + '.-1', page + '.1.5', page + '.1e3', page + '.1234567890',
+    page.slice(1) + '.1', `${page}.1, ${page}.2`, `${session}.${number}e0.0`]
+  for (const from of wrong) for (const path of ['/talk', '/hear', '/say']) assert.equal((await asks(live, path, from)).status, 400, path + ' ' + from)
+  assert.equal(epoch(), 0)
+  // One that was never given out, one of another start of the service, and one that a request only claims.
+  const unknown = [`${session}.${Number(number) + 1}`, `${session}.0`, `${randomUUID()}.${number}`]
+  for (const from of unknown) for (const path of ['/talk', '/hear', '/say']) {
+    for (const count of [0, 1]) assert.equal((await asks(live, path, `${from}.${count}`)).status, 410, path + ' ' + from)
+  }
+  assert.equal(epoch(), 0)
+  let stopped = 0
+  for (const from of [...wrong, ...unknown.map(from => from + '.1')]) {
+    const stop = await begin(live, '/stop', from, nothing)
+    assert.equal(epoch(), ++stopped)
+    assert.equal((await stop.finish()).status, 204)
+  }
+  assert.equal((await post('/stop', {}, { ...headers, 'X-Control-Key': 'x' })).status, 403)
+  assert.equal(epoch(), stopped)
+  // None of that made a number valid or used one up.
+  assert.equal(await issue(), unknown[0])
+  assert.equal((await asks(live, '/say', unknown[0] + '.0')).json.voice, 'ready')
+  assert.equal(epoch(), stopped)
+})
+
+test('上限の後に開いた操作画面も使え、使用中の画面は番号が古くても残り、外れた画面の依頼は発話しない', async t => {
+  const { live, issue, speech } = await open(t)
+  const [used, old] = [await issue(), await issue()]
   const agent = new Agent({ keepAlive: true, maxSockets: 1 })
   t.after(() => agent.destroy())
-  for (let count = 0; count < 1023; count++) await (await begin(live, '/stop', randomUUID() + '.1', nothing, { agent })).finish()
-  assert.equal(live.snapshot().speech.epoch, 1025)
-  assert.deepEqual((await (await begin(live, '/say', page + '.1', line('停止の前'))).finish()).json, { voice: 'stale' })
-  assert.equal(live.snapshot().speech.epoch, 1025)
-  // One that is no longer known is taken as new. That can only silence more, never less.
-  await status('/stop', other + '.1')
-  assert.equal(live.snapshot().speech.epoch, 1026)
+  await asks(live, '/stop', old + '.2')
+  const pages: string[] = []
+  // The one in use has the lowest number of all, and those after it go one by one.
+  for (let count = 0; count < 1100; count++) {
+    pages.push((await asks(live, '/page', undefined, { agent })).json.page)
+    if (count % 500 === 0) assert.equal((await asks(live, '/stop', `${used}.${1 + count / 500}`, { agent })).status, 204)
+  }
+  const { epoch } = live.snapshot().speech
+  const count = speech.length
+  for (const path of ['/talk', '/hear', '/say']) for (const from of [old + '.0', old + '.1', old + '.2', old + '.3', pages[0] + '.0']) {
+    assert.equal((await asks(live, path, from)).status, 410, path + ' ' + from)
+  }
+  assert.equal(live.snapshot().speech.epoch, epoch)
+  assert.equal(speech.length, count)
+  // Known are the newest ones and the one in use, with a gap of forgotten numbers between them.
+  for (const from of [pages.at(-1) + '.0', pages.at(-1000) + '.0', used + '.3']) {
+    for (const path of ['/talk', '/hear', '/say']) assert.equal((await asks(live, path, from)).json.voice, 'ready', path + ' ' + from)
+  }
+  assert.deepEqual((await asks(live, '/say', used + '.2')).json, { voice: 'stale' })
+  // A forgotten page can still stop, and what it asks for stays unheard.
+  assert.equal((await asks(live, '/stop', old + '.3')).status, 204)
+  assert.equal(live.snapshot().speech.epoch, epoch + 1)
+  assert.equal((await asks(live, '/say', old + '.3')).status, 410)
+})
+
+test('前に起動したサービスの操作画面を、番号が同じでも今の画面と区別する', async t => {
+  const [before, now] = [await open(t), await open(t)]
+  const [old, page] = [await before.issue(), await now.issue()]
+  assert.equal(old.split('.')[1], page.split('.')[1])
+  assert.equal((await asks(now.live, '/stop', page + '.1')).status, 204)
+  for (const path of ['/talk', '/hear', '/say']) for (const count of [0, 1, 2]) {
+    assert.equal((await asks(now.live, path, `${old}.${count}`)).status, 410)
+  }
+  assert.equal(now.live.snapshot().speech.epoch, 1)
+  assert.equal((await asks(now.live, '/say', page + '.1')).json.voice, 'ready')
+  assert.equal((await asks(now.live, '/stop', old + '.1')).status, 204)
+  assert.equal(now.live.snapshot().speech.epoch, 2)
 })
 
 /** What an output page is told, as it arrives. */

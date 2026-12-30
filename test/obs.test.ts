@@ -226,6 +226,57 @@ test('先読みは一度だけ読み込み、始まるまで音も字幕も出�
   assert.deepEqual([seen.heard, seen.answers.length], [['a'], 1])
 })
 
+test('鳴らさなかった発話の音声は、始まり・終わり・取消・切断のどれかで必ず手放す', async t => {
+  const { receiver, seen, sync, send, begin, pass, flush } = setup(t)
+  sync()
+  let count = 0
+  const reserve = async (epoch = 0) => {
+    const id = 'r' + count++
+    receiver.reserve({ sessionId: 's', epoch, utteranceId: id, audioId: id })
+    seen.loads.get(id)!.done()
+    await flush()
+    assert.equal(receiver.kept, 1)
+    return id
+  }
+  // Another output sounds it, or none does, or this page only learns of the end.
+  for (const kinds of [['start', 'end'], ['end']] as const) {
+    const utteranceId = await reserve()
+    for (const kind of kinds) send(kind === 'start' ? { kind, utteranceId, epoch: 0, atMs: 0 } : { kind, utteranceId, epoch: 0, atMs: 0 })
+    assert.equal(receiver.kept, 0)
+  }
+  // It could not begin in time, its audio was broken, or the service gave up waiting first.
+  seen.permitted = false
+  begin(await reserve(), { untilMs: 0 })
+  await flush()
+  assert.equal(receiver.kept, 0)
+  begin('broken')
+  seen.loads.get('broken')!.fail()
+  await flush()
+  assert.equal(receiver.kept, 0)
+  const slow = await reserve()
+  begin(slow, { untilMs: 5000 })
+  await flush()
+  send({ kind: 'start', utteranceId: slow, epoch: 0, atMs: 0 })
+  assert.equal(receiver.kept, 0)
+  await reserve()
+  receiver.disconnect()
+  assert.equal(receiver.kept, 0)
+  sync()
+  await reserve()
+  send({ kind: 'cancelAll', epoch: 1, atMs: 0 })
+  assert.equal(receiver.kept, 0)
+  // One that it does sound stays until its end.
+  seen.permitted = true
+  begin(await reserve(1), { epoch: 1 })
+  await flush()
+  const utteranceId = 'r' + (count - 1)
+  send({ kind: 'start', utteranceId, epoch: 1, atMs: 0 })
+  assert.equal(receiver.kept, 1)
+  send({ kind: 'end', utteranceId, epoch: 1, atMs: 0 })
+  pass(100)
+  assert.equal(receiver.kept, 0)
+})
+
 test('音が出せない時は理由を答え、字幕は出す', async t => {
   await t.test('failed', async t => {
     const { seen, sync, send, begin, flush } = setup(t)
@@ -400,6 +451,41 @@ test('担当の変更は、記録できた時だけ起きる', () => {
   assert.deepEqual(kept, ['a', undefined, 'b'])
 })
 
+test('無音と伝えた後の記録だけができなかった担当は、もう来なくても記録できれば外れる', () => {
+  let works = true
+  const saved: (string | undefined)[] = []
+  const { turn, ask } = turnAt(id => {
+    if (works) saved.push(id)
+    return works
+  })
+  turn.select('a')
+  assert.equal(ask('a'), true)
+  assert.equal(turn.settle(), false)
+  turn.select('b')
+  assert.equal(ask('b'), false)
+  works = false
+  assert.equal(ask('a'), false)
+  assert.equal(turn.settle(), false)
+  // Nobody else gets the voice before that, and the reason stays although another output is selected.
+  turn.select('c')
+  assert.deepEqual([ask('c'), turn.holder, turn.unkept], [false, 'a', true])
+  works = true
+  assert.equal(turn.settle(), true)
+  assert.deepEqual([turn.holder, turn.unkept, saved.at(-1)], [undefined, false, undefined])
+  assert.equal(turn.settle(), false)
+  assert.equal(ask('c'), true)
+
+  // One that asks to sound again before that keeps the voice.
+  turn.select('a')
+  works = false
+  ask('c')
+  turn.select('c')
+  assert.equal(ask('c'), true)
+  works = true
+  assert.equal(turn.settle(), false)
+  assert.equal(turn.holder, 'c')
+})
+
 test('遅れて届いた古い要求は、新しい許可を終わらせない', () => {
   const { turn } = turnAt()
   turn.select('a')
@@ -412,7 +498,8 @@ test('遅れて届いた古い要求は、新しい許可を終わらせない',
 
 test('前の起動の担当も、戻って無音と伝えるまで待つ', () => {
   let nowMs = 0
-  const turn = new Turn(() => nowMs, undefined, 'old')
+  const turn = new Turn(() => nowMs)
+  turn.recall('old')
   turn.select('a')
   assert.equal(turn.ask('a', 1, false, 'ready'), false)
   assert.equal(turn.state, 'waiting')

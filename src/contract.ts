@@ -150,10 +150,11 @@ export interface OutputStatus {
   /**
    * The only output that may sound, or null. state tells whether it does. holder is an output that may still sound,
    * and everyone waits until it says that it is silent: another one, or the selected one when it does not answer.
-   * unsaved tells that the output could not change, because the service could not write down which one it is.
+   * record tells what is wrong with the note of who may sound, which outlives the service. unsaved: it could not be written,
+   * so the output could not change. broken or unreadable: nobody knows who may sound, so nobody does.
    * missed tells why the last utterance was not heard, although the output was ready.
    */
-  voice: { output: number | null, state: VoiceState, holder: number | null, unsaved: boolean, missed: Missed | null }
+  voice: { output: number | null, state: VoiceState, holder: number | null, record: 'unsaved' | 'broken' | 'unreadable' | null, missed: Missed | null }
 }
 
 export const maxBytes = 32 * 1024 * 1024

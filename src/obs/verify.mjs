@@ -99,15 +99,17 @@ async function checkPage(desk, page, drawn, select) {
     rows.push({ old, at, next })
   }
   const { sounds, captions } = await read()
+  // The page only estimates when it sounds. The next voice counts from as early as it is allowed to begin.
+  const offMs = 120
   result.cancel = rows.map(({ old, at, next }) => {
-    const tail = after(sounds, old.at - 50, next.at - 50)
+    const tail = after(sounds, old.at - 50, next.at - offMs)
     return {
       soundAfterMs: tail.at(-1)[1] - at, blocksAfter100Ms: after(tail, at + 100).length,
       captionAfterMs: captions.find(([when, text]) => when >= at && !text)[0] - at,
-      nextVoiceMs: after(sounds, next.at - 50)[0][0] - next.at
+      nextVoiceMs: after(sounds, next.at - offMs)[0][0] - next.at
     }
   })
-  assert(result.cancel.every(row => row.soundAfterMs < 100 && !row.blocksAfter100Ms && Math.abs(row.nextVoiceMs) < 120))
+  assert(result.cancel.every(row => row.soundAfterMs < 100 && !row.blocksAfter100Ms && Math.abs(row.nextVoiceMs) < offMs))
 
   // Nothing comes back after the page was away, and the next utterance does.
   const activate = active => page.evaluate(active => {

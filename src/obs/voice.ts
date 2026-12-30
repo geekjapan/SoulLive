@@ -5,37 +5,65 @@ import { leaseMs, type Ability } from './turn.js'
 export const aheadMs = 150
 /** Cutting a wave at once clicks. */
 const fadeMs = 5
+/** The audio thread makes its sound in blocks of this many samples. */
+const block = 128
+/** A page that closes waits this long for its audio thread. */
+const finishMs = 1000
+/** Taken for the latency of a device that nobody tells about. Wireless ones need up to about 300 ms. */
+const unknownMs = 500
+/** Only an isolated page may share memory with its audio thread. Without it the page has to pause to hear from there. */
+const shares = globalThis.crossOriginIsolated === true
+const memory = (length: number) => new Int32Array(shares ? new SharedArrayBuffer(length * 4) : new ArrayBuffer(length * 4))
 
-interface Sounding { source: AudioBufferSourceNode, gain: GainNode, gate: AudioWorkletNode }
+/** state is shared with gate.js. */
+interface Sounding { source: AudioBufferSourceNode, gain: GainNode, gate: AudioWorkletNode, state: Int32Array, stopped: boolean }
 
-/** The page's only way to the speakers. It is silent without a lease, and the audio thread itself ends each one. */
+/**
+ * The page's only way to the speakers. It is silent without a lease, and the audio thread itself ends each one. Only that
+ * thread knows when it became silent, so nothing else is taken for silence: not the end of a script nor any wait.
+ */
 export class PageVoice implements Voice<AudioBuffer> {
   #context = new AudioContext()
-  #gates = this.#context.audioWorklet.addModule('/obs/gate.js').then(() => true)
+  #gates = this.#context.audioWorklet.addModule('/obs/gate.js')
   #loaded = false
-  /** The one that is heard, and the next one when it is already due. */
+  #clock = memory(1)
+  /** Everything that may still be heard: also what was stopped, until its last sound has left the device. */
   #playing = new Set<Sounding>()
   /** Until when the page may sound, on its own clock. */
   #untilMs = 0
   #lapse: NodeJS.Timeout | undefined
-  /** When the last sound has left the device, on the audio clock, which stands still when the process does. */
-  #quietAt = 0
 
   constructor() {
-    this.#gates.then(() => { this.#loaded = true }, error => console.error('音声の出口を用意できません。', error))
+    this.#gates.then(() => {
+      new AudioWorkletNode(this.#context, 'clock', { processorOptions: this.#clock }).connect(this.#context.destination)
+      this.#loaded = true
+    }).catch(error => console.error('音声の出口を用意できません。', error))
     this.#context.onstatechange = () => {
-      // Whatever a stopped device still holds must not be heard when it returns.
-      if (this.#context.state !== 'running') for (const { gate } of this.#playing) gate.disconnect()
+      // What a stopped device still holds is no longer wanted when it returns.
+      if (this.#context.state !== 'running') for (const one of this.#playing) this.#cut(one)
     }
   }
 
   get ability(): Ability {
     return this.#loaded && this.#context.state === 'running' ? 'ready' : 'blocked'
   }
-  /** 0 when nothing is heard any more and nothing will be without a new lease. Otherwise how long to wait. */
-  get soundingMs() {
-    return this.#untilMs || this.#playing.size ? Infinity : Math.max(0, (this.#quietAt - this.#context.currentTime) * 1000)
+  /** False only when nothing is heard any more and nothing will be without a new lease. */
+  get sounding() {
+    // Counted in what the device took since, because then all that came before has left it. The latency is an estimate, so
+    // it counts twice.
+    const lateMs = this.#context.outputLatency > 0 ? this.#latencyMs * 2 + 20 : unknownMs
+    const blocks = Math.ceil(lateMs / 1000 * this.#context.sampleRate / block)
+    const now = shares ? Atomics.load(this.#clock, 0) : this.#context.currentTime * this.#context.sampleRate / block
+    for (const one of this.#playing) {
+      const silentAt = Atomics.load(one.state, 1)
+      if (!silentAt || now < silentAt + blocks) continue
+      one.gate.disconnect()
+      this.#playing.delete(one)
+    }
+    return !!this.#untilMs || this.#playing.size > 0
   }
+  /** The page may not sound any more, but it is not silent yet. */
+  get ending() { return !this.#untilMs && this.sounding }
 
   /** Some browsers do not tell how late the device is. */
   get #latencyMs() {
@@ -81,52 +109,42 @@ export class PageVoice implements Voice<AudioBuffer> {
     const atMs = Math.max(now + latencyMs + aheadMs, earliestMs)
     const source = new AudioBufferSourceNode(context, { buffer: sound })
     const gain = new GainNode(context)
-    const gate = new AudioWorkletNode(context, 'gate', { processorOptions: this.#until() })
+    const state = memory(2)
+    const gate = new AudioWorkletNode(context, 'gate', { processorOptions: { state, until: this.#until() } })
     source.connect(gain).connect(gate).connect(context.destination)
     source.start(context.currentTime + (atMs - now - latencyMs) / 1000)
-    const one = { source, gain, gate }
+    const one = { source, gain, gate, state, stopped: false }
     this.#playing.add(one)
-    source.onended = () => {
-      gate.port.postMessage(null)
-      gate.disconnect()
-      this.#quiet(one)
-    }
+    gate.port.onmessage = ({ data }: MessageEvent<number>) => { Atomics.store(state, 1, data) }
+    source.onended = () => this.#cut(one)
     return { atMs, stop: () => this.#stop(one) }
   }
 
+  /** Fades it out. The gate behind it closes when that has ended. */
   #stop(one: Sounding) {
-    if (!this.#playing.has(one)) return
+    if (one.stopped) return
+    one.stopped = true
     const { source, gain: { gain } } = one
-    this.#quiet(one)
     const now = this.#context.currentTime
     gain.cancelScheduledValues(now)
     gain.setValueAtTime(gain.value, now).linearRampToValueAtTime(0, now + fadeMs / 1000)
     source.stop(now + fadeMs / 1000)
   }
 
-  /**
-   * Ends all sound of a page that is about to close and returns whether it is silent. The page stands still meanwhile,
-   * because nothing of it runs later. A pause of the whole browser does not count, since the device pauses as well.
-   */
-  finish() {
-    // The other way to stop only reaches the audio thread when this script has ended.
-    for (const { gate } of this.#playing) gate.port.postMessage(null)
-    this.hold()
-    let left = this.soundingMs, last = performance.now()
-    if (left > leaseMs) return false
-    while (left > 0) {
-      const now = performance.now()
-      left -= Math.min(now - last, 5)
-      last = now
-    }
-    // The audio clock only shows this once the page goes on.
-    this.#quietAt = 0
-    return true
+  /** Closes its gate at the next block, also while this script goes on. */
+  #cut({ gate, state }: Sounding) {
+    Atomics.store(state, 0, 1)
+    gate.port.postMessage(null)
   }
 
-  /** This one does not play from now on. What the device still holds runs out first. The latency is an estimate, so it counts twice. */
-  #quiet(one: Sounding) {
-    if (!this.#playing.delete(one)) return
-    this.#quietAt = this.#context.currentTime + (fadeMs + this.#latencyMs * 2 + 20) / 1000
+  /**
+   * Ends all sound of a page that is about to close and returns whether it is silent. The page stands still meanwhile,
+   * because nothing of it may run later. Without an answer from the audio thread nobody knows, and it says so.
+   */
+  finish() {
+    this.hold()
+    for (const one of this.#playing) this.#cut(one)
+    for (const until = performance.now() + (shares ? finishMs : 0); this.sounding;) if (performance.now() >= until) return false
+    return true
   }
 }

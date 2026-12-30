@@ -37,7 +37,7 @@ async function desk() {
   const page = await session.desk()
   const sent = []
   page.on('request', request => {
-    if (request.method() === 'POST') sent.push([new URL(request.url()).pathname, request.headers()['x-control-page']])
+    if (request.method() === 'POST' && !request.url().endsWith('/page')) sent.push([new URL(request.url()).pathname, request.headers()['x-control-page']])
   })
   // One route that stays: with the last one gone the browser would let everything pass that is still held.
   const holds = new Map()
@@ -69,7 +69,7 @@ async function desk() {
       })
       if (!routed) {
         routed = true
-        await page.route(url => ['/talk', '/say', '/stop'].includes(url.pathname), route => {
+        await page.route(url => ['/page', '/talk', '/say', '/stop'].includes(url.pathname), route => {
           const { pathname } = new URL(route.request().url())
           const held = holds.get(pathname)
           holds.delete(pathname)
@@ -120,11 +120,50 @@ const checks = {
       await settled('手動：二')
     }
     const pages = [one, other].map(({ sent }) => {
-      const [page] = sent[0][1].split('.')
+      const page = sent[0][1].replace(/\.0$/, '')
       assert.deepEqual(sent, [['/talk', page + '.0'], ['/stop', page + '.1'], ['/say', page + '.1']])
       return page
     })
     assert.notEqual(pages[0], pages[1])
+  },
+  async '番号がまだ届かなくても停止はすぐに効き、停止より前の依頼は送らず、後の依頼は届いてから送る'() {
+    const { page, sent, say, stop, hold, reads, settled } = await desk()
+    const number = await hold('/page', 'answer')
+    await page.reload()
+    await number.reached
+    sent.length = 0
+    await say('番号の前')
+    await reads(wait)
+    const next = epoch() + 1
+    await stop()
+    await reaches(next)
+    await reads(stale)
+    await say('番号の後')
+    await moment()
+    assert.deepEqual(sent, [['/stop', undefined]])
+    await number.release()
+    await settled('手動：番号の後')
+    assert.deepEqual(sent.map(([path]) => path), ['/stop', '/say'])
+    assert.equal(epoch(), next)
+  },
+  async '上限で外れた画面は再読込を案内し、停止は効き、再読込の後は話せる'() {
+    const { page, say, stop, reads, settled } = await desk()
+    await say('外れる前')
+    await settled('手動：外れる前')
+    const { origin, hash } = new URL(live.control)
+    for (let count = 0; count < 1024; count++) {
+      const { status } = await fetch(origin + '/page', { method: 'POST', headers: { Origin: origin, 'X-Control-Key': hash.slice(1) }, body: '{}' })
+      assert.equal(status, 200)
+    }
+    await say('外れた後')
+    await reads('画面を再読み込みしてから')
+    const next = epoch() + 1
+    await stop()
+    await reaches(next)
+    await page.reload()
+    await say('開き直した後')
+    await settled('手動：開き直した後')
+    assert(!captions.includes('外れた後'))
   },
   async '停止より前の送信が後から届いても話さず、後の送信は停止より先に届いても話す'() {
     const { send, say, stop, hold, settled } = await desk()

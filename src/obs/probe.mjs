@@ -37,12 +37,16 @@ export function observe() {
   // The control page also learns which output has the voice.
   window.addEventListener('outputs', ({ detail }) => { probe.voice = detail.voice })
   window.addEventListener('disconnect', () => { probe.lost++ })
+  window.addEventListener('client', ({ detail }) => { probe.client = detail.id })
   window.addEventListener('begin', ({ detail }) => { probe.begins[detail.utteranceId] = wall() })
   const Context = AudioContext
   window.AudioContext = class extends Context {
     constructor() {
       super()
       probe.state = () => this.state
+      const latency = () => Reflect.get(Context.prototype, 'outputLatency', this)
+      // Set blind to be a browser that does not tell how late its device is.
+      Object.defineProperty(this, 'outputLatency', { get: () => probe.blind ? undefined : latency() })
       const connect = AudioNode.prototype.connect
       let node
       AudioNode.prototype.connect = function (...args) {
@@ -51,8 +55,10 @@ export function observe() {
       }
       void this.audioWorklet.addModule('/tap.js').then(() => {
         node = new AudioWorkletNode(this, 'tap')
+        // Holds up everything on the audio thread, as a busy computer does.
+        probe.stall = ms => node.port.postMessage(ms)
         node.port.onmessage = ({ data: [first, last, peak] }) => {
-          const base = wall() + (this.outputLatency - this.currentTime) * 1000
+          const base = wall() + (latency() - this.currentTime) * 1000
           probe.sounds.push([base + first * 1000, base + last * 1000, peak])
         }
         probe.tapped = true
@@ -71,6 +77,10 @@ export function observe() {
 }
 /** Listens to what reaches the destination. Each block keeps its peak and its first and last sound in context time. */
 const tap = `registerProcessor('tap', class extends AudioWorkletProcessor {
+  constructor() {
+    super()
+    this.port.onmessage = ({ data }) => { for (const until = Date.now() + data; Date.now() < until;); }
+  }
   process([[samples = []]]) {
     let first = -1, last = -1, peak = 0
     samples.forEach((x, i) => {

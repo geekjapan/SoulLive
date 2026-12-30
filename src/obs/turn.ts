@@ -25,29 +25,42 @@ export class Turn {
   /** Who may sound, or could not yet be shown to be silent. */
   #holder: string | undefined
   #unkept = false
+  /** The holder said that it is silent, but that could not be written down yet. */
+  #silent = false
   /** The last request of each page. A delayed older one must not end a permission that a newer one was given. */
   #counts = new Map<string, number>()
 
-  /**
-   * keep writes down who may sound, for the next service, and returns whether it could. previous is the holder that the
-   * last service left behind. It may still sound, so it has to say that it is silent as well.
-   */
-  constructor(now: () => number, keep: (id: string | undefined) => boolean = () => true, previous?: string) {
+  /** keep writes down who may sound, for the next service, and returns whether it could. */
+  constructor(now: () => number, keep: (id: string | undefined) => boolean = () => true) {
     this.#now = now
     this.#keep = keep
-    this.#holder = previous
   }
 
   get selected() { return this.#selected }
   get holder() { return this.#holder }
   /** The last change of the holder did not happen, because it could not be written down. */
-  get unkept() { return this.#unkept }
+  get unkept() { return this.#unkept || this.#silent }
 
   /** Changes the holder only once that is written down, so that not even a crash loses who may sound. */
   #hand(id?: string) {
     this.#unkept = id !== this.#holder && !this.#keep(id)
-    if (!this.#unkept) this.#holder = id
+    if (!this.#unkept) {
+      this.#holder = id
+      this.#silent = false
+    }
     return !this.#unkept
+  }
+
+  /**
+   * Call now and then. The page that said it is silent may be gone, so what could not be written down then is tried again
+   * from here. Returns whether the voice has become free.
+   */
+  settle() { return this.#silent && this.#hand() }
+
+  /** The holder that the last service left behind. It may still sound, so it has to say that it is silent as well. */
+  recall(id: string | undefined) {
+    this.#holder = id
+    this.#silent = false
   }
 
   select(id: string | undefined) {
@@ -73,7 +86,7 @@ export class Turn {
       this.#ability = ability
       if (ability === 'ready' && (held || !this.#holder)) return this.#hand(id)
     }
-    if (held && !sounding) this.#hand()
+    if (held) this.#silent = !sounding && !this.#hand()
     return false
   }
 

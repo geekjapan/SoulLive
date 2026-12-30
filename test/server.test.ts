@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { start } from '../src/server.js'
 import { maxBytes, receiveSpeech, syncSpeech, type OutputStatus, type Snapshot, type SpeechPacket } from '../src/contract.js'
-import { fileMemory, type Kept, type Memory, type Run } from '../src/obs/memory.js'
+import { bootName, fileMemory, somebody, type Kept, type Memory, type Run } from '../src/obs/memory.js'
 import { guardMs, leaseMs } from '../src/obs/turn.js'
 import { eye, header, yaw } from './header.js'
 
@@ -521,7 +521,7 @@ test('音声の担当は操作側だけが選び、再接続した画面は同�
   const { live, origin, post, listen } = await open(t)
   const control = await listen(origin + '/events')
   const status = () => control.until<OutputStatus>('outputs')
-  assert.deepEqual((await status()).voice, { output: null, state: 'none', holder: null, unsaved: false, missed: null })
+  assert.deepEqual((await status()).voice, { output: null, state: 'none', holder: null, record: null, missed: null })
   const first = await listen(live.output + 'events')
   const { id } = await first.until<{ id: string }>('client')
   assert.deepEqual((await status()).pages, [{ number: 1, name: 'ブラウザー', connected: true }])
@@ -540,7 +540,7 @@ test('音声の担当は操作側だけが選び、再接続した画面は同�
   const { revision } = live.snapshot()
   assert.equal(await post('/voice', { output: 1 }), 204)
   assert.equal(live.snapshot().revision, revision)
-  assert.deepEqual((await status()).voice, { output: 1, state: 'waiting', holder: null, unsaved: false, missed: null })
+  assert.deepEqual((await status()).voice, { output: 1, state: 'waiting', holder: null, record: null, missed: null })
   await first.until('voice')
 
   // Another page that opens later changes nothing. The selected one is still listed while it is away.
@@ -559,7 +559,7 @@ test('音声の担当は操作側だけが選び、再接続した画面は同�
   assert.equal((await status()).pages.length, 3)
 
   assert.equal(await post('/voice', { output: null }), 204)
-  assert.deepEqual((await status()).voice, { output: null, state: 'none', holder: null, unsaved: false, missed: null })
+  assert.deepEqual((await status()).voice, { output: null, state: 'none', holder: null, record: null, missed: null })
 })
 
 test('応答しない担当は、接続が切れても期限が過ぎても待ち続け、戻って無音と伝えたら次の画面へ渡す', async t => {
@@ -584,7 +584,7 @@ test('応答しない担当は、接続が切れても期限が過ぎても待�
   assert.deepEqual(await first.ask('off'), { granted: true })
   assert.equal(await post('/voice', { output: 2 }), 204)
   assert.deepEqual(await second.ask('off'), { granted: false })
-  assert.deepEqual(await voice(({ holder }) => holder === 1), { output: 2, state: 'waiting', holder: 1, unsaved: false, missed: null })
+  assert.deepEqual(await voice(({ holder }) => holder === 1), { output: 2, state: 'waiting', holder: 1, record: null, missed: null })
   // It is silent for long, but its connection is still there.
   await new Promise(resolve => setTimeout(resolve, leaseMs + guardMs + 50))
   assert.deepEqual(await second.ask('off'), { granted: false })
@@ -728,17 +728,17 @@ test('担当を記録できない間は、担当も許可も変えずに理由�
   const [first, second] = [await rawPage(t, live), await rawPage(t, live)]
   assert.equal(await post('/voice', { output: 1 }), 204)
   assert.deepEqual(await first.ask(), { granted: false })
-  assert.deepEqual(await voice(({ unsaved }) => unsaved), { output: 1, state: 'waiting', holder: null, unsaved: true, missed: null })
+  assert.deepEqual(await voice(({ record }) => record === 'unsaved'), { output: 1, state: 'waiting', holder: null, record: 'unsaved', missed: null })
   works = true
   assert.deepEqual(await first.ask(), { granted: true })
   assert.equal(saved?.holder?.number, 1)
-  await voice(({ state, unsaved }) => state === 'ready' && !unsaved)
+  await voice(({ state, record }) => state === 'ready' && !record)
 
   // The same when the old one says that it is silent.
   assert.equal(await post('/voice', { output: 2 }), 204)
   works = false
   await first.ask()
-  assert.deepEqual(await voice(({ unsaved }) => unsaved), { output: 2, state: 'waiting', holder: 1, unsaved: true, missed: null })
+  assert.deepEqual(await voice(({ record }) => record === 'unsaved'), { output: 2, state: 'waiting', holder: 1, record: 'unsaved', missed: null })
   assert.deepEqual(await second.ask(), { granted: false })
   works = true
   await first.ask()
@@ -790,7 +790,123 @@ test('画面の番号は、サービスを起動し直しても同じ画面だ�
   assert.deepEqual((await control.until<OutputStatus>('outputs')).pages.map(({ number }) => number).sort(), [2, 3, 4, 5, 6])
 })
 
-test('担当の記録は、書けなかったときに前の内容を残し、読めない内容なら確認を求める', async t => {
+test('無音と伝えた後に閉じた担当は、記録できるようになれば、誰も来なくても外れる', async t => {
+  t.mock.method(console, 'error', () => {})
+  let works = true
+  const saved: Kept[] = []
+  const { live, origin, post, listen } = await open(t, {
+    load: () => undefined,
+    save(kept) {
+      if (!works) throw Error('ENOSPC')
+      saved.push(kept)
+    }
+  })
+  const voice = await voiceOf(listen, origin)
+  const [first, second] = [await rawPage(t, live), await rawPage(t, live)]
+  assert.equal(await post('/voice', { output: 1 }), 204)
+  assert.deepEqual(await first.ask(), { granted: true })
+  assert.equal(await post('/voice', { output: 2 }), 204)
+  works = false
+  assert.deepEqual(await first.ask(), { granted: false })
+  first.socket.destroy()
+  await first.closed
+  // Nothing is given away before it is written down.
+  await new Promise(resolve => setTimeout(resolve, 600))
+  assert.deepEqual(await second.ask(), { granted: false })
+  assert.deepEqual(await voice(({ holder, record }) => holder === 1 && !!record), { output: 2, state: 'waiting', holder: 1, record: 'unsaved', missed: null })
+  assert.equal(saved.at(-1)!.holder?.number, 1)
+  works = true
+  // The next output is called. Nobody had to do anything.
+  await voice(({ holder, record }) => holder === null && record === null)
+  assert.equal(saved.at(-1)!.holder, undefined)
+  assert.deepEqual(await second.ask(), { granted: true })
+  assert.equal(saved.at(-1)!.holder?.number, 2)
+})
+
+test('記録が壊れているか読めない時は、音声だけを保留して理由を伝え、読めるようになれば続ける', async t => {
+  t.mock.method(console, 'error', () => {})
+  const folder = await mkdtemp(join(tmpdir(), 'soullive-'))
+  t.after(() => rm(folder, { recursive: true }))
+  const path = join(folder, 'voice')
+  let boot = 'x'
+  const memory = fileMemory(path, () => ({ boot, upS: 1 }))
+  const serve = async () => {
+    const service = await open(t, memory)
+    const page = await rawPage(t, service.live)
+    await service.load(header())
+    const voice = await voiceOf(service.listen, service.origin)
+    const number = Number(page.got().match(/^id: .*\.(\d+)$/m)![1])
+    return { ...service, page, voice, number, async held(record: string) {
+      assert.equal(await service.post('/voice', { output: number }), 204)
+      assert.deepEqual(await page.ask(), { granted: false })
+      assert.deepEqual(await voice(({ output }) => output === number), { output: number, state: 'waiting', holder: null, record, missed: null })
+      // What is seen goes on.
+      assert(service.live.publishSpeech(service.live.sessionId, { kind: 'start', utteranceId: 'a', epoch: 0, atMs: service.live.now(), caption: '字幕' }))
+      assert.equal(service.live.snapshot().actor?.model.format, 'inx')
+      while (!page.got().includes('字幕')) await new Promise(resolve => setTimeout(resolve, 5))
+    } }
+  }
+  for (const text of ['', '{', '{"last":3}x', '{"last":-1}', '{"last":3,"holder":{"id":"a"}}', '{"last":3,"run":5}', 'null', 'x']) {
+    await writeFile(path, text)
+    const broken = await serve()
+    await broken.held('broken')
+    broken.live.close()
+  }
+  // Another start of the service does not change that. A restart of the computer does.
+  const again = await serve()
+  await again.held('broken')
+  again.live.close()
+  boot = 'y'
+  const after = await serve()
+  assert.equal(await after.post('/voice', { output: after.number }), 204)
+  assert.deepEqual(await after.page.ask(), { granted: true })
+  after.live.close()
+
+  // A folder cannot be read as a file. What it hides must not be replaced.
+  await rm(path)
+  await mkdir(path)
+  assert.throws(() => memory.load())
+  const unreadable = await serve()
+  await unreadable.held('unreadable')
+  await rm(path, { recursive: true })
+  await writeFile(path, JSON.stringify({ last: 7, holder: { id: randomUUID(), number: 4 }, run: { boot, upS: 1 } }))
+  // Now it tells whom to wait for.
+  await unreadable.voice(({ holder, record }) => holder === 4 && record === null)
+  assert.deepEqual(await unreadable.page.ask(), { granted: false })
+  unreadable.live.close()
+
+  await rm(path)
+  await mkdir(path)
+  const free = await serve()
+  await free.held('unreadable')
+  await rm(path, { recursive: true })
+  await writeFile(path, JSON.stringify({ last: 7 }))
+  await free.voice(({ record }) => record === null)
+  assert.deepEqual(await free.page.ask(), { granted: true })
+})
+
+test('音声の予約は担当の画面だけに届き、配信用の応答だけが音声スレッドとの共有を許す', async t => {
+  const { live, origin, post } = await open(t)
+  const [first, second] = [await rawPage(t, live), await rawPage(t, live)]
+  const reserve = (id: string) => live.reserve({ sessionId: live.sessionId, epoch: 0, utteranceId: id, audioId: id })
+  reserve('nobody')
+  assert.equal(await post('/voice', { output: 2 }), 204)
+  reserve('second')
+  assert.equal(await post('/voice', { output: 1 }), 204)
+  reserve('first')
+  while (!first.got().includes('"first"')) await new Promise(resolve => setTimeout(resolve, 5))
+  const reserved = ({ got }: typeof first) => [...got().matchAll(/^event: reserve\ndata: .*"audioId":"(\w+)"/gm)].map(([, id]) => id)
+  assert.deepEqual([reserved(first), reserved(second)], [['first'], ['second']])
+
+  for (const [url, isolated] of [[live.output, true], [live.output + 'obs/gate.js', true], [origin + '/', false]] as const) {
+    const { headers } = await fetch(url)
+    assert.deepEqual([headers.get('cross-origin-opener-policy'), headers.get('cross-origin-embedder-policy')],
+      isolated ? ['same-origin', 'require-corp'] : [null, null])
+  }
+})
+
+test('担当の記録は、書けなかったときに前の内容を残し、ない場合と壊れた場合を区別する', async t => {
+  t.mock.method(console, 'error', () => {})
   const folder = await mkdtemp(join(tmpdir(), 'soullive-'))
   t.after(() => rm(folder, { recursive: true }))
   const path = join(folder, 'voice'), memory = fileMemory(path)
@@ -809,6 +925,10 @@ test('担当の記録は、書けなかったときに前の内容を残し、�
   const id = randomUUID()
   await writeFile(path, id)
   assert.deepEqual(memory.load(), { last: 1, holder: { id, number: 1 } })
+  for (const text of ['', id.slice(1), '[]', '{"last":"3"}']) {
+    await writeFile(path, text)
+    assert.deepEqual(memory.load(), { last: 0, holder: somebody })
+  }
 })
 
 test('PC を起動し直した後だけ、前の担当を忘れる', async t => {
@@ -827,4 +947,29 @@ test('PC を起動し直した後だけ、前の担当を忘れる', async t => 
   // Where the system names no run, only a shorter one is proof.
   assert.deepEqual(after({ upS: 100 }, { upS: 200 }), kept)
   assert.deepEqual(after({ upS: 100 }, { upS: 50 }), { last: 3 })
+})
+
+test('OS が付ける起動の名前を、決めた場所の決めた命令だけで調べ、分からなければ稼働時間に任せる', () => {
+  // Only the answers are made up. None of these systems is here.
+  const asked: string[][] = []
+  const name = (platform: NodeJS.Platform, answer: string | Error) => bootName(platform, path => {
+    asked.push([path])
+    if (answer instanceof Error) throw answer
+    return answer
+  }, (file, args) => {
+    asked.push([file, ...args])
+    if (answer instanceof Error) throw answer
+    return answer
+  })
+  const id = randomUUID()
+  assert.equal(name('linux', id + '\n'), id)
+  assert.equal(name('darwin', id.toUpperCase() + '\n'), id.toUpperCase())
+  assert.equal(name('win32', '134115264000000000\r\n'), '134115264000000000')
+  assert.deepEqual(asked.map(([file]) => file), ['/proc/sys/kernel/random/boot_id', '/usr/sbin/sysctl', 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'])
+  assert.deepEqual(asked[1]!.slice(1), ['-n', 'kern.bootsessionuuid'])
+  for (const platform of ['linux', 'darwin', 'win32'] as const) {
+    for (const answer of ['', 'x', '0', id + id, Error()]) assert.equal(name(platform, answer), undefined)
+  }
+  assert.equal(name('freebsd', id), undefined)
+  if (process.platform === 'linux') assert.equal(bootName(), bootName())
 })
