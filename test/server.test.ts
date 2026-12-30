@@ -1051,32 +1051,20 @@ test('発話準備の応答は時刻範囲・別画面・重複・取消・担�
   assert.equal((await began(second.id, 'u7', `at=${Math.round(live.now()) + 100}`)).status, 409)
 })
 
-test('閉じる画面の sound=closing は切断と排出待ちの後に担当を外し、記録失敗時は書けるまで待つ', async t => {
-  t.mock.method(console, 'error', () => {})
-  let works = true
-  const { live, origin, post, listen } = await open(t, {
-    load: () => undefined,
-    save() { if (!works) throw Error('ENOSPC') }
-  })
+test('sound=closing や切断・時間経過だけでは担当を外さず保留を維持する', async t => {
+  const { live, origin, post, listen } = await open(t)
   const voice = await voiceOf(listen, origin)
   const [first, second] = [await rawPage(t, live), await rawPage(t, live)]
   assert.equal(await post('/voice', { output: 1 }), 204)
   assert.deepEqual(await first.ask(), { granted: true })
   assert.equal(await post('/voice', { output: 2 }), 204)
-  // Missing wait parameter on closing is 400.
-  assert.equal((await fetch(`${live.output}voice?client=${first.id}&session=${live.sessionId}&count=2&sound=closing&state=hidden`)).status, 400)
-  // Valid closing while still connected does not release holder.
-  const closing = await fetch(`${live.output}voice?client=${first.id}&session=${live.sessionId}&count=2&sound=closing&state=hidden&wait=80`)
-  assert.deepEqual([closing.status, await closing.json()], [200, { granted: false }])
-  await new Promise(resolve => setTimeout(resolve, 120))
-  assert.deepEqual(await second.ask(), { granted: false })
-  // Disk fails when first disconnects -> stays held with record unsaved until disk recovers.
-  works = false
+  for (const wait of ['80', '3500', '10000']) {
+    const res = await fetch(`${live.output}voice?client=${first.id}&session=${live.sessionId}&count=2&sound=closing&state=hidden&wait=${wait}`)
+    assert.equal(res.status, 404)
+  }
   first.socket.destroy()
   await first.closed
-  await voice(({ holder, record }) => holder === 1 && record === 'unsaved')
+  await new Promise(resolve => setTimeout(resolve, 200))
+  await voice(({ holder, state }) => holder === 1 && state === 'waiting')
   assert.deepEqual(await second.ask(), { granted: false })
-  works = true
-  await voice(({ holder, record }) => holder === null && record === null)
-  assert.deepEqual(await second.ask(), { granted: true })
 })

@@ -621,40 +621,123 @@ test('PageVoice は遅延値が欠落または不正でも有限の開始時刻�
   }
 })
 
-test('閉じる画面のゲート閉鎖通知は、切断と排出待ちの両方がそろった時だけ担当を外し、途中の再開や古い番号では外さない', () => {
-  const { turn, ask, pass } = turnAt()
-  turn.select('a')
-  assert(ask('a'))
-  turn.select('b')
-  // Older count is ignored.
-  turn.closing('a', 1, 100)
-  assert.equal(turn.closingInMs, undefined)
-  // Valid closing from holder waits for BOTH disconnect and drain time.
-  turn.closing('a', 2, 100)
-  assert.equal(turn.closingInMs, 100)
-  pass(200)
-  assert.equal(turn.settle(id => id === 'a'), false)
-  assert.equal(turn.holder, 'a')
-  // Once disconnected and drained, settle releases holder.
-  assert.equal(turn.settle(() => false), true)
-  assert.equal(turn.holder, undefined)
-  assert(ask('b'))
+test('PageVoice は高遅延の排出待ちを切り詰めず、非分離または時間内未確認の finish では無音と偽らない', async t => {
+  const saved = {
+    AudioContext: globalThis.AudioContext,
+    AudioWorkletNode: globalThis.AudioWorkletNode,
+    AudioBufferSourceNode: globalThis.AudioBufferSourceNode,
+    OscillatorNode: globalThis.OscillatorNode,
+    GainNode: globalThis.GainNode
+  }
+  t.after(() => Object.assign(globalThis, saved))
+  const gates: { state: Int32Array, port: { postMessage: (v: unknown) => void, onmessage?: (e: { data: number }) => void } }[] = []
+  let currentTime = 1
+  class FakeNode { connect(next: unknown) { return next } disconnect() {} }
+  class FakeSource extends FakeNode { start() {} stop() {} }
+  class FakeGain extends FakeNode {
+    gain = { value: 1, cancelScheduledValues() {}, setValueAtTime() { return this }, linearRampToValueAtTime() { return this } }
+  }
+  class FakeWorklet extends FakeNode {
+    port = { postMessage() {}, onmessage: undefined as ((e: { data: number }) => void) | undefined }
+    constructor(_ctx: unknown, name: string, opts?: { processorOptions?: { state?: Int32Array } }) {
+      super()
+      if (name === 'gate') gates.push({ state: opts!.processorOptions!.state!, port: this.port })
+    }
+  }
+  class FakeAudioContext {
+    state = 'running'
+    sampleRate = 48000
+    destination = {}
+    outputLatency = 1.5
+    baseLatency = 0.02
+    audioWorklet = { addModule: async () => {} }
+    get currentTime() { return currentTime }
+    resume = async () => {}
+    decodeAudioData = async (d: ArrayBuffer) => d as unknown as AudioBuffer
+  }
+  Object.assign(globalThis, {
+    AudioContext: FakeAudioContext, AudioWorkletNode: FakeWorklet,
+    AudioBufferSourceNode: FakeSource, OscillatorNode: FakeSource, GainNode: FakeGain
+  })
 
-  // A closing from a non-holder does not release the holder.
-  turn.closing('a', 3, 50)
-  pass(100)
-  assert.equal(turn.settle(() => false), false)
-  assert.equal(turn.holder, 'b')
+  const pv = new PageVoice()
+  await new Promise(setImmediate)
+  pv.hold(performance.now() + leaseMs)
+  pv.play({} as AudioBuffer, 0)
+  // Without crossOriginIsolated (Node default), finish() cannot prove silence and returns false.
+  assert.equal(pv.finish(), false)
+  // Full drain for outputLatency=1.5s is 3020 ms, never truncated to 2000 ms.
+  for (const g of gates) g.port.onmessage?.({ data: currentTime * 48000 / 128 })
+  currentTime += 2.5
+  assert.equal(pv.sounding, true)
+  currentTime += 0.6
+  assert.equal(pv.sounding, false)
+})
 
-  // Closing does not release before waitMs elapses, even when already disconnected.
-  turn.select('a')
-  turn.closing('b', 10, 120)
-  pass(60)
-  assert.equal(turn.settle(() => false), false)
-  assert.equal(turn.holder, 'b')
-  // A newer sound=on cancels closing.
-  assert.equal(turn.ask('b', 11, true, 'ready'), false)
-  pass(200)
-  assert.equal(turn.settle(() => false), false)
-  assert.equal(turn.holder, 'b')
+test('openOutput は pagehide で無音未確認なら通知せず、pageshow の履歴復帰で問い合わせを再開する', async t => {
+  const { openOutput } = await import('../src/obs/page.js')
+  const saved = {
+    document: globalThis.document,
+    window: globalThis.window,
+    AudioContext: globalThis.AudioContext,
+    AudioWorkletNode: globalThis.AudioWorkletNode,
+    AudioBufferSourceNode: globalThis.AudioBufferSourceNode,
+    OscillatorNode: globalThis.OscillatorNode,
+    GainNode: globalThis.GainNode
+  }
+  t.after(() => Object.assign(globalThis, saved))
+  const win = new EventTarget()
+  const doc = Object.assign(new EventTarget(), {
+    hidden: false,
+    createElement: () => ({ className: '', hidden: true, textContent: '' })
+  })
+  class FakeNode { connect(next: unknown) { return next } disconnect() {} }
+  class FakeSource extends FakeNode { start() {} stop() {} }
+  class FakeGain extends FakeNode {
+    gain = { value: 1, cancelScheduledValues() {}, setValueAtTime() { return this }, linearRampToValueAtTime() { return this } }
+  }
+  class FakeWorklet extends FakeNode { port = { postMessage() {}, onmessage: undefined } }
+  class FakeAudioContext {
+    state = 'running'
+    sampleRate = 48000
+    destination = {}
+    outputLatency = 0.05
+    baseLatency = 0.01
+    currentTime = 1
+    audioWorklet = { addModule: async () => {} }
+    resume = async () => {}
+    decodeAudioData = async (d: ArrayBuffer) => d as unknown as AudioBuffer
+  }
+  Object.assign(globalThis, {
+    document: doc, window: win, AudioContext: FakeAudioContext, AudioWorkletNode: FakeWorklet,
+    AudioBufferSourceNode: FakeSource, OscillatorNode: FakeSource, GainNode: FakeGain
+  })
+
+  const asked: { count: number, sound: string, ability: string }[] = []
+  const parent = { append() {} } as unknown as HTMLElement
+  const { receiver } = openOutput({
+    parent,
+    load: async () => new ArrayBuffer(0),
+    ask: async state => { asked.push(state); return true },
+    began: async () => true
+  })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  // Start a tone via receiver so PageVoice is sounding (non-isolated finish() returns false).
+  receiver.sync({ sessionId: 's1', sentAtMs: 0, speech: { epoch: 0, seq: 0 } })
+  const beforeHide = asked.length
+  assert(beforeHide >= 1)
+  // Trigger pagehide (persisted=true, as in bfcache): must not send sound=closing or renew while leaving.
+  const hide = Object.assign(new Event('pagehide'), { persisted: true })
+  win.dispatchEvent(hide)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const duringHide = asked.slice(beforeHide)
+  assert(!duringHide.some(a => a.sound === 'closing'))
+  // Trigger pageshow (persisted=true): must resume askVoice().
+  const beforeShow = asked.length
+  const show = Object.assign(new Event('pageshow'), { persisted: true })
+  win.dispatchEvent(show)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert(asked.length > beforeShow)
+  // Clean up polling timer.
+  win.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: false }))
 })

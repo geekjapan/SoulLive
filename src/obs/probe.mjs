@@ -45,8 +45,8 @@ export function observe() {
       super()
       probe.state = () => this.state
       const latency = () => Reflect.get(Context.prototype, 'outputLatency', this)
-      // Set blind to be a browser that does not tell how late its device is.
-      Object.defineProperty(this, 'outputLatency', { get: () => probe.blind ? undefined : latency() })
+      // Set blind to be a browser that does not tell how late its device is, or latency to simulate a high-latency device.
+      Object.defineProperty(this, 'outputLatency', { get: () => probe.blind ? undefined : probe.latency ?? latency() })
       const connect = AudioNode.prototype.connect
       let node
       AudioNode.prototype.connect = function (...args) {

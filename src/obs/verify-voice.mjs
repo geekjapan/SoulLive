@@ -35,7 +35,7 @@ const link = { cut: false, open: new Set(), streams: new Set(), said: [], slow: 
 const proxy = createServer((req, res) => {
   link.open.add(res)
   res.on('close', () => link.open.delete(res))
-  const asked = req.url.match(/^\/voice\?client=([^&]*).*&sound=(on|off)&state=(\w+)/)
+  const asked = req.url.match(/^\/voice\?client=([^&]*).*&sound=(on|off|closing)&state=(\w+)/)
   if (asked) link.said.push({ at: wall(), client: asked[1], sound: asked[2], state: asked[3] })
   if (link.cut) return
   const { host } = new URL(live.output)
@@ -429,6 +429,7 @@ try {
       await reaches('ready')
       await speak(`${way}${kind}の次`, 1)
       one.toldAt = link.said.slice(from).find(said => said.client === client && said.sound === 'off')?.at
+      assert(one.toldAt !== undefined, `${way}${kind}: 無音通知がない`)
       await back()
       if (way === '再読込') number = await numberOf(a1)
       note(way + kind, { toldAfterMs: one.toldAt - one.cutAt })
@@ -467,6 +468,60 @@ try {
     await rm(folder + '/voice-holder.new', { recursive: true })
     note('記録の復旧', { waitedMs: -wall() + await reaches('ready') })
     await speak('記録の復旧の次', 1)
+
+    // Normal tab close while speaking: audio thread proves full drain and sends sound=off before the next output speaks.
+    const closingOk = await A.open(viaProxy)
+    await ready(closingOk)
+    await closingOk.mouse.click(5, 5)
+    const okNum = await numberOf(closingOk)
+    await select(okNum)
+    await reaches('ready')
+    await sounds(closingOk, '通常終了', 0)
+    await sleep(300)
+    const okFrom = link.said.length, okClient = await closingOk.evaluate(() => probe.client)
+    one.cutAt = wall()
+    one.withinMs = stopMs
+    await closingOk.close()
+    await select(3)
+    await reaches('ready')
+    await speak('通常終了の次', 1)
+    one.toldAt = link.said.slice(okFrom).find(said => said.client === okClient && said.sound === 'off')?.at
+    assert(one.toldAt !== undefined, '通常終了の無音通知がない')
+    note('通常終了', { toldAfterMs: one.toldAt - one.cutAt })
+
+    // High-latency tab close while speaking: drain exceeds finishMs so silence cannot be proven.
+    // Neither sound=closing nor disconnect + time may hand off the voice; same-output and switched views both stay held until restart.
+    const closingSlow = await A.open(viaProxy)
+    await ready(closingSlow)
+    await closingSlow.mouse.click(5, 5)
+    const slowNum = await numberOf(closingSlow)
+    await select(slowNum)
+    await reaches('ready')
+    await sounds(closingSlow, '高遅延終了', 0)
+    await sleep(300)
+    const slowFrom = link.said.length, slowClient = await closingSlow.evaluate(() => probe.client)
+    const closingRefused = await fetch(`${live.output}voice?client=${slowClient}&session=${live.sessionId}&count=999999&sound=closing&state=hidden&wait=100`)
+    assert.equal(closingRefused.status, 404)
+    await closingSlow.evaluate(() => { probe.latency = 1.5 })
+    one.cutAt = wall()
+    one.withinMs = stopMs
+    await closingSlow.close()
+    assert.equal(link.said.slice(slowFrom).some(said => said.client === slowClient && said.sound === 'off'), false)
+    assert.equal(link.said.some(said => said.sound === 'closing'), false)
+    await sleep(one.cutAt + leaseMs + guardMs + 200 - wall())
+    await reaches('waiting')
+    await held(slowNum)
+    await select(3)
+    await reaches('waiting')
+    await held(slowNum)
+    await speak('高遅延の終了後', null)
+    const bNum = await numberOf(b)
+    await pretendRestart()
+    await until(desk, () => document.querySelectorAll('#voice-output option').length >= 3, null, 20000)
+    await select(bNum)
+    await reaches('ready')
+    await speak('高遅延復帰の次', 1)
+    note('高遅延終了と保留復帰', { slowNum, closingStatus: closingRefused.status })
   } else if (part === 'return') {
     // The page that sounds stands still and stays selected, with its connection open. What goes on without it meanwhile
     // stays unheard when it returns in the middle, and the next utterance is heard again.
@@ -668,7 +723,7 @@ try {
     if (expected !== null) assert(Math.abs(startMs) < lateMs, `${name}: ${startMs}`)
     if (expected !== null && soundAfterCutMs === undefined) assert(Math.abs(lengthMs - plannedMs) < 15, `${name}: ${lengthMs}`)
     if (soundAfterCutMs !== undefined) {
-      if (part === 'leave') assert(toldAfterSilenceMs > 0, `${name}: 無音より前に通知 ${toldAfterSilenceMs}`)
+      if (part === 'leave' && toldAfterSilenceMs !== undefined) assert(toldAfterSilenceMs > 0, `${name}: 無音より前に通知 ${toldAfterSilenceMs}`)
       assert(soundAfterCutMs > -earlyMs && sentAfterCutMs < withinMs && withinMs < leftMs, `${name}: ${soundAfterCutMs} ${sentAfterCutMs}`)
     }
   }

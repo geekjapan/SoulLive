@@ -60,10 +60,6 @@ export class PageVoice implements Voice<AudioBuffer> {
   get #drainMs() {
     return positive(this.#context.outputLatency) ? this.#latencyMs * 2 + 20 : unknownMs
   }
-  get #gatesClosed() {
-    for (const one of this.#playing) if (!Atomics.load(one.state, 1)) return false
-    return true
-  }
   /** False only when nothing is heard any more and nothing will be without a new lease. */
   get sounding() {
     // Counted in what the device took since, because then all that came before has left it. The latency is an estimate, so
@@ -173,20 +169,11 @@ export class PageVoice implements Voice<AudioBuffer> {
   /**
    * Ends all sound of a page that is about to close and returns whether it is silent. The page stands still meanwhile,
    * because nothing of it may run later. Without an answer from the audio thread nobody knows, and it says so.
-   * When onClosed is given, it is called once as soon as the audio thread itself has closed every gate, with the drain
-   * time still needed for audio already in the device.
    */
-  finish(onClosed?: (waitMs: number) => void) {
+  finish() {
     this.hold()
     for (const one of this.#playing) this.#cut(one)
-    let told = false
-    for (const until = performance.now() + (shares ? finishMs : 0); this.sounding;) {
-      if (!told && onClosed && shares && this.#gatesClosed) {
-        told = true
-        onClosed(Math.ceil(this.#drainMs))
-      }
-      if (performance.now() >= until) return false
-    }
+    for (const until = performance.now() + (shares ? finishMs : 0); this.sounding;) if (performance.now() >= until) return false
     return true
   }
 }
