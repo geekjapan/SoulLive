@@ -43,6 +43,8 @@ const beganUrl = /^\/began\?client=([0-9a-f-]{36})&session=([0-9a-f-]{36})&utter
 /** An output has this long to get an utterance ready. The answer may take answerMs more. */
 const beginMs = settleMs + 3000
 const answerMs = 500
+/** How far beyond untilMs an output's first sample may still be scheduled (aheadMs + device latency + clock skew). */
+const maxLeadMs = 2000
 /** A record that cannot be read is tried again this often. A failing disk may take its time over it. */
 const rereadMs = 2000
 /** What the operator reads in a list of outputs. */
@@ -202,7 +204,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
   watch.unref()
 
   /** The utterance that an output was asked to begin. */
-  let asked: { id: string, utteranceId: string, settle: (answer: { atMs?: number, missed?: Missed }) => void } | undefined
+  let asked: { id: string, utteranceId: string, minAtMs: number, maxAtMs: number, settle: (answer: { atMs?: number, missed?: Missed }) => void } | undefined
   let missed: Missed | null = null
   /**
    * Resolves with the time at which the utterance is heard, or with nothing when no output is ready or its audio does not
@@ -214,10 +216,13 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
       const { selected } = turn
       const client = turn.state === 'ready' && [...clients].find(([, { id }]) => id === selected)?.[0]
       if (!client || next.epoch !== speech.epoch) return resolve(undefined)
-      const untilMs = Math.max(now(), notBeforeMs) + beginMs
+      const baseMs = Math.max(now(), notBeforeMs)
+      const untilMs = baseMs + beginMs
+      const minAtMs = Math.max(0, baseMs - answerMs)
+      const maxAtMs = untilMs + maxLeadMs
       const timer = setTimeout(() => mine.settle({ missed: 'late' }), untilMs + answerMs - now())
       const mine = asked = {
-        id: selected!, utteranceId: next.utteranceId,
+        id: selected!, utteranceId: next.utteranceId, minAtMs, maxAtMs,
         settle({ atMs, missed: reason }: { atMs?: number, missed?: Missed }) {
           clearTimeout(timer)
           if (asked === mine) asked = undefined
@@ -235,9 +240,11 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
   function selectVoice(number: unknown) {
     const page = outputStatus().pages.find(known => known.number === number)
     if (number !== null && !page) throw new Refusal(409)
-    turn.select([...pages].find(([, about]) => about.number === page?.number)?.[0])
-    asked?.settle({})
-    missed = null
+    const next = [...pages].find(([, about]) => about.number === page?.number)?.[0]
+    if (next === turn.selected) return
+    turn.select(next)
+    if (asked) asked.settle({ missed: 'switched' })
+    else missed = null
     askAll()
     reportOutputs()
   }
@@ -472,7 +479,13 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
           const [, id, session, utteranceId, atMs, missed] = began
           // Refused, the output stops what it has begun, because the others went on without it.
           if (session !== state.sessionId || id !== asked?.id || utteranceId !== asked?.utteranceId) return fail(409)
-          asked!.settle(missed ? { missed: missed as Missed } : { atMs: Number(atMs) })
+          if (missed) {
+            asked!.settle({ missed: missed as Missed })
+          } else {
+            const at = Number(atMs)
+            if (!Number.isFinite(at) || at < asked!.minAtMs || at > asked!.maxAtMs) return fail(400)
+            asked!.settle({ atMs: at })
+          }
           res.writeHead(204).end()
           return
         }
@@ -510,6 +523,8 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
           for (const [other, client] of clients) if (client.id === id) {
             clients.delete(other)
             other.destroy()
+            // The replaced subscription no longer triggers its close path, so any pending begin is released now.
+            if (asked?.id === id) asked.settle({ missed: 'late' })
           }
           res.writeHead(200, { 'Content-Type': 'text/event-stream' })
           clients.set(res, { control, id })

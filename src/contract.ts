@@ -127,8 +127,8 @@ export interface Begin extends Reserved {
   notBeforeMs: number
   untilMs: number
 }
-/** Why an utterance was not heard, although an output has the voice. failed: its audio could not be read. late: no answer in time. */
-export type Missed = 'failed' | 'late'
+/** Why an utterance was not heard, although an output has the voice. failed: its audio could not be read. late: no answer in time. switched: another output was chosen meanwhile. */
+export type Missed = 'failed' | 'late' | 'switched'
 
 /**
  * none: nobody is selected. waiting: it was not shown yet that the last output is silent. ready: it sounds from the next utterance on.

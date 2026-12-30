@@ -20,6 +20,7 @@ const unknownMs = 500
 /** Only an isolated page may share memory with its audio thread. Without it the page has to pause to hear from there. */
 const shares = globalThis.crossOriginIsolated === true
 const memory = (length: number) => new Int32Array(shares ? new SharedArrayBuffer(length * 4) : new ArrayBuffer(length * 4))
+const positive = (value: number | undefined) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
 
 /** state is shared with gate.js. */
 interface Sounding { source: AudioScheduledSourceNode, gain: GainNode, gate: AudioWorkletNode, state: Int32Array, stopped: boolean }
@@ -60,7 +61,7 @@ export class PageVoice implements Voice<AudioBuffer> {
   get sounding() {
     // Counted in what the device took since, because then all that came before has left it. The latency is an estimate, so
     // it counts twice.
-    const lateMs = this.#context.outputLatency > 0 ? this.#latencyMs * 2 + 20 : unknownMs
+    const lateMs = positive(this.#context.outputLatency) ? this.#latencyMs * 2 + 20 : unknownMs
     const blocks = Math.ceil(lateMs / 1000 * this.#context.sampleRate / block)
     const now = shares ? Atomics.load(this.#clock, 0) : this.#context.currentTime * this.#context.sampleRate / block
     for (const one of this.#playing) {
@@ -77,7 +78,7 @@ export class PageVoice implements Voice<AudioBuffer> {
 
   /** Some browsers do not tell how late the device is. */
   get #latencyMs() {
-    return (this.#context.outputLatency || this.#context.baseLatency || 0) * 1000
+    return (positive(this.#context.outputLatency) || positive(this.#context.baseLatency)) * 1000
   }
 
   /** Replaces the permission. One that has run out does not go on: what it played stays cut. */

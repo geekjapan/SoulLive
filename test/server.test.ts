@@ -973,3 +973,80 @@ test('OS が付ける起動の名前を、決めた場所の決めた命令だ�
   assert.equal(name('freebsd', id), undefined)
   if (process.platform === 'linux') assert.equal(bootName(), bootName())
 })
+
+test('発話準備の応答は時刻範囲・別画面・重複・取消・担当交代・同画面再接続を正しく扱う', async t => {
+  const { live, origin, post, listen } = await open(t)
+  const voice = await voiceOf(listen, origin)
+  const [first, second] = [await rawPage(t, live), await rawPage(t, live)]
+  assert.equal(await post('/voice', { output: 1 }), 204)
+  assert.deepEqual(await first.ask(), { granted: true })
+  await voice(({ output, state }) => output === 1 && state === 'ready')
+
+  const reserve = (id: string, epoch = 0) => ({ sessionId: live.sessionId, epoch, utteranceId: id, audioId: id })
+  const began = (clientId: string, utteranceId: string, tail: string, headers?: Record<string, string>, session = live.sessionId) =>
+    fetch(`${live.output}began?client=${clientId}&session=${session}&utterance=${utteranceId}&${tail}`, headers ? { headers } : undefined)
+
+  // 1. Out-of-range atMs (too large & too small), wrong client, wrong session, cross-site, then valid atMs & duplicate.
+  const futureNotBefore = live.now() + 2000
+  const p1 = live.begin(reserve('u1'), futureNotBefore)
+  assert.equal((await began(second.id, 'u1', `at=${futureNotBefore + 100}`)).status, 409)
+  assert.equal((await began(first.id, 'u1', `at=${futureNotBefore + 100}`, undefined, randomUUID())).status, 409)
+  assert.equal((await began(first.id, 'u1', `at=${futureNotBefore + 100}`, { 'Sec-Fetch-Site': 'cross-site' })).status, 403)
+  assert.equal((await began(first.id, 'u1', `at=${futureNotBefore + 100000}`)).status, 400)
+  assert.equal((await began(first.id, 'u1', 'at=0')).status, 400)
+  // Re-selecting the same output does not abort the pending begin.
+  assert.equal(await post('/voice', { output: 1 }), 204)
+  const goodAt = Math.round(futureNotBefore + 200)
+  assert.equal((await began(first.id, 'u1', `at=${goodAt}`)).status, 204)
+  assert.equal(await p1, goodAt)
+  // Duplicate answer after settlement is refused.
+  assert.equal((await began(first.id, 'u1', `at=${goodAt}`)).status, 409)
+
+  // 2. Switching output while begin is pending settles immediately and reports switched reason, cleared on next success.
+  const p2 = live.begin(reserve('u2'))
+  const switchedAt = live.now()
+  assert.equal(await post('/voice', { output: 2 }), 204)
+  assert.equal(await p2, undefined)
+  assert(live.now() - switchedAt < 500)
+  assert.equal((await voice(({ output, missed }) => output === 2 && missed === 'switched')).missed, 'switched')
+  assert.equal((await began(first.id, 'u2', `at=${Math.round(live.now()) + 100}`)).status, 409)
+  // Complete handover to output 2 and confirm next successful /began clears missed.
+  assert.deepEqual(await first.ask('off'), { granted: false })
+  assert.deepEqual(await second.ask('off'), { granted: true })
+  await voice(({ output, state }) => output === 2 && state === 'ready')
+  const p3 = live.begin(reserve('u3'))
+  const at3 = Math.round(live.now()) + 100
+  assert.equal((await began(second.id, 'u3', `at=${at3}`)).status, 204)
+  assert.equal(await p3, at3)
+  assert.equal((await voice(({ output, missed }) => output === 2 && missed === null)).missed, null)
+
+  // 3. Cancellation while begin is pending resolves immediately and refuses late /began.
+  const p4 = live.begin(reserve('u4'))
+  const cancelAt = live.now()
+  assert(live.publishSpeech(live.sessionId, { kind: 'cancelAll', epoch: 1, atMs: live.now() }))
+  assert.equal(await p4, undefined)
+  assert(live.now() - cancelAt < 500)
+  assert.equal((await began(second.id, 'u4', `at=${Math.round(live.now()) + 100}`)).status, 409)
+
+  // 4. Same-output reconnect releases the stale pending begin immediately instead of waiting for timeout.
+  const p5 = live.begin(reserve('u5', 1))
+  const reconAt = live.now()
+  const reconnected = await listen(live.output + 'events', `${second.id}.2`)
+  assert.equal((await reconnected.until<{ id: string }>('client')).id, second.id)
+  assert.equal(await p5, undefined)
+  assert(live.now() - reconAt < 500)
+  assert.equal((await voice(({ missed }) => missed === 'late')).missed, 'late')
+  assert.equal((await began(second.id, 'u5', `at=${Math.round(live.now()) + 100}`)).status, 409)
+  // Keep lease alive so timeout test below runs with ready state.
+  assert.deepEqual(await second.ask('off'), { granted: true })
+
+  // 5. Explicit missed=failed, and expiry (timeout) refuses late /began with 409.
+  const p6 = live.begin(reserve('u6', 1))
+  assert.equal((await began(second.id, 'u6', 'missed=failed')).status, 204)
+  assert.equal(await p6, undefined)
+  assert.equal((await voice(({ missed }) => missed === 'failed')).missed, 'failed')
+  const p7 = live.begin(reserve('u7', 1))
+  assert.equal(await p7, undefined)
+  assert.equal((await voice(({ missed }) => missed === 'late')).missed, 'late')
+  assert.equal((await began(second.id, 'u7', `at=${Math.round(live.now()) + 100}`)).status, 409)
+})

@@ -1,4 +1,4 @@
-import { maxBytes, type ManualCommand, type OutputStatus, type Snapshot, type SpeechPacket, type VoiceState } from './contract.js'
+import { maxBytes, type ManualCommand, type Missed, type OutputStatus, type Snapshot, type SpeechPacket, type VoiceState } from './contract.js'
 import { inspectModel } from './model/inspect.js'
 import { openPlayer } from './model/player.js'
 import type { SocketEvents } from './events.js'
@@ -161,7 +161,11 @@ const voiceStates: Record<VoiceState, string> = {
   hidden: '配信画面が表示されていないため、音声を出しません。',
   lost: '出力先と通信できません。その画面を確認するか、別の出力先を選んでください。'
 }
-const missed = { failed: '音声を読み取れません。', late: '出力先の準備が間に合いませんでした。' }
+const missed: Record<Missed, string> = {
+  failed: '音声を読み取れません。',
+  late: '出力先の準備が間に合いませんでした。',
+  switched: '準備中に音声の出力先が変わりました。'
+}
 const voiceRefused = '音声の出力先の状態が変わったため、操作を取り消しました。今の一覧と案内を見て、もう一度選んでください。'
 document.querySelector<HTMLButtonElement>('#show-number')!.onclick = async () => {
   try {

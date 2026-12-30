@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import type { Reserved } from '../src/contract.js'
 import { Receiver, type Began, type Packet } from '../src/obs/receiver.js'
-import { guardMs, leaseMs, Turn } from '../src/obs/turn.js'
+import { guardMs, leaseMs, settleMs, Turn } from '../src/obs/turn.js'
+import { aheadMs, PageVoice } from '../src/obs/voice.js'
 
 type Event<T = Packet> = T extends unknown ? Omit<T, 'sessionId' | 'seq'> : never
 
@@ -524,4 +525,98 @@ test('鳴らせない理由と、応答がない出力を操作側へ伝える',
   assert.equal(turn.state, 'ready')
   pass(leaseMs + guardMs + 1)
   assert.equal(turn.state, 'lost')
+})
+
+test('PageVoice は遅延値が欠落または不正でも有限の開始時刻と安全な無音判定を使う', async t => {
+  const saved = {
+    AudioContext: globalThis.AudioContext,
+    AudioWorkletNode: globalThis.AudioWorkletNode,
+    AudioBufferSourceNode: globalThis.AudioBufferSourceNode,
+    OscillatorNode: globalThis.OscillatorNode,
+    GainNode: globalThis.GainNode
+  }
+  t.after(() => Object.assign(globalThis, saved))
+
+  let currentTime = 1
+  let outputLatency: unknown = undefined
+  let baseLatency: unknown = undefined
+  const gates: { state: Int32Array, port: { postMessage(v: unknown): void, onmessage?: (e: { data: number }) => void }, disconnected: boolean }[] = []
+  const sources: { startedAt?: number, stoppedAt?: number, onended?: () => void }[] = []
+
+  class FakeNode { connect(next: unknown) { return next } disconnect() {} }
+  class FakeSource extends FakeNode {
+    onended?: () => void
+    startedAt?: number
+    stoppedAt?: number
+    constructor() { super(); sources.push(this) }
+    start(at = 0) { this.startedAt = at }
+    stop(at = 0) { this.stoppedAt = at }
+  }
+  class FakeGain extends FakeNode {
+    gain = { value: 1, cancelScheduledValues() {}, setValueAtTime() { return this }, linearRampToValueAtTime() { return this } }
+  }
+  class FakeWorklet extends FakeNode {
+    port = { postMessage() {}, onmessage: undefined as ((e: { data: number }) => void) | undefined }
+    disconnected = false
+    constructor(_ctx: unknown, name: string, opts?: { processorOptions?: { state?: Int32Array } }) {
+      super()
+      if (name === 'gate') gates.push({ state: opts!.processorOptions!.state!, port: this.port, disconnected: false })
+    }
+    override disconnect() {
+      const found = gates.find(g => g.port === this.port)
+      if (found) found.disconnected = true
+    }
+  }
+  class FakeAudioContext {
+    state = 'running'
+    sampleRate = 48000
+    destination = {}
+    onstatechange?: () => void
+    audioWorklet = { addModule: async () => {} }
+    get currentTime() { return currentTime }
+    get outputLatency() { return outputLatency as number }
+    get baseLatency() { return baseLatency as number }
+    resume = async () => {}
+    decodeAudioData = async (d: ArrayBuffer) => d as unknown as AudioBuffer
+  }
+  Object.assign(globalThis, {
+    AudioContext: FakeAudioContext,
+    AudioWorkletNode: FakeWorklet,
+    AudioBufferSourceNode: FakeSource,
+    OscillatorNode: FakeSource,
+    GainNode: FakeGain
+  })
+
+  for (const [outLat, baseLat, expectMinExtraMs] of [
+    [undefined, undefined, 0],
+    [0, 0, 0],
+    [Number.NaN, -0.5, 0],
+    [Number.POSITIVE_INFINITY, 0.05, 50],
+    [0, 0.04, 40]
+  ] as const) {
+    gates.length = sources.length = 0
+    currentTime = 1
+    outputLatency = outLat
+    baseLatency = baseLat
+    const pv = new PageVoice()
+    await new Promise(setImmediate)
+    assert.equal(pv.ability, 'ready')
+    pv.hold(performance.now() + leaseMs)
+    // First play opens the carrier and waits for settleMs.
+    assert.equal(pv.play({} as AudioBuffer, 0), undefined)
+    assert.equal(sources.length, 1)
+    currentTime += settleMs / 1000 + 0.05
+    const before = performance.now()
+    const playing = pv.play({} as AudioBuffer, 0)
+    assert(playing && Number.isFinite(playing.atMs))
+    assert(playing.atMs >= before + aheadMs + expectMinExtraMs - 5)
+    assert(Number.isFinite(sources[1]!.startedAt))
+    // Without a valid outputLatency, sounding must stay true until unknownMs (500 ms) of audio blocks pass.
+    pv.hold()
+    for (const g of gates) g.port.onmessage?.({ data: currentTime * 48000 / 128 })
+    currentTime += 0.3
+    assert.equal(pv.sounding, true)
+    currentTime += 0.25
+    assert.equal(pv.sounding, false)
+  }
 })

@@ -93,7 +93,7 @@ Iki は [src/model/iki-integration.md](../src/model/iki-integration.md) の部�
 | GET /events | SSE で直近の Snapshot 全体、以後は変更ごと。`speech` と `outputs` イベント | `client`、Snapshot、`speech`、`reserve`、`begin`、`voice`（担当が変わった合図）、`number`（番号を表示する合図）イベント |
 | GET /report?client=…&session=…&model=…&attempt=…&result=shown\|failed | 404 | 204。上記の「出力からの報告」 |
 | GET /voice?client=…&session=…&count=…&sound=on\|off&state=ready\|blocked\|hidden | 404 | `{granted}`。声を出してよければ true。下記の「音声の担当」 |
-| GET /began?client=…&session=…&utterance=…&at=…\|missed=failed\|late | 404 | 頼まれた発話が聞こえ始めるセッション時計の時刻か、鳴らせない理由。受けたら 204、もう待っていなければ 409 |
+| GET /began?client=…&session=…&utterance=…&at=…\|missed=failed\|late | 404 | 頼まれた発話が聞こえ始めるセッション時計の時刻か、鳴らせない理由。受けたら 204、時刻が範囲外なら 400、もう待っていなければ 409 |
 | GET /audio/{audioId} | 404 | 予約済みか再生中の発話の WAV。終了と取消の後は 404 |
 | GET /model/{id} | 確定済みの現在のバイナリだけ | 同じ |
 | GET /output-url | 出力 URL | 404 |
