@@ -7,7 +7,7 @@ export interface PageOptions {
   parent: HTMLElement
   load: (audioId: string, signal: AbortSignal) => Promise<ArrayBuffer>
   /** Asks the service for the voice. Resolves with whether the page may sound. */
-  ask: (state: { count: number, sound: 'on' | 'off', ability: string }, signal: AbortSignal) => Promise<boolean>
+  ask: (state: { count: number, sound: 'on' | 'off' | 'closing', ability: string, waitMs?: number }, signal: AbortSignal) => Promise<boolean>
   began: (answer: Began) => Promise<boolean>
 }
 
@@ -43,6 +43,7 @@ export function openOutput({ parent, load, ask, began }: PageOptions) {
   /** Asks one request at a time, so that an answer is never older than the state it changes. */
   async function askVoice() {
     clearTimeout(next)
+    if (closing) return
     if (asking) {
       again = true
       return
@@ -57,6 +58,7 @@ export function openOutput({ parent, load, ask, began }: PageOptions) {
     } catch {
       // No answer is no refusal. The permission that is held runs out by itself.
     }
+    if (closing) return
     if (leftBefore !== left) again = true
     else if (granted === false || !shown) voice.hold()
     else if (granted) voice.hold(sentAtMs + leaseMs)
@@ -75,13 +77,28 @@ export function openOutput({ parent, load, ask, began }: PageOptions) {
     if (shown) void askVoice()
     else leave()
   }
+  let closing = false
   /**
    * A page that closes may only learn that it is hidden, and nothing of it runs later. So it is silent now and says so.
    * One that cannot tell says nothing. If it stays open, it goes on asking and tells as soon as it can.
+   * When ending (pagehide), once the audio thread itself has closed every gate, it also tells the service
+   * the remaining drain time in case the host (such as OBS shutdown) terminates the renderer before the full wait finishes.
    */
-  function leave() {
+  function leave(ending = false) {
+    if (ending && closing) return
+    if (ending) {
+      closing = true
+      shown = false
+      clearTimeout(next)
+    }
     left++
-    if (!voice.finish()) return void askVoice()
+    const ok = voice.finish(ending ? waitMs => {
+      ask({ count: ++count, sound: 'closing', ability: 'hidden', waitMs }, AbortSignal.timeout(leaseMs)).catch(() => {})
+    } : undefined)
+    if (!ok) {
+      if (!ending) void askVoice()
+      return
+    }
     ask({ count: ++count, sound: 'off', ability: 'hidden' }, AbortSignal.timeout(leaseMs)).catch(() => {})
   }
   document.addEventListener('visibilitychange', update)
@@ -91,7 +108,7 @@ export function openOutput({ parent, load, ask, began }: PageOptions) {
   })
   document.addEventListener('click', () => voice.wake())
   // What ends without this leaves everyone silent, because nobody can tell whether it is.
-  window.addEventListener('pagehide', leave)
+  window.addEventListener('pagehide', () => leave(true))
   update()
   return { receiver, askVoice }
 }

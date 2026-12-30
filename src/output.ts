@@ -11,9 +11,10 @@ const { receiver, askVoice } = openOutput({
     if (!response.ok) throw Error('音声を読めません。')
     return response.arrayBuffer()
   },
-  async ask({ count, sound, ability }, signal) {
+  async ask({ count, sound, ability, waitMs }, signal) {
     if (!sessionId) return false
-    const response = await fetch(`/voice?client=${client}&session=${sessionId}&count=${count}&sound=${sound}&state=${ability}`,
+    const wait = waitMs === undefined ? '' : `&wait=${waitMs}`
+    const response = await fetch(`/voice?client=${client}&session=${sessionId}&count=${count}&sound=${sound}&state=${ability}${wait}`,
       { signal, keepalive: true })
     // keepalive lets the last request of a closing page arrive. A page the service does not know has no permission.
     return response.ok && (await response.json()).granted

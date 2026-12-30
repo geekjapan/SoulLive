@@ -37,7 +37,7 @@ interface Report { modelId: string, attempt: number, shown: boolean }
 const reportUrl =
   /^\/report\?client=([0-9a-f-]{36})&session=([0-9a-f-]{36})&model=(sha256:[0-9a-f]{64})&attempt=(\d{1,15})&result=(shown|failed)$/
 const voiceUrl =
-  /^\/voice\?client=([0-9a-f-]{36})&session=([0-9a-f-]{36})&count=(\d{1,15})&sound=(on|off)&state=(ready|blocked|hidden)$/
+  /^\/voice\?client=([0-9a-f-]{36})&session=([0-9a-f-]{36})&count=(\d{1,15})&sound=(on|off|closing)&state=(ready|blocked|hidden)(?:&wait=(\d{1,4}))?$/
 /** What the output with the voice did with an utterance: when it is heard, on the session's clock, or why not. */
 const beganUrl = /^\/began\?client=([0-9a-f-]{36})&session=([0-9a-f-]{36})&utterance=([\w-]{1,64})&(?:at=(\d{1,12}(?:\.\d+)?)|missed=(failed|late))$/
 /** An output has this long to get an utterance ready. The answer may take answerMs more. */
@@ -145,6 +145,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
   }
   const snapshot = (): Snapshot => ({ ...state, sentAtMs: now() })
   const connectedOutputs = () => [...clients.values()].filter(client => !client.control)
+  const isOnline = (id: string) => connectedOutputs().some(client => client.id === id)
   function outputStatus(): OutputStatus {
     const outputs = connectedOutputs()
     const id = state.actor?.model.id
@@ -192,14 +193,17 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
   // The state of the voice also changes when nothing arrives any more. The page that has to be waited for may be gone too,
   // so what the disk refused is tried again from here.
   let readAtMs = 0
+  function settleTurn() {
+    if (turn.settle(isOnline)) askAll()
+    else if (unwritten) keep(turn.holder)
+    if (JSON.stringify(outputStatus()) !== told) reportOutputs()
+  }
   const watch = setInterval(() => {
     if (unreadable && now() > readAtMs + rereadMs) {
       readAtMs = now()
       recall()
     }
-    if (turn.settle()) askAll()
-    else if (unwritten) keep(turn.holder)
-    if (JSON.stringify(outputStatus()) !== told) reportOutputs()
+    settleTurn()
   }, 250)
   watch.unref()
 
@@ -490,13 +494,21 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
           return
         }
         if (voice) {
-          const [, id, session, count, sound, ability] = voice
+          const [, id, session, count, sound, ability, wait] = voice
           if (!pages.has(id!)) return fail(404)
           if (session !== state.sessionId) return fail(409)
           // A page that is closing says so after its subscription has ended. It gets no permission.
-          const online = connectedOutputs().some(client => client.id === id)
+          const online = isOnline(id!)
           const { holder } = turn
-          const granted = turn.ask(id!, Number(count), sound === 'on', online ? ability as Ability : 'hidden')
+          let granted = false
+          if (sound === 'closing') {
+            if (!wait) return fail(400)
+            turn.closing(id!, Number(count), Number(wait))
+            const delay = turn.closingInMs
+            if (!online && delay !== undefined) setTimeout(settleTurn, delay + 5).unref()
+          } else {
+            granted = turn.ask(id!, Number(count), sound === 'on', online ? ability as Ability : 'hidden')
+          }
           // The page that waits for this one need not wait for its own next request.
           if (holder === id && turn.holder !== id) askAll()
           res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ granted }))
@@ -542,7 +554,11 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
           res.on('close', () => {
             if (!clients.delete(res)) return
             if (asked?.id === id) asked.settle({ missed: 'late' })
-            if (!control) reportOutputs()
+            if (!control) {
+              const delay = turn.closingInMs
+              if (delay !== undefined) setTimeout(settleTurn, delay + 5).unref()
+              settleTurn()
+            }
           })
           return
         }

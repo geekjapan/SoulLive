@@ -29,6 +29,8 @@ export class Turn {
   #unkept = false
   /** The holder said that it is silent, but that could not be written down yet. */
   #silent = false
+  /** A closing page whose audio thread closed every gate, waiting for its subscription to end and its device to drain. */
+  #closing: { id: string, untilMs: number } | undefined
   /** The last request of each page. A delayed older one must not end a permission that a newer one was given. */
   #counts = new Map<string, number>()
 
@@ -55,14 +57,28 @@ export class Turn {
 
   /**
    * Call now and then. The page that said it is silent may be gone, so what could not be written down then is tried again
-   * from here. Returns whether the voice has become free.
+   * from here. Also releases a closing page once its subscription has ended and its device drain time has passed.
+   * Returns whether the voice has become free.
    */
-  settle() { return this.#silent && this.#hand() }
+  settle(online: (id: string) => boolean = () => false) {
+    if (this.#closing && this.#holder !== this.#closing.id) this.#closing = undefined
+    if (this.#closing && !online(this.#closing.id) && this.#now() >= this.#closing.untilMs) {
+      this.#closing = undefined
+      this.#silent = true
+    }
+    return this.#silent && this.#hand()
+  }
+
+  /** Remaining drain time for a closing holder, if any. */
+  get closingInMs() {
+    return this.#closing && this.#holder === this.#closing.id ? Math.max(0, this.#closing.untilMs - this.#now()) : undefined
+  }
 
   /** The holder that the last service left behind. It may still sound, so it has to say that it is silent as well. */
   recall(id: string | undefined) {
     this.#holder = id
     this.#silent = false
+    this.#closing = undefined
   }
 
   select(id: string | undefined) {
@@ -81,6 +97,7 @@ export class Turn {
   ask(id: string, count: number, sounding: boolean, ability: Ability): boolean {
     if (count <= (this.#counts.get(id) ?? 0)) return false
     this.#counts.set(id, count)
+    if (this.#closing?.id === id) this.#closing = undefined
     const now = this.#now()
     const held = this.#holder === id
     if (id === this.#selected) {
@@ -90,6 +107,23 @@ export class Turn {
     }
     if (held) this.#silent = !sounding && !this.#hand()
     return false
+  }
+
+  /**
+   * A closing page whose audio thread has already closed every gate. The holder is released only after its subscription
+   * has ended and waitMs has elapsed so that audio already in the device has left it.
+   */
+  closing(id: string, count: number, waitMs: number) {
+    if (count <= (this.#counts.get(id) ?? 0)) return
+    this.#counts.set(id, count)
+    if (id === this.#selected) {
+      this.#heardAtMs = this.#now()
+      this.#ability = 'hidden'
+    }
+    if (this.#holder === id) {
+      const clamped = Math.max(20, Math.min(2000, waitMs))
+      this.#closing = { id, untilMs: this.#now() + clamped }
+    }
   }
 
   /** What the operator is told. */

@@ -57,12 +57,18 @@ export class PageVoice implements Voice<AudioBuffer> {
   get ability(): Ability {
     return this.#loaded && this.#context.state === 'running' ? 'ready' : 'blocked'
   }
+  get #drainMs() {
+    return positive(this.#context.outputLatency) ? this.#latencyMs * 2 + 20 : unknownMs
+  }
+  get #gatesClosed() {
+    for (const one of this.#playing) if (!Atomics.load(one.state, 1)) return false
+    return true
+  }
   /** False only when nothing is heard any more and nothing will be without a new lease. */
   get sounding() {
     // Counted in what the device took since, because then all that came before has left it. The latency is an estimate, so
     // it counts twice.
-    const lateMs = positive(this.#context.outputLatency) ? this.#latencyMs * 2 + 20 : unknownMs
-    const blocks = Math.ceil(lateMs / 1000 * this.#context.sampleRate / block)
+    const blocks = Math.ceil(this.#drainMs / 1000 * this.#context.sampleRate / block)
     const now = shares ? Atomics.load(this.#clock, 0) : this.#context.currentTime * this.#context.sampleRate / block
     for (const one of this.#playing) {
       const silentAt = Atomics.load(one.state, 1)
@@ -167,11 +173,20 @@ export class PageVoice implements Voice<AudioBuffer> {
   /**
    * Ends all sound of a page that is about to close and returns whether it is silent. The page stands still meanwhile,
    * because nothing of it may run later. Without an answer from the audio thread nobody knows, and it says so.
+   * When onClosed is given, it is called once as soon as the audio thread itself has closed every gate, with the drain
+   * time still needed for audio already in the device.
    */
-  finish() {
+  finish(onClosed?: (waitMs: number) => void) {
     this.hold()
     for (const one of this.#playing) this.#cut(one)
-    for (const until = performance.now() + (shares ? finishMs : 0); this.sounding;) if (performance.now() >= until) return false
+    let told = false
+    for (const until = performance.now() + (shares ? finishMs : 0); this.sounding;) {
+      if (!told && onClosed && shares && this.#gatesClosed) {
+        told = true
+        onClosed(Math.ceil(this.#drainMs))
+      }
+      if (performance.now() >= until) return false
+    }
     return true
   }
 }

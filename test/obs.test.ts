@@ -620,3 +620,41 @@ test('PageVoice は遅延値が欠落または不正でも有限の開始時刻�
     assert.equal(pv.sounding, false)
   }
 })
+
+test('閉じる画面のゲート閉鎖通知は、切断と排出待ちの両方がそろった時だけ担当を外し、途中の再開や古い番号では外さない', () => {
+  const { turn, ask, pass } = turnAt()
+  turn.select('a')
+  assert(ask('a'))
+  turn.select('b')
+  // Older count is ignored.
+  turn.closing('a', 1, 100)
+  assert.equal(turn.closingInMs, undefined)
+  // Valid closing from holder waits for BOTH disconnect and drain time.
+  turn.closing('a', 2, 100)
+  assert.equal(turn.closingInMs, 100)
+  pass(200)
+  assert.equal(turn.settle(id => id === 'a'), false)
+  assert.equal(turn.holder, 'a')
+  // Once disconnected and drained, settle releases holder.
+  assert.equal(turn.settle(() => false), true)
+  assert.equal(turn.holder, undefined)
+  assert(ask('b'))
+
+  // A closing from a non-holder does not release the holder.
+  turn.closing('a', 3, 50)
+  pass(100)
+  assert.equal(turn.settle(() => false), false)
+  assert.equal(turn.holder, 'b')
+
+  // Closing does not release before waitMs elapses, even when already disconnected.
+  turn.select('a')
+  turn.closing('b', 10, 120)
+  pass(60)
+  assert.equal(turn.settle(() => false), false)
+  assert.equal(turn.holder, 'b')
+  // A newer sound=on cancels closing.
+  assert.equal(turn.ask('b', 11, true, 'ready'), false)
+  pass(200)
+  assert.equal(turn.settle(() => false), false)
+  assert.equal(turn.holder, 'b')
+})
