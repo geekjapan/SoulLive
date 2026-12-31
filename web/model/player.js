@@ -135,12 +135,22 @@ async function openNicx(bytes, format, axis) {
     // nicxlive textures and blending are premultiplied. The browser must not apply alpha again.
     alpha: true, premultipliedAlpha: true, stencil: true, depth: false, preserveDrawingBuffer: true
   })) throw Error('WebGL 2 が必要です。ブラウザの描画設定を確認してください。')
-  const target = initWebGLBackend(canvas)
+  function begin() {
+    const target = initWebGLBackend(canvas)
+    const { gl } = target
+    rememberAttachments(gl)
+    console.info('SoulLive', gl.getParameter(gl.VERSION), 'alpha', gl.getContextAttributes().alpha)
+    return { target, maxTexture: gl.getParameter(gl.MAX_TEXTURE_SIZE), maxSize: gl.getParameter(gl.MAX_VIEWPORT_DIMS).slice() }
+  }
+  let begun
+  try {
+    begun = begin()
+  } catch (error) {
+    noteLoss(error, canvas)
+    throw error
+  }
+  const { target, maxTexture, maxSize: [maxWidth, maxHeight] } = begun
   const { callbacks, gl } = target
-  rememberAttachments(gl)
-  console.info('SoulLive', gl.getParameter(gl.VERSION), 'alpha', gl.getContextAttributes().alpha)
-  const maxTexture = gl.getParameter(gl.MAX_TEXTURE_SIZE)
-  const [maxWidth, maxHeight] = gl.getParameter(gl.MAX_VIEWPORT_DIMS)
   // The first failure is kept here. Throwing inside a callback would unwind through WASM, and the backend
   // both skips short uploads and clears the GL error flag while it starts a scene.
   let fault

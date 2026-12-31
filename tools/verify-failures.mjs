@@ -28,7 +28,7 @@ function faults() {
     }
   }
   const gl = WebGL2RenderingContext.prototype
-  const { getParameter, texImage2D } = gl
+  const { getParameter, texImage2D, compileShader, drawElements, drawArrays } = gl
   gl.getParameter = function (name) {
     return name === this.MAX_TEXTURE_SIZE && window.fault === 'limit' ? 64 : getParameter.call(this, name)
   }
@@ -40,6 +40,26 @@ function faults() {
     // A negative width makes the driver itself report INVALID_VALUE for the image upload.
     if (window.fault === 'upload' && args.length === 9 && args[8]?.length > 4096) args[3] = -1
     return texImage2D.apply(this, args)
+  }
+  // The new picture loses its context while its renderer starts, or at its first drawing in the real size, after the
+  // trial in 320 pixels. Each strikes once and then turns itself off.
+  function strike(context, name) {
+    if (window.fault !== name) return
+    if (name === 'first' && (context.canvas.isConnected || context.canvas.width === 320)) return
+    window.fault = ''
+    context.getExtension('WEBGL_lose_context').loseContext()
+  }
+  gl.compileShader = function (shader) {
+    strike(this, 'start')
+    return compileShader.call(this, shader)
+  }
+  gl.drawElements = function (...args) {
+    strike(this, 'first')
+    return drawElements.apply(this, args)
+  }
+  gl.drawArrays = function (...args) {
+    strike(this, 'first')
+    return drawArrays.apply(this, args)
   }
 }
 const told = (message, hash, result) => message.url().includes('/report?') && message.url().includes(hash) &&
@@ -741,6 +761,20 @@ const cases = {
     for (const each of [output, normal]) await model(each, firstId)
     await outputs(desk, true)
     return { waits: reads.slice(1, tried).map((at, i) => Math.round(at - reads[i])), spoiled }
+  },
+
+  async 'a new picture that is lost while it starts, or at its first drawing, alone, is opened again'(session) {
+    const page = await witnessed(session)
+    const { output, desk, normal } = page
+    for (const [name, file, id] of [['start', second, secondId], ['first', first, firstId]]) {
+      await fault(output, name)
+      assert.equal(await choose(desk, file), '')
+      for (const each of [output, normal]) await model(each, id)
+      await page.alike(output)
+      await outputs(desk, true)
+      // Without this the check could pass although nothing had failed.
+      assert.equal(await output.evaluate(() => window.fault), '', name)
+    }
   }
 }
 
