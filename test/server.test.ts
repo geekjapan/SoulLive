@@ -789,6 +789,41 @@ test('読まなくなった担当は切断されず、読み始めれば今の�
   assert.deepEqual(await second.ask(), { granted: true })
 })
 
+/** The status of an answer whose body, which may never end, is not wanted. */
+async function statusOf(url: string, headers: Record<string, string> = {}) {
+  const abort = new AbortController()
+  const answer = await fetch(url, { headers, signal: abort.signal })
+  abort.abort()
+  return answer.status
+}
+
+test('購読はほかの経路と同じく、ほかのサイトのページからの要求を断る', async t => {
+  const { live, origin } = await open(t)
+  for (const url of [live.output + 'events', origin + '/events']) {
+    for (const site of ['cross-site', 'same-site']) assert.equal(await statusOf(url, { 'Sec-Fetch-Site': site }), 403, url + ' ' + site)
+    assert.equal(await statusOf(url, { 'Sec-Fetch-Site': 'same-origin' }), 200)
+  }
+})
+
+test('接続中の出力の数に上限があり、戻った画面は自分の場所を取り、空けば次が入れる', async t => {
+  const { live, origin, listen } = await open(t)
+  const control = await listen(origin + '/events')
+  const connected = async (wanted: number) => { while ((await control.until<OutputStatus>('outputs')).connected !== wanted) {} }
+  await connected(0)
+  const pages = []
+  for (let i = 0; i < 32; i++) pages.push(await listen(live.output + 'events'))
+  const ids = await Promise.all(pages.map(page => page.until<{ id: string, number: number }>('client')))
+  assert.equal(await statusOf(live.output + 'events'), 503)
+  await connected(32)
+  // A page that comes back takes its own place, and one that left makes room.
+  const again = await listen(live.output + 'events', `${ids[31]!.id}.${ids[31]!.number}`)
+  assert.deepEqual(await again.until('client'), ids[31])
+  pages[0]!.close()
+  await connected(31)
+  const next = await (await listen(live.output + 'events')).until<{ id: string, number: number }>('client')
+  assert(next.number > ids[31]!.number)
+})
+
 test('画面の番号は、サービスを起動し直しても同じ画面だけが使う', async t => {
   let saved: Kept | undefined
   const memory = { load: () => saved, save: (kept: Kept) => { saved = kept } }

@@ -49,6 +49,8 @@ const maxLeadMs = 2000
 const rereadMs = 2000
 /** Maximum disconnected output pages retained in memory; connected, selected, and holder pages are never evicted. */
 const maxOutputPages = 1024
+/** Every output page keeps one connection, and each costs memory for as long as it stays. Nobody shows this many. */
+const maxOutputs = 32
 /** What the operator reads in a list of outputs. */
 function browserName(agent = '') {
   return agent.match(/\b(OBS|Firefox|Edg|Chrome|Safari)\//)?.[1]?.replace('Edg', 'Edge') ?? 'ブラウザー'
@@ -534,12 +536,13 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
           return
         }
         // An output says under the id of its own subscription whether it shows the load it was given, and asks whether
-        // it may sound. This never changes the Snapshot, and it is refused when another page's script sends it.
+        // it may sound. This never changes the Snapshot, and it is refused when another page's script sends it. So is a
+        // subscription from such a page.
         const report = control ? null : url.match(reportUrl)
         const voice = control ? null : url.match(voiceUrl)
         const began = control ? null : url.match(beganUrl)
         const site = req.headers['sec-fetch-site']
-        if ((report || voice || began) && site && site !== 'same-origin') return fail(403)
+        if ((report || voice || began || url === '/events') && site && site !== 'same-origin') return fail(403)
         if (began) {
           const [, id, session, utteranceId, atMs, missed] = began
           // Refused, the output stops what it has begun, because the others went on without it.
@@ -594,6 +597,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
             // The replaced subscription no longer triggers its close path, so any pending begin is released now.
             if (asked?.id === id) asked.settle({ missed: 'late' })
           }
+          if (!control && connectedOutputs().length >= maxOutputs) return fail(503)
           res.writeHead(200, { 'Content-Type': 'text/event-stream' })
           clients.set(res, { control, id })
           if (!control) {

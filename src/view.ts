@@ -9,8 +9,8 @@ let latest: Snapshot | undefined
 let player: Player | undefined
 /** What the player last drew. It stays on screen while a newer model is loading or has failed. */
 let shown: Shown | undefined
-/** The load that failed, as session and loadRevision, and what to tell the operator about it. */
-let failedLoad: { attempt: string, text: string } | undefined
+/** The load that failed, as session and loadRevision, and what to tell the operator about it. due: the next try will come. */
+let failedLoad: { attempt: string, text: string, due?: boolean } | undefined
 /**
  * A picture that was lost is opened again after these waits. More losses than this within a minute, of the same load, are
  * left to the operator, because opening a model again and again could keep the GPU from recovering at all.
@@ -135,6 +135,8 @@ const isLost = (target: Player) => !!target.canvas.getContext('webgl2')?.isConte
 function stopped(error: unknown) {
   if (!hasActor(latest)) return
   fail(error, latest)
+  // A load that goes on takes the place of this picture. If it fails too, its end finds both.
+  if (loading) return
   // The browser tells about the loss, and the next drawing finds it too.
   if (!player || !isLost(player) || lost === player) return
   lost = player
@@ -148,13 +150,15 @@ function stopped(error: unknown) {
  */
 function retry(state: Shown, reason?: string) {
   const attempt = attemptOf(state)
+  // Pictures that are lost together, or before the next try has begun, take that one try.
+  if (failedLoad?.due && failedLoad.attempt === attempt) return message(failedLoad.text)
   if (retries.attempt !== attempt) retries = { attempt, atMs: [] }
   const now = performance.now()
   const atMs = retries.atMs = retries.atMs.filter(at => now - at < 60000)
   const wait = retryMs[atMs.length]
   const text = wait === undefined ? reason ?? '描画が続けて中断したため、自動の描き直しを止めました。このページを再読み込みしてください。'
     : '描画が中断しました。自動で描き直しています。'
-  const failed = failedLoad = { attempt, text }
+  const failed = failedLoad = { attempt, text, due: wait !== undefined }
   message(text)
   if (wait === undefined) return
   atMs.push(now)
@@ -250,12 +254,19 @@ async function display() {
       requestAnimationFrame(tick)
     }
   } catch (error) {
+    loading = false
     if (usable) {
       stopped(error)
     } else {
       const text = fail(error, asked)
-      // A picture that was lost, there or while it opened, is worth another try. A model that fails by itself is not.
-      if (attempt === attemptOf(latest) && (retries.attempt === attempt || (error as { lost?: boolean }).lost)) retry(asked, text)
+      // The picture on screen may have been lost while this one was opening, and nobody has taken care of that yet.
+      const gone = !!player && isLost(player) && lost !== player
+      if (gone) lost = player
+      // A picture that was lost, there or while it opened or was first drawn, is worth another try. A model that fails
+      // by itself is not.
+      const opening = attempt === attemptOf(latest) &&
+        (retries.attempt === attempt || !!(error as { lost?: boolean }).lost || !!next && isLost(next))
+      if ((gone || opening) && hasActor(latest)) retry(latest, text)
       else failedLoad = { attempt, text }
     }
   } finally {
