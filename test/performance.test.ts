@@ -12,6 +12,20 @@ const rig: Rig = {
   roll: { uuid: 6, name: 'ParamAngleZ', min: -30, max: 30, rest: 0 }
 }
 
+test('会話演技は発話中に25 msで目標との差を減らし、発話がない間は90 msで静止へ戻る', () => {
+  const actor = createActor()
+  const expectNear = (got: number | undefined, expected: number) =>
+    assert(got !== undefined && Math.abs(got - expected) < 1e-9, `roll ${got}, expected ${expected}`)
+  const smile = { expression: 'smile', gaze: 'center', gesture: 'none' } as const
+  const targetRoll = 4.5
+  assert.deepEqual(actor.update(0, rig), {})
+  const at25 = targetRoll * (1 - Math.exp(-1))
+  expectNear(actor.update(25, rig, { performance: smile, positionMs: 0 }).roll, at25)
+  expectNear(actor.update(115, rig).roll, at25 * Math.exp(-1))
+  actor.update(1015, rig)
+  assert.deepEqual(actor.update(1031, rig), {})
+})
+
 test('createActor は許可済み表情・視線・動作をモデル実軸へ変換し、口には触れず、終了・停止で残留しない', () => {
   const actor = createActor()
   // Rest produces empty values.
@@ -99,4 +113,26 @@ test('createActor の wave は実際に動き、left/right の画面視点と境
   // Negative positionMs and backward atMs must produce finite in-range values.
   const safe = clampActor.update(100, asymRig, { performance: { expression: 'surprised', gaze: 'up', gesture: 'wave' }, positionMs: -50 })
   for (const val of Object.values(safe)) assert(Number.isFinite(val))
+})
+
+test('演技の連続発話は直前の余韻を別に保ち、中立・演技付きの次発話に混ぜない', () => {
+  const active = (utteranceId: string, gaze: 'left' | 'right' | 'center') => ({
+    utteranceId, epoch: 1, positionMs: 0,
+    performance: { expression: 'neutral', gesture: 'none', gaze } as const
+  })
+  for (const gaze of ['center', 'left'] as const) {
+    const actor = createActor(), single = createActor()
+    actor.updateSpeech(0, rig, active('a', 'right'))
+    actor.updateSpeech(80, rig, active('a', 'right'))
+    single.updateSpeech(80, rig)
+    const b = actor.updateSpeech(100, rig, active('b', gaze))
+    assert.equal(b.carry?.utteranceId, 'a')
+    assert.deepEqual(b.carry?.own, single.updateSpeech(100, rig, active('b', gaze)).values)
+    assert((b.carry?.prior.yaw ?? 0) > rig.yaw!.rest)
+    const c = actor.updateSpeech(120, rig, active('c', 'center'))
+    assert.equal(c.carry?.utteranceId, gaze === 'center' ? undefined : 'b')
+    assert.equal(c.carry?.prior.yaw === undefined || c.carry.prior.yaw < rig.yaw!.rest, true)
+    actor.reset()
+    assert.deepEqual(actor.updateSpeech(140, rig), { values: {} })
+  }
 })

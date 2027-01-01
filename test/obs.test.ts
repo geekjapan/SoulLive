@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
-import type { Reserved } from '../src/contract.js'
+import type { Reserved, OutputSpeech } from '../src/contract.js'
 import { Receiver, type Began, type Packet } from '../src/obs/receiver.js'
 import { guardMs, leaseMs, settleMs, Turn } from '../src/obs/turn.js'
 import { aheadMs, PageVoice } from '../src/obs/voice.js'
@@ -12,6 +12,7 @@ function setup(t: TestContext) {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   let nowMs = 1000, seq = 0
   const seen = {
+    mouth: undefined as OutputSpeech | undefined,
     caption: '', sounding: [] as { sound: string, atMs: number }[], heard: [] as string[], answers: [] as Began[],
     /** Whether the page may sound, and whether the service still waits for it. */
     permitted: true, awaited: true,
@@ -20,6 +21,7 @@ function setup(t: TestContext) {
   const receiver = new Receiver<string>({
     now: () => nowMs,
     caption: text => { seen.caption = text },
+    speechPose: identity => { seen.mouth = identity },
     async began(answer) {
       seen.answers.push(answer)
       return seen.awaited
@@ -1338,4 +1340,69 @@ test('Turn の #counts は非選択・非担当の古い出力を上限内に収
   turn.select('old-idle')
   assert.equal(turn.ask('holder', 7, false, 'ready'), false)
   assert.equal(turn.ask('old-idle', 1, false, 'ready'), true)
+})
+
+test('口の受理は音声担当や字幕に依存せず、非表示・再接続・取消で過去を復活させない', t => {
+  const { receiver, seen, sync, send, pass } = setup(t)
+  const mouth = () => seen.mouth
+  seen.permitted = false
+  sync()
+  send({ kind: 'start', utteranceId: 'a', epoch: 0, atMs: 100 })
+  assert.equal(mouth(), undefined)
+  pass(100)
+  assert.deepEqual(mouth(), { sessionId: 's', epoch: 0, utteranceId: 'a' })
+  assert.equal(seen.caption, '')
+  assert.deepEqual(seen.heard, [])
+  receiver.show(false)
+  assert.equal(mouth(), undefined)
+  receiver.show(true)
+  send({ kind: 'start', utteranceId: 'past', epoch: 0, atMs: 50 })
+  assert.equal(mouth(), undefined)
+  send({ kind: 'start', utteranceId: 'b', epoch: 0, atMs: 100 })
+  assert.equal(mouth()?.utteranceId, 'b')
+  receiver.disconnect()
+  sync()
+  assert.equal(mouth(), undefined)
+  send({ kind: 'start', utteranceId: 'c', epoch: 0, atMs: 100 })
+  assert.equal(mouth()?.utteranceId, 'c')
+  send({ kind: 'cancelAll', epoch: 1, atMs: 100 })
+  assert.equal(mouth(), undefined)
+  sync(0, 'new')
+  send({ kind: 'start', utteranceId: 'd', epoch: 0, atMs: 150 }, 'new')
+  pass(50)
+  assert.deepEqual(mouth(), { sessionId: 'new', epoch: 0, utteranceId: 'd' })
+  send({ kind: 'end', utteranceId: 'd', epoch: 0, atMs: 160 }, 'new')
+  pass(10)
+  assert.deepEqual(mouth(), { sessionId: 'new', epoch: 0, utteranceId: 'd', ending: true })
+  receiver.show(false)
+  assert.equal(mouth(), undefined)
+})
+
+test('開始済みの直前の発話だけを新しい演技へ引き継ぎ、離脱や世代変更で忘れる', t => {
+  const { receiver, seen, sync, send, pass } = setup(t)
+  const at = (utteranceId: string, atMs: number, epoch = 0) => ({ utteranceId, atMs, epoch })
+  const pose = () => seen.mouth
+  sync()
+  send({ kind: 'start', ...at('a', 0) })
+  send({ kind: 'end', ...at('a', 30) })
+  send({ kind: 'start', ...at('b', 30) })
+  pass(30)
+  assert.deepEqual(pose(), { utteranceId: 'b', epoch: 0, sessionId: 's',
+    previous: { sessionId: 's', epoch: 0, utteranceId: 'a' } })
+  send({ kind: 'end', ...at('b', 30) })
+  send({ kind: 'start', ...at('c', 30) })
+  assert.equal(pose()?.previous?.utteranceId, 'b')
+  receiver.show(false)
+  receiver.show(true)
+  send({ kind: 'start', ...at('d', 30) })
+  assert.equal(pose()?.previous, undefined)
+  send({ kind: 'end', ...at('d', 30) })
+  receiver.disconnect()
+  sync()
+  send({ kind: 'start', ...at('e', 30) })
+  assert.equal(pose()?.previous, undefined)
+  send({ kind: 'end', ...at('e', 30) })
+  send({ kind: 'start', ...at('f', 30, 1) })
+  assert.equal(pose()?.previous, undefined)
+  assert.equal(pose()?.epoch, 1)
 })

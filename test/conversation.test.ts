@@ -8,7 +8,7 @@ import type { SpeechEvent } from '../src/contract.js'
 import { maxSamples, toPcm16k } from '../src/conversation/audio.js'
 import { chibi, pinned } from '../src/conversation/chibi.js'
 import { everything, select, type Allowed } from '../src/conversation/performance.js'
-import { Conversation, type Engines, type Message, type Options, type Reply, type Turn } from '../src/conversation/session.js'
+import { Conversation, defaultCard, type Engines, type Message, type Options, type Reply, type Turn } from '../src/conversation/session.js'
 
 type Answer = string | (() => Promise<string>)
 
@@ -352,3 +352,15 @@ function distance(a: string[], b: string[]) {
   }
   return row.at(-1) ?? a.length
 }
+
+test('人物設定の変更と既定復元を次の実会話経路へ渡す', async () => {
+  const { engines, seen } = scripted('一回目', '二回目', '三回目')
+  const conversation = talk(engines)
+  await conversation.hear('最初のコメント')
+  conversation.setCard('名前は案内役、敬語で話す')
+  await conversation.hear('次のコメント')
+  conversation.setCard(undefined)
+  await conversation.hear('最後のコメント')
+  assert.deepEqual(seen.map(row => row.card), [defaultCard, '名前は案内役、敬語で話す', defaultCard])
+  assert.equal(seen[1]?.messages.at(-1)?.content, '次のコメント')
+})

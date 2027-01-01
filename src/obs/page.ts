@@ -1,3 +1,4 @@
+import type { OutputSpeech } from '../contract.js'
 import { Receiver, type Began } from './receiver.js'
 import { leaseMs } from './turn.js'
 import { PageVoice } from './voice.js'
@@ -9,6 +10,7 @@ export interface PageOptions {
   /** Asks the service for the voice. Resolves with whether the page may sound. */
   ask: (state: { count: number, sound: 'on' | 'off', ability: string }, signal: AbortSignal) => Promise<boolean>
   began: (answer: Began) => Promise<boolean>
+  speechPose?: (speech?: OutputSpeech) => void
 }
 
 const askEveryMs = 500
@@ -16,14 +18,14 @@ const askEveryMs = 500
 const pollMs = 10
 
 /** Adds the voice and the caption to a read-only output page, and returns what its connection has to feed. */
-export function openOutput({ parent, load, ask, began }: PageOptions) {
+export function openOutput({ parent, load, ask, began, speechPose }: PageOptions) {
   const line = document.createElement('p')
   line.className = 'caption'
   line.hidden = true
   parent.append(line)
   const voice = new PageVoice()
   const receiver = new Receiver({
-    voice, load, began,
+    voice, load, began, speechPose,
     now: () => performance.now(),
     caption(text) {
       line.textContent = text

@@ -40,40 +40,73 @@ export interface Acting {
   positionMs: number
 }
 
-const settleMs = 90
+const attackMs = 25
+const releaseMs = 90
 const still = 0.002
 
 /**
- * Converts the active utterance's allowlisted performance into model axis values. Changes are eased smoothly on start,
- * utterance switches, and end; reset() clears immediately on emergency stop or model change. Never outputs mouth.
+ * During an active utterance, the pose follows its requested axes with a 25 ms time constant. The 90 ms return to
+ * rest applies once there is no active utterance. reset() clears immediately on emergency stop or model change.
+ * Never outputs mouth.
  */
 export function createActor() {
+  type Origin = { utteranceId: string, epoch: number }
   let current: Shares = {}
+  let origin: Origin | undefined
+  let previous: { origin: Origin, shares: Shares } | undefined
   let lastMs: number | undefined
+
+  function updateSpeech(atMs: number, rig: Rig, acting?: Acting & Partial<Origin>) {
+    if (acting?.utteranceId !== undefined && acting.epoch !== undefined &&
+        (origin?.utteranceId !== acting.utteranceId || origin?.epoch !== acting.epoch)) {
+      // Only the immediately preceding utterance can contribute a tail. A never becomes part of B's own pose.
+      previous = origin?.epoch === acting.epoch ? { origin, shares: current } : undefined
+      origin = { utteranceId: acting.utteranceId, epoch: acting.epoch }
+      current = {}
+    }
+    const decay = Math.exp(-Math.max(0, atMs - (lastMs ?? atMs)) / (acting ? attackMs : releaseMs))
+    lastMs = atMs
+    const { expression, gaze, gesture } = acting?.performance ?? rest
+    const wanted = [faces[expression], gazes[gaze], gestures[gesture](acting?.positionMs ?? 0)]
+    const next: Shares = {}, tail: Shares = {}
+    const values: Values = {}, own: Values = {}, prior: Values = {}
+    for (const part of parts) {
+      const axis = rig[part]
+      if (!axis || part === 'mouth') continue
+      const target = Math.max(-1, Math.min(1, wanted.reduce((sum, shares) => sum + (shares[part] ?? 0), 0)))
+      const before = current[part] ?? 0
+      const share = Math.abs(target - before) < still ? target : target + (before - target) * decay
+      const carried = (previous?.shares[part] ?? 0) * decay
+      const kept = Math.abs(carried) >= still ? carried : 0
+      const value = (amount: number) => axis.rest + amount * (amount < 0 ? axis.rest - axis.min : axis.max - axis.rest)
+      if (share) {
+        next[part] = share
+        own[part] = value(share)
+      }
+      if (kept) {
+        tail[part] = kept
+        prior[part] = value(kept)
+      }
+      if (share || kept) values[part] = value(Math.max(-1, Math.min(1, share + kept)))
+    }
+    current = next
+    if (previous && Object.keys(tail).length) {
+      previous.shares = tail
+      return { values, carry: { ...previous.origin, own, prior } }
+    }
+    previous = undefined
+    return { values }
+  }
+
   return {
     reset() {
       current = {}
+      origin = previous = undefined
       lastMs = undefined
     },
+    updateSpeech,
     update(atMs: number, rig: Rig, acting?: Acting): Values {
-      const step = 1 - Math.exp(-Math.max(0, atMs - (lastMs ?? atMs)) / settleMs)
-      lastMs = atMs
-      const { expression, gaze, gesture } = acting?.performance ?? rest
-      const wanted = [faces[expression], gazes[gaze], gestures[gesture](acting?.positionMs ?? 0)]
-      const next: Shares = {}
-      const values: Values = {}
-      for (const part of parts) {
-        const axis = rig[part]
-        if (!axis || part === 'mouth') continue
-        const target = Math.max(-1, Math.min(1, wanted.reduce((sum, shares) => sum + (shares[part] ?? 0), 0)))
-        const before = current[part] ?? 0
-        const share = Math.abs(target - before) < still ? target : before + (target - before) * step
-        if (!share) continue
-        next[part] = share
-        values[part] = axis.rest + share * (share < 0 ? axis.rest - axis.min : axis.max - axis.rest)
-      }
-      current = next
-      return values
+      return updateSpeech(atMs, rig, acting).values
     }
   }
 }

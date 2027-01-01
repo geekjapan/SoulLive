@@ -6,6 +6,8 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { connect as connectLive } from '../src/live.js'
+import { readSettings } from '../src/settings.js'
 import { start } from '../src/server.js'
 import { maxBytes, receiveSpeech, syncSpeech, type OutputStatus, type Snapshot, type SpeechPacket } from '../src/contract.js'
 import { bootName, fileMemory, somebody, type Kept, type Memory, type Run } from '../src/obs/memory.js'
@@ -64,6 +66,10 @@ test('配信用のポートには操作画面・変更経路・操作キーを�
   const html = await (await fetch(live.output)).text()
   assert.doesNotMatch(html, /control|button|input|fieldset|<a /)
   assert(!html.includes(key))
+  const firstPaint = await fetch(live.output + 'obs/start.js')
+  assert.equal(firstPaint.status, 200)
+  assert.match(firstPaint.headers.get('content-type') ?? '', /javascript/)
+  assert.match(await firstPaint.text(), /export function firstOutputPaint/)
   for (const path of ['control.js', 'control.css', 'contract.js', 'model/inspect.js', 'output-url', '.env', 'server.js', 'model']) {
     assert.equal((await fetch(live.output + path)).status, 404)
   }
@@ -196,7 +202,7 @@ test('手動固定を部位ごとに解除すると追跡・AI・待機の順に
 
 test('再接続した出力は取消世代と現在時刻を受け取り、次の発話だけを受理する', async t => {
   const { live, load, listen } = await open(t)
-  const bytes = header()
+  const bytes = header(2, 16, [yaw])
   const modelId = idOf(bytes)
   await load(bytes)
   const { sessionId } = live
@@ -206,13 +212,22 @@ test('再接続した出力は取消世代と現在時刻を受け取り、次�
   let state = syncSpeech(undefined, await first.state())
   assert.equal(state.active, null)
   live.perform(modelId, {}, { utteranceId: 'u1', epoch: 0, value: 1 })
-  assert.deepEqual((await first.state()).actor?.pose.mouth, { source: 'speech', value: 1 })
+  const speaking = (await first.state()).actor!
+  assert.deepEqual(speaking.pose.mouth, { source: 'speech', value: 1 })
+  assert.deepEqual(speaking.speechMouth, { epoch: 0, utteranceId: 'u1', fallback: null })
+  live.perform(modelId, { tracking: { mouth: 0 }, ai: { yaw: 10 }, idle: { yaw: 2 } },
+    { utteranceId: 'u1', epoch: 0, value: 1 })
+  const withActing = (await first.state()).actor!
+  assert.deepEqual(withActing.speechMouth?.fallback, { source: 'tracking', value: 0 })
+  assert.deepEqual(withActing.speechActing, { epoch: 0, utteranceId: 'u1', fallback: { yaw: { source: 'idle', value: 2 } } })
 
   assert(live.publishSpeech(sessionId, { kind: 'cancelAll', epoch: 1, atMs: live.now() }))
   state = receiveSpeech(state, await first.until<SpeechPacket>('speech'))
   const cancelled = await first.state()
   assert.equal(syncSpeech(state, cancelled), state)
-  assert.deepEqual(cancelled.actor?.pose, {})
+  assert.deepEqual(cancelled.actor?.pose, { mouth: { source: 'tracking', value: 0 }, yaw: { source: 'idle', value: 2 } })
+  assert.equal(cancelled.actor?.speechActing, undefined)
+  assert.equal(cancelled.actor?.speechMouth, undefined)
   first.close()
 
   // Late work from before the cancellation, another session and a repeated cancellation stay out.
@@ -236,6 +251,28 @@ test('再接続した出力は取消世代と現在時刻を受け取り、次�
   assert(live.publishSpeech(sessionId, { kind: 'end', ...at('u2', 1) }))
   assert.equal(receiveSpeech(state, await again.until<SpeechPacket>('speech')).active, null)
   assert.equal(live.publishSpeech(sessionId, { kind: 'start', ...at('u2', 1) }), null)
+})
+
+test('正常終了後の演技は元の発話IDと破棄した出力用の復元値を保つ', async t => {
+  const { live, load } = await open(t)
+  const bytes = header(2, 16, [yaw])
+  const modelId = idOf(bytes)
+  await load(bytes)
+  const event = { epoch: 0, utteranceId: 'a' }
+  assert(live.publishSpeech(live.sessionId, { ...event, kind: 'start', atMs: live.now() }))
+  live.perform(modelId, { ai: { yaw: 12 }, idle: { yaw: 2 } }, { ...event, value: 1 })
+  assert(live.publishSpeech(live.sessionId, { ...event, kind: 'end', atMs: live.now() }))
+
+  live.perform(modelId, { ai: { yaw: 6 }, idle: { yaw: 2 } })
+  const actor = live.snapshot().actor!
+  assert.deepEqual(actor.pose.yaw, { source: 'ai', value: 6 })
+  assert.deepEqual(actor.speechActing, { ...event, fallback: { yaw: { source: 'idle', value: 2 } } })
+  assert.equal(actor.speechMouth, undefined)
+
+  live.perform(modelId, { idle: { yaw: 2 } })
+  const settled = live.snapshot().actor!
+  assert.deepEqual(settled.pose.yaw, { source: 'idle', value: 2 })
+  assert.equal(settled.speechActing, undefined)
 })
 
 test('同じプロセスの会話側へ、発話ごとの終了か取消を必ず届ける', async t => {
@@ -1347,4 +1384,62 @@ test('出力画面の長期再接続でも server の pages 管理は上限内�
   const ctrl = await listen(origin + '/events')
   const status = await ctrl.until<{ pages: { number: number }[] }>('outputs')
   assert.equal(status.pages[0]?.number, 1, 'reconnected output #1 must stay first in opening order')
+})
+
+test('実軸の固定0は追跡・AIより優先し、解除とモデル再導入で残らない', async t => {
+  const { live, post, load } = await open(t)
+  const bytes = header(2, 16, [yaw, eye])
+  await load(bytes)
+  const { model, loadRevision } = live.snapshot().actor!
+  const cmd = { modelId: model.id, loadRevision, part: 'yaw', value: 0 }
+  assert.equal(await post('/manual', cmd), 204)
+  assert.equal(await post('/manual', { ...cmd, part: 'leftEye' }), 204)
+  assert.equal(await post('/manual', { ...cmd, part: 'rightEye' }), 400)
+  assert.equal(await post('/manual', { ...cmd, value: 31 }), 400)
+  live.perform(model.id, { tracking: { yaw: 9 }, ai: { leftEye: 0.8 } })
+  assert.deepEqual(live.snapshot().actor?.pose.yaw, { value: 0, source: 'manual' })
+  assert.deepEqual(live.snapshot().actor?.pose.leftEye, { value: 0, source: 'manual' })
+  for (const part of ['yaw', 'leftEye']) assert.equal(await post('/manual', { ...cmd, part, value: null }), 204)
+  assert.deepEqual(live.snapshot().actor?.pose.yaw, { value: 9, source: 'tracking' })
+  assert.deepEqual(live.snapshot().actor?.pose.leftEye, { value: 0.8, source: 'ai' })
+  assert.equal(await post('/manual', cmd), 204)
+  await load(header(2, 16, [eye]))
+  await load(bytes)
+  assert.deepEqual(live.snapshot().actor?.manual, {})
+  assert.equal(await post('/manual', cmd), 409)
+})
+
+test('人物設定は操作用POSTだけで保存・復元し、配信には渡さない', async t => {
+  const { live, headers, origin, post, listen } = await open(t)
+  let stored = readSettings({ version: 1, mode: 'manual' })
+  let writable = true
+  const joined = connectLive(live, {
+    runtime: '.', models: '.',
+    settings: { load: () => stored, save: next => { if (!writable) return false; stored = readSettings(next); return true } }
+  })
+  t.after(joined.close)
+  const requestCard = (body: object) => fetch(origin + '/persona', { method: 'POST', headers, body: JSON.stringify(body) })
+  const original = joined.conversation.card
+  const custom = '人物設定の非公開テスト文字列'
+  assert.equal(await post('/persona', { card: custom }, {}), 403)
+  assert.equal(await post('/persona', { card: '' }), 400)
+  assert.equal(await post('/persona', { card: 'あ'.repeat(501) }), 400)
+  assert.equal(await post(live.output + 'persona', { card: custom }), 405)
+  assert.equal((await fetch(live.output + 'persona')).status, 404)
+  writable = false
+  assert.equal((await requestCard({ card: custom })).status, 500)
+  assert.equal(joined.conversation.card, original)
+  writable = true
+  const result = await (await requestCard({ card: custom })).json()
+  assert.equal(result.card, custom)
+  assert.equal(result.customized, true)
+  assert.equal(stored?.mode, 'manual')
+  assert.equal(stored?.card, custom)
+  assert.equal(joined.conversation.card, custom)
+  const output = await listen(live.output + 'events')
+  assert(!JSON.stringify(await output.state()).includes(custom))
+  assert.equal((await requestCard({ card: null })).status, 200)
+  assert.equal(joined.conversation.card, original)
+  assert.equal(stored?.card, undefined)
+  assert.equal((await (await requestCard({})).json()).customized, false)
 })

@@ -1,4 +1,4 @@
-import type { Begin, Missed, Reserved, SpeechEvent } from '../contract.js'
+import type { Begin, Missed, Reserved, SpeechEvent, OutputSpeech, SpeechIdentity } from '../contract.js'
 
 /** The part of a Snapshot that places speech: the session, its clock when this was sent, and what was issued. */
 export interface Session {
@@ -42,6 +42,8 @@ export interface Options<Sound> {
   voice: Voice<Sound>
   /** An empty string clears the caption. */
   caption: (text: string) => void
+  /** The accepted start when it is due, or undefined when that page gives it up. */
+  speechPose?: (speech?: OutputSpeech) => void
   load: (audioId: string, signal: AbortSignal) => Promise<ArrayBuffer>
   /** The page's monotonic clock in milliseconds. */
   now: () => number
@@ -54,6 +56,7 @@ interface Loading<Sound> { control: AbortController, sound: Promise<Sound> }
 interface Utterance extends Id {
   timers: NodeJS.Timeout[]
   offsetMs: number
+  started?: OutputSpeech
 }
 /** The page may not be able to sound yet when it is asked to begin. */
 const retryMs = 20
@@ -72,6 +75,7 @@ export class Receiver<Sound> {
   #seen = new Set<string>()
   #reserved = new Map<string, Loading<Sound>>()
   #active: Utterance | undefined
+  #ending: SpeechIdentity | undefined
   /** What was begun: sounding, or due after the one that sounds. */
   #voices = new Map<string, { playing: Playing, offsetMs: number, end?: NodeJS.Timeout }>()
   #begun = new Set<string>()
@@ -188,22 +192,36 @@ export class Receiver<Sound> {
       }
       const ended = this.#active
       if (ended?.utteranceId === packet.utteranceId) {
-        this.#at(ended, packet.atMs, () => this.#clearCaption())
+        if (ended.started) {
+          const { sessionId, utteranceId, epoch } = ended.started
+          this.#ending = { sessionId, utteranceId, epoch }
+        }
+        this.#at(ended, packet.atMs, () => this.#clearActive(true))
       }
     }
   }
 
   #start({ utteranceId, epoch, atMs, caption = '', captions = [{ atMs: 0, text: caption }] }:
-      Extract<Packet, { kind: 'start' }>, { joinedAtMs, offsetMs }: { joinedAtMs: number, offsetMs: number }) {
+      Extract<Packet, { kind: 'start' }>, { id: sessionId, joinedAtMs, offsetMs }: { id: string, joinedAtMs: number, offsetMs: number }) {
     const repeated = this.#seen.has(utteranceId)
     this.#seen.add(utteranceId)
     if (repeated || !this.#shown || !(atMs >= joinedAtMs)) return
-    this.#clearCaption()
+    if (this.#active) {
+      const ended = this.#active.utteranceId === this.#ending?.utteranceId
+      if (!ended) this.#ending = undefined
+      this.#clearActive(ended)
+    }
     // What is seen goes by the same estimate of the clock as the voice, so neither runs ahead of the other.
-    const utterance = this.#active = { utteranceId, epoch, timers: [], offsetMs: this.#voices.get(utteranceId)?.offsetMs ?? offsetMs }
+    const utterance: Utterance = this.#active = { utteranceId, epoch, timers: [], offsetMs: this.#voices.get(utteranceId)?.offsetMs ?? offsetMs }
     for (const { atMs: after, text } of captions) {
       this.#at(utterance, atMs + after, () => this.#options.caption(text))
     }
+    this.#at(utterance, atMs, () => {
+      const previous = this.#ending
+      this.#ending = undefined
+      utterance.started = { sessionId, utteranceId, epoch, ...previous && { previous } }
+      this.#options.speechPose?.(utterance.started)
+    })
   }
 
   #load(audioId: string): Loading<Sound> {
@@ -250,17 +268,26 @@ export class Receiver<Sound> {
     this.#voices.delete(utteranceId)
   }
 
-  #clearCaption() {
-    this.#active?.timers.forEach(clearTimeout)
-    if (this.#active) this.#options.caption('')
+  #clearActive(ending = false) {
+    const active = this.#active
+    if (!active) return
+    active.timers.forEach(clearTimeout)
     this.#active = undefined
+    this.#options.caption('')
+    if (ending && active.started) {
+      const { sessionId, utteranceId, epoch } = active.started
+      this.#ending = { sessionId, utteranceId, epoch }
+      this.#options.speechPose?.({ ...active.started, ending: true })
+    } else this.#options.speechPose?.()
   }
 
   /** Ends everything that is heard, seen or due. */
   #drop() {
+    this.#ending = undefined
     for (const voice of this.#voices.values()) clearTimeout(voice.end)
     this.#options.voice.quiet()
     this.#voices.clear()
-    this.#clearCaption()
+    if (this.#active) this.#clearActive()
+    else this.#options.speechPose?.()
   }
 }

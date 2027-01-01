@@ -44,6 +44,10 @@ export function resolvePart(part: Part, inputs: Inputs, speechMouth?: number) {
 }
 /** Parts without an entry return to the model's rest value. */
 export type Pose = Partial<Record<Part, { source: Source | 'speech', value: number }>>
+export type ActingFallback = Partial<Record<Part, NonNullable<Pose[Part]> | null>>
+
+export interface SpeechIdentity { sessionId: string, epoch: number, utteranceId: string }
+export type OutputSpeech = SpeechIdentity & { ending?: true, previous?: SpeechIdentity }
 
 export type SpeechEvent =
   // caption is the text to show. audioId is an opaque reference owned by the speech side, never a path or URL.
@@ -102,11 +106,20 @@ export interface Snapshot {
     loadRevision: number
     manual: Values
     pose: Pose
+    /** Identifies a speech pose and carries the resolved mouth for outputs that did not take its start. */
+    speechMouth?: Omit<SpeechIdentity, 'sessionId'> & { fallback: Pose['mouth'] | null }
+    /** Only AI axes actually selected for an utterance, including its natural release. */
+    speechActing?: Omit<SpeechIdentity, 'sessionId'> & {
+      fallback: ActingFallback
+      carry?: Omit<SpeechIdentity, 'sessionId'> & { own: ActingFallback, prior: ActingFallback }
+    }
   }
 }
 
 export interface ManualCommand {
   modelId: ModelId
+  /** The model installation this page drew. Older clients may omit it. */
+  loadRevision?: number
   part: Part
   /** null releases the manual hold and returns the part to the next source. */
   value: number | null

@@ -128,7 +128,7 @@ try {
   await mode('AI').dispatchEvent('click')
   await pressed('AI')
   await when(() => share('yaw') > 0.35, '途中からの演技', 2000)
-  await desk.getByText('発話を停止').dispatchEvent('click')
+  await desk.locator('#operator').locator('button.stop').dispatchEvent('click')
   result.backAfterStopMs = await when(noAiOrSpeech, '停止後の戻り', 1500)
 
   // Next utterance after stop runs cleanly with zero residue from the stopped utterance.

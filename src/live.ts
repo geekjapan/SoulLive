@@ -1,7 +1,7 @@
 import type { Mode } from './contract.js'
 import { maxSamples } from './conversation/audio.js'
 import { chibi } from './conversation/chibi.js'
-import { Conversation, type Reply, type Turn } from './conversation/session.js'
+import { Conversation, defaultCard, readCard, type Reply, type Turn } from './conversation/session.js'
 import { steady } from './conversation/steady.js'
 import { createActor } from './performance/act.js'
 import { createIdle } from './performance/idle.js'
@@ -54,20 +54,23 @@ export function connect(live: Live, { runtime, models, timeoutMs, settings }: Op
   const idler = createIdle()
   const tracker = createTracker()
   const restored = settings?.load()
+  let card = restored?.card
+  conversation.setCard(card)
   let neutral: Channels = restored ? { ...restored.neutral } : {}
   let tuning: FaceTuning = restored
     ? { sensitivity: restored.tuning.sensitivity, inverted: { ...restored.tuning.inverted } }
     : { sensitivity: defaultTuning.sensitivity, inverted: {} }
   if (restored && restored.mode !== live.snapshot().mode) live.setMode(restored.mode)
-  const persistSettings = () => {
-    settings?.save({
+  const persistSettings = (nextCard: string | null = card ?? null) => {
+    return settings?.save({
       version: 1,
       mode: live.snapshot().mode,
       tuning: { sensitivity: tuning.sensitivity, inverted: { ...tuning.inverted } },
-      neutral: { ...neutral }
+      neutral: { ...neutral },
+      ...nextCard !== null && { card: nextCard }
     })
   }
-  const stopModeListening = live.onMode(() => persistSettings())
+  const stopModeListening = live.onMode(() => { persistSettings() })
   let tuningVersion = 0
   const tuningSeq = new Map<string, number>()
   const currentTuning = () => ({ sessionId, sensitivity: tuning.sensitivity, inverted: { ...tuning.inverted }, version: tuningVersion })
@@ -107,12 +110,14 @@ export function connect(live: Live, { runtime, models, timeoutMs, settings }: Op
     }
     const t = now()
     const idle = snap.mode === 'manual' ? {} : idler.update(t, model.rig)
-    const ai = actor.update(t, model.rig, snap.mode === 'ai' && frame ? { performance: frame.performance, positionMs: frame.positionMs } : undefined)
+    const { values: ai, carry } = actor.updateSpeech(t, model.rig, snap.mode === 'ai' ? frame ?? undefined : undefined)
     const fallback = { ...idle, ...ai }
     // Every tick updates tracking even without a sample so elapsed time handles face-loss return.
     const tracking = tracker.update(t, snap.mode === 'tracking' ? sample : undefined, fallback)
     sample = undefined
-    live.perform(model.id, { tracking, ai, idle }, frame ? { ...frame, value: onAxis(model.rig.mouth, frame.mouth) } : undefined)
+    const mouth = model.rig.mouth
+    live.perform(model.id, { tracking, ai, idle },
+      frame ? { ...frame, value: mouth && onAxis(mouth, frame.mouth) } : undefined, carry)
   }
   speech.attach({
     event(event) {
@@ -219,6 +224,21 @@ export function connect(live: Live, { runtime, models, timeoutMs, settings }: Op
       return epoch === conversation.epoch ? answer(body, epoch) : stopped
     })
   }
+  // Control-only: a read or edit always goes through the authenticated POST gate.
+  live.handle('/persona', 4096, async read => {
+    const change: unknown = JSON.parse((await read()).toString())
+    if (!change || typeof change !== 'object' || Array.isArray(change)) throw new Refusal(400)
+    const keys = Object.keys(change)
+    if (keys.length) {
+      if (keys.length !== 1 || !('card' in change)) throw new Refusal(400)
+      const next = readCard(change.card)
+      if (change.card !== null && next === undefined) throw new Refusal(400)
+      if (persistSettings(next ?? null) === false) throw new Refusal(500)
+      card = next
+      conversation.setCard(card)
+    }
+    return { card: conversation.card, defaultCard, customized: card !== undefined }
+  })
   const stale: Turn = { status: 'dropped', reason: 'stale' }
   accept('/talk', 4096, async (body, epoch) => hear(textOf(body), epoch), stale)
   accept('/hear', maxSamples * 2, async (body, epoch) => {
