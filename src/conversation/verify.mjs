@@ -137,7 +137,7 @@ try {
 
   await type('この返事は途中で止めます。長めに話してください。')()
   await new Promise(resolve => setTimeout(resolve, 50))
-  await desk.getByText('発話を停止').click()
+  await desk.locator('#stop-now').click()
   await desk.locator('#talk-status').filter({ hasText: '停止したため' }).waitFor()
   assert.equal(live.snapshot().speech.epoch, 1)
   results.afterStop = await turn(type('止めてごめんね。次は短く話そう。'))
@@ -148,7 +148,7 @@ try {
   const last = joined.conversation.history()
   await type('これも途中で止めます。長めに話してください。')()
   await new Promise(resolve => setTimeout(resolve, 50))
-  await desk.getByText('発話を停止').click()
+  await desk.locator('#operator').locator('button.stop').click()
   results.afterStoppedCrash = await turn(async () => {
     await type('続けて話そう。')()
     await new Promise(resolve => setTimeout(resolve, 20))
@@ -157,6 +157,7 @@ try {
   assert.deepEqual(joined.conversation.history().slice(0, 6), last.slice(-6))
   assert.equal(live.snapshot().sessionId, sessionId)
   await spokenOut(9)
+  assert.equal(live.snapshot().speech.epoch, 2)
 
   await desk.evaluate(() => window.unplug())
   await desk.locator('#microphone').filter({ hasText: '接続が切れました' }).waitFor()

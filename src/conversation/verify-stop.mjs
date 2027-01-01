@@ -43,7 +43,10 @@ async function desk(context) {
   page.on('pageerror', error => session.errors.push(error.message))
   const sent = []
   page.on('request', request => {
-    if (request.method() === 'POST' && !request.url().endsWith('/page')) sent.push([new URL(request.url()).pathname, request.headers()['x-control-page']])
+    const path = new URL(request.url()).pathname
+    if (request.method() === 'POST' && ['/talk', '/hear', '/say', '/stop'].includes(path)) {
+      sent.push([path, request.headers()['x-control-page']])
+    }
   })
   // One route that stays: with the last one gone the browser would let everything pass that is still held.
   const holds = new Map()

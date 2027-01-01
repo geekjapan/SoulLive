@@ -241,7 +241,7 @@ async function checkSync(desk, page, drawn, select) {
     await wait('start', count + 1)
     await sleep(900)
     stops.push(wall())
-    await desk.getByText('発話を停止').dispatchEvent('click')
+    await desk.locator('#operator').locator('button.stop').dispatchEvent('click')
     await wait('cancelAll', i + 1)
     await sleep(600)
   }

@@ -1,6 +1,7 @@
-import type { Part, Snapshot } from './contract.js'
+import type { ActingFallback, Part, Snapshot, OutputSpeech, SpeechPacket } from './contract.js'
 import { SocketEvents } from './events.js'
 import { openPlayer, type Player } from './model/player.js'
+import { firstOutputPaint } from './obs/start.js'
 
 type Shown = Snapshot & { actor: NonNullable<Snapshot['actor']> }
 const mount = document.querySelector<HTMLElement>('#stage')!
@@ -33,6 +34,8 @@ let soonFrame: number | undefined
 let yielding = false
 let offline = false
 let notice = ''
+let outputSpeech: OutputSpeech | undefined
+let outputSpeechChanged = false
 
 function clearSoon() {
   clearTimeout(soonTimer)
@@ -58,8 +61,12 @@ function listen(events: EventSource | SocketEvents) {
     events.addEventListener(name, event => run((event as MessageEvent<string>).data))
   // The pages have more to do with these. See output.ts and control.ts.
   for (const name of ['client', 'outputs', 'speech', 'reserve', 'begin', 'voice', 'number', 'stopped', 'tuning']) on(name, data => {
-    if (name === 'speech') speechFirst()
-    window.dispatchEvent(new CustomEvent(name, { detail: JSON.parse(data) }))
+    const detail = JSON.parse(data)
+    // A start adds no wait to the normal pose schedule. An end or cancellation gives the browser a chance to clear the
+    // caption before another pose draw. That yield may also cover a start that follows immediately.
+    const kind = name === 'speech' ? (detail as SpeechPacket).kind : undefined
+    if (kind === 'end' || kind === 'cancelAll') speechFirst()
+    window.dispatchEvent(new CustomEvent(name, { detail }))
   })
   on('message', data => {
     latest = JSON.parse(data)
@@ -107,8 +114,25 @@ async function report() {
 function paint(target: Player, state: Shown) {
   const { scene, physics, actor } = state
   const { style, dataset } = target.canvas
-  const pose = Object.entries(actor.pose).map(([part, { value }]) =>
-    ({ uuid: actor.model.rig[part as Part]!.uuid, value }))
+  const accepts = (speech?: Pick<OutputSpeech, 'epoch' | 'utteranceId'>, heard = outputSpeech) => speech &&
+    heard?.sessionId === state.sessionId && heard.epoch === speech.epoch && heard.utteranceId === speech.utteranceId
+  const rejectMouth = !status && (!accepts(actor.speechMouth) || outputSpeech?.ending)
+  const acting = actor.speechActing
+  let alternate: ActingFallback | undefined
+  if (!status && acting) {
+    const carry = acting.carry
+    const own = accepts(acting) || !!outputSpeech?.previous && accepts(acting, outputSpeech.previous)
+    const prior = carry && (accepts(carry) || !!outputSpeech?.previous && accepts(carry, outputSpeech.previous))
+    if (!own) alternate = prior ? carry?.prior : acting.fallback
+    else if (carry && !prior) alternate = carry.own
+  }
+  const pose = Object.entries(actor.pose).flatMap(([key, input]) => {
+    const part = key as Part
+    const value = part === 'mouth' && input.source === 'speech' && rejectMouth ? actor.speechMouth?.fallback
+      : alternate && part in alternate ? alternate[part] : input
+    return value ? [{ uuid: actor.model.rig[part]!.uuid, value: value.value }] : []
+  })
+  outputSpeechChanged = false
   target.drawPose(pose, Math.max(1, Math.round(mount.clientWidth * scene.scale)),
     Math.max(1, Math.round(mount.clientHeight * scene.scale)), physics ? performance.now() : undefined)
   style.width = style.height = scene.scale * 100 + '%'
@@ -202,6 +226,10 @@ function tick() {
 
 async function display() {
   if (!latest) return
+  // A discarded utterance must also leave the picture kept while another model is loading or has failed.
+  if (outputSpeechChanged && player && shown && (loading || attemptOf(shown) !== attemptOf(latest))) {
+    try { paint(player, shown) } catch (error) { stopped(error) }
+  }
   if (loading) {
     redraw = true
     return
@@ -226,9 +254,12 @@ async function display() {
   let next: Player | undefined
   try {
     if (!usable) {
+      const firstPaint = firstOutputPaint()
       const response = await fetch('/model/' + model.id)
       if (!response.ok) throw Error('モデルを取得できません。再読み込みしてください。')
-      next = await openPlayer(new Uint8Array(await response.arrayBuffer()), model.format, model.rig)
+      const bytes = await response.arrayBuffer()
+      if (firstPaint) await firstPaint
+      next = await openPlayer(new Uint8Array(bytes), model.format, model.rig)
       if (latest.actor?.model.id !== model.id) return
       redraw = false
       shown = drawLatest(next)
@@ -310,8 +341,8 @@ function soon() {
 }
 
 /**
- * Speech changes the caption, and the picture that follows takes a while to draw. The browser shows the caption first and
- * draws after that. A covered window has no frames, so there the drawing goes on by itself.
+ * An end or cancellation can clear the caption before the picture that follows takes a while to draw.
+ * A covered window can miss animation frames, so a timer also releases the pending pose.
  */
 function speechFirst() {
   if (yielding) return
@@ -341,6 +372,12 @@ function drawLatest(target: Player) {
   paint(target, state)
   return state
 }
+
+window.addEventListener('output-speech', event => {
+  outputSpeech = (event as CustomEvent<OutputSpeech | undefined>).detail ?? undefined
+  outputSpeechChanged = true
+  soon()
+})
 
 window.addEventListener('client', event => {
   client = (event as CustomEvent<{ id: string }>).detail.id

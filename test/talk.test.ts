@@ -53,6 +53,7 @@ function fakeElement(tag = 'div') {
     textContent: '',
     value: '',
     valueAsNumber: 0,
+    htmlFor: { add() {} },
     disabled: false,
     hidden: false,
     min: '',
@@ -67,7 +68,7 @@ function fakeElement(tag = 'div') {
     append(...items: unknown[]) { children.push(...items) },
     replaceChildren(...items: unknown[]) { children.length = 0; children.push(...items) },
     remove() {},
-    setAttribute() {},
+    setAttribute(name: string, value: string) { if (name === 'class') this.className = value },
     addEventListener(name: string, fn: (event: unknown) => void) {
       const list = listeners.get(name) ?? []
       list.push(fn)
@@ -267,7 +268,7 @@ export const load = async () => ({
   const elements = new Map<string, ReturnType<typeof fakeElement>>([
     ['#file', fakeElement('input')],
     ['#mouth', fakeElement('input')],
-    ['fieldset', fakeElement('fieldset')],
+    ['#manual-mouth', fakeElement('fieldset')],
     ['#notice', fakeElement('p')],
     ['output', fakeElement('output')],
     ['#output-alert', outputAlert],
@@ -277,7 +278,8 @@ export const load = async () => ({
     ['#info', fakeElement('p')],
     ['#face', fakeElement('section')],
     ['#talk', talkHost.host as unknown as ReturnType<typeof fakeElement>],
-    ['#operator', operatorRoot]
+    ['#operator', operatorRoot],
+    ['#stop-now', fakeElement('button')]
   ])
   const doc = {
     querySelector: (selector: string) => elements.get(selector) ?? fakeElement(),
@@ -329,7 +331,7 @@ export const load = async () => ({
   assert.equal(pageCalls, 1)
 
   // Press stop BEFORE the initial /page response returns to control.ts.
-  const stopBtn = buttons.find(b => (b.children as unknown[]).includes('発話を停止'))!
+  const stopBtn = buttons.find(b => b.className === 'stop')!
   assert(stopBtn, 'stop button should be mounted')
   ;(stopBtn.dispatch as (name: string) => void)('click')
   // Wait for /stop to reach server and bump epoch to 1.
@@ -518,7 +520,7 @@ export const load = async () => ({
   const elements = new Map<string, ReturnType<typeof fakeElement>>([
     ['#file', fakeElement('input')],
     ['#mouth', fakeElement('input')],
-    ['fieldset', fakeElement('fieldset')],
+    ['#manual-mouth', fakeElement('fieldset')],
     ['#notice', fakeElement('p')],
     ['output', fakeElement('output')],
     ['#output-alert', outputAlert],
@@ -528,7 +530,8 @@ export const load = async () => ({
     ['#info', fakeElement('p')],
     ['#face', fakeElement('section')],
     ['#talk', talkHost.host as unknown as ReturnType<typeof fakeElement>],
-    ['#operator', operatorRoot]
+    ['#operator', operatorRoot],
+    ['#stop-now', fakeElement('button')]
   ])
   const doc = {
     querySelector: (selector: string) => elements.get(selector) ?? fakeElement(),
@@ -577,9 +580,11 @@ export const load = async () => ({
   await new Promise(resolve => setTimeout(resolve, 40))
   assert.equal(pageCalls, 1)
 
-  const stopBtn = buttons.find(b => (b.children as unknown[]).includes('発話を停止'))!
-  // Stop #1 fires while /page is held; WS delivers cancelAll epoch=1.
-  ;(stopBtn.dispatch as (name: string) => void)('click')
+  const stopBtn = buttons.find(b => b.className === 'stop')!
+  assert(stopBtn, 'panel stop button should be mounted')
+  const upperStop = elements.get('#stop-now')!
+  // The upper stop fires while /page is held; WS delivers cancelAll epoch=1.
+  ;(upperStop.dispatch as (name: string) => void)('click')
   for (const end = Date.now() + 2000; live.snapshot().speech.epoch < 1 && Date.now() < end;) {
     await new Promise(resolve => setTimeout(resolve, 10))
   }
@@ -885,7 +890,7 @@ async function openControl(t: TestContext, unit: string,
   outputAlert.querySelector = () => fakeElement('button')
   const elements = new Map<string, ReturnType<typeof fakeElement>>([
     ['#mouth', fakeElement('input')],
-    ['fieldset', fakeElement('fieldset')],
+    ['#manual-mouth', fakeElement('fieldset')],
     ['#output-alert', outputAlert],
     ['#talk', makeTalkHost().host as unknown as ReturnType<typeof fakeElement>]
   ])
@@ -966,13 +971,18 @@ test('control.ts はカメラの準備中に選んだモードを上書きせず
 
 test('control.ts は送信中の口スライダーを、遅れて届いた姿勢の値へ戻さない', async t => {
   let respond: (() => void) | undefined
-  const { win, elements } = await openControl(t, 'mouth', (path, _init, pass) => path !== '/manual' ? pass()
+  const { live, win, elements } = await openControl(t, 'mouth', (path, _init, pass) => path !== '/manual' ? pass()
     : new Promise<Response>(resolve => { respond = () => resolve(new Response(null, { status: 204 })) }))
-  const pose = (value: number) => win.dispatchEvent(new CustomEvent('pose', { detail: { actor: {
-    model: { id: 'sha256:' + '0'.repeat(64), format: 'inx', rig: { mouth: { uuid: 1, name: 'ParamMouthOpenY', min: 0, max: 1, rest: 0 } } },
-    pose: { mouth: { value, source: 'manual' } },
-    manual: {}
-  } } }))
+  const pose = (value: number) => {
+    const detail = { ...live.snapshot(), actor: {
+      model: { id: 'sha256:' + '0'.repeat(64), format: 'inx', rig: { mouth: { uuid: 1, name: 'ParamMouthOpenY', min: 0, max: 1, rest: 0 } } },
+      loadRevision: 1,
+      pose: { mouth: { value, source: 'manual' } },
+      manual: {}
+    } }
+    win.dispatchEvent(new CustomEvent('snapshot', { detail }))
+    win.dispatchEvent(new CustomEvent('pose', { detail }))
+  }
   const slider = elements.get('#mouth')!
   pose(0.2)
   assert.equal(slider.value, '0.2')
@@ -989,3 +999,57 @@ test('control.ts は送信中の口スライダーを、遅れて届いた姿勢
   pose(0.5)
   assert.equal(slider.value, '0.5', 'once the edit is through, the slider follows the model again')
 })
+
+for (const reload of [false, true]) {
+  test(`手動軸送信に失敗したときは同じ表示世代・同じ軸の待ちだけを捨てる（表示更新: ${reload}）`, async t => {
+    const requests: { part: string, value: number, loadRevision: number }[] = []
+    let rejectFirst!: () => void
+    const { live, win, elements } = await openControl(t, 'failed-axis-' + reload, (path, init, pass) => {
+      if (path !== '/manual') return pass()
+      requests.push(JSON.parse(String(init?.body)))
+      if (requests.length !== 1) return Promise.resolve(new Response(null, { status: 204 }))
+      return new Promise(resolve => {
+        rejectFirst = () => resolve(new Response(null, { status: 500 }))
+      })
+    })
+    const pose = (loadRevision: number) => {
+      const detail = { ...live.snapshot(), actor: {
+        model: { id: 'sha256:' + '0'.repeat(64), format: 'inx', rig: {
+          mouth: { uuid: 1, name: 'ParamMouthOpenY', min: 0, max: 1, rest: 0 },
+          yaw: { uuid: 2, name: 'ParamAngleX', min: -30, max: 30, rest: 0 }
+        } },
+        loadRevision, manual: { mouth: 1 }, pose: { mouth: { source: 'manual', value: 1 } }
+      } }
+      win.dispatchEvent(new CustomEvent('snapshot', { detail }))
+      win.dispatchEvent(new CustomEvent('pose', { detail }))
+    }
+    const input = (element: ReturnType<typeof fakeElement>, value: number) => {
+      element.value = String(value)
+      element.valueAsNumber = value
+      ;(element.oninput as () => void)()
+    }
+    pose(1)
+    const mouth = elements.get('#mouth')!
+    input(mouth, 0.25)
+    input(mouth, 0.75)
+    const revision = reload ? 2 : 1
+    if (reload) {
+      pose(revision)
+      input(mouth, 0.5)
+    }
+    const [row] = elements.get('#manual-axes')!.children as ReturnType<typeof fakeElement>[]
+    const yaw = (row!.children as ReturnType<typeof fakeElement>[]).find(child => child.id === 'manual-yaw')!
+    input(yaw, 10)
+    rejectFirst()
+    await sleep(10)
+    const edits = () => requests.map(({ part, value, loadRevision }) => [part, value, loadRevision])
+    const expected = [['mouth', 0.25, 1], ...(reload ? [['mouth', 0.5, 2]] : []), ['yaw', 10, revision]]
+    assert.deepEqual(edits(), expected)
+    assert.equal(mouth.value, '1')
+    assert.match(String(elements.get('#notice')!.textContent), /変更できません/)
+    input(mouth, 0.5)
+    await sleep(10)
+    assert.deepEqual(edits(), [...expected, ['mouth', 0.5, revision]])
+    assert.equal(elements.get('#notice')!.textContent, '')
+  })
+}

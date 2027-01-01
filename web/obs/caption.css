@@ -31,3 +31,10 @@
   font: 700 clamp(16px, 6vh, 80px)/1.4 system-ui, sans-serif;
 }
 .number[hidden] { display: none; }
+#output-prime {
+  position: fixed;
+  bottom: 0;
+  left: 0;
+  color: rgb(255 255 255 / .02);
+  pointer-events: none;
+}

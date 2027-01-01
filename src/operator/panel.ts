@@ -80,7 +80,7 @@ async function limited<T>(call: () => Promise<T>): Promise<T | undefined> {
   }
 }
 
-export function mountOperator(host: HTMLElement, ports: Ports): Operator {
+export function mountOperator(host: HTMLElement, ports: Ports, emergency?: { button: HTMLButtonElement, status: HTMLElement }): Operator {
   // A shadow root keeps control.ts and control.css from reaching these elements by tag name.
   const root = host.attachShadow({ mode: 'open' })
   const store = () => localStorage
@@ -236,16 +236,22 @@ export function mountOperator(host: HTMLElement, ports: Ports): Operator {
     const stop = el('button', { type: 'button', class: 'stop' }, '発話を停止')
     // Never disabled: a stop must stay available while the connection is in doubt.
     let last = 0
-    stop.addEventListener('click', async () => {
+    const requestStop = async () => {
       const turn = ++last
-      const show = (text: string) => { if (turn === last) liveStatus.textContent = text }
+      const show = (text: string) => {
+        if (turn !== last) return
+        liveStatus.textContent = text
+        if (emergency) emergency.status.textContent = text
+      }
       show('停止を送りました。確認を待っています。')
       const late = setTimeout(show, confirmMs, unconfirmed)
       const outcome = await ports.stop!().catch(() => 'failed')
       clearTimeout(late)
       // An answer that comes late is still an answer.
       show(outcome === 'ok' ? '停止しました。' : unconfirmed + (outcome === 'forbidden' ? newUrl : ''))
-    })
+    }
+    stop.addEventListener('click', requestStop)
+    emergency?.button.addEventListener('click', requestStop)
     live.append(stop)
   } else missing.push('発話の停止')
   if (ports.setMode) {

@@ -5,7 +5,12 @@
 <title>SoulLive | 操作</title>
 <link rel="stylesheet" href="/style.css">
 <link rel="stylesheet" href="/control.css">
-<header><strong>SoulLive</strong> 手動プレビュー</header>
+<header class="control-header">
+  <strong>SoulLive</strong>
+  <button id="stop-now" type="button">発話を停止</button>
+  <p id="stop-now-status" role="status"></p>
+</header>
+<div id="control-scroll">
 <main>
   <section id="stage" aria-label="モデルのプレビュー"></section>
   <section class="panel">
@@ -14,7 +19,9 @@
     <input id="file" type="file" accept=".inp,.inx,.iki">
     <p id="status" role="status"></p>
     <p id="notice" role="alert"></p>
-    <fieldset disabled>
+    <label><input id="physics" type="checkbox" disabled> 物理演算を有効にする</label>
+    <p id="physics-status" role="status">物理演算：無効</p>
+    <fieldset id="manual-mouth" disabled>
       <legend>口の開き</legend>
       <p>動かした値で固定します。発話中は声に合わせて動き、終わると固定した値に戻ります。</p>
       <p id="info">ParamMouthOpenY</p>
@@ -26,6 +33,7 @@
       </div>
       <button data-action="release">手動固定を解除</button>
     </fieldset>
+    <div id="manual-axes"></div>
     <div id="output-alert" role="alert" hidden>
       <p></p>
       <button id="reload">出力を読み直す</button>
@@ -39,10 +47,22 @@
       <p>番号は配信画面のタブ名にも出ます。5 秒間の表示は配信にも映ります。</p>
       <p id="voice-status" role="status"></p>
     </section>
+    <section aria-labelledby="persona-title">
+      <h3 id="persona-title">人物設定</h3>
+      <form id="persona">
+        <fieldset id="persona-controls" disabled>
+          <label for="persona-card">名前・一人称・口調など（500文字まで、1行）</label>
+          <input id="persona-card" type="text" maxlength="500" autocomplete="off">
+          <button>反映して保存</button>
+          <button type="button" id="persona-reset">既定に戻す</button>
+        </fieldset>
+      </form>
+      <p id="persona-status" role="status"></p>
+    </section>
     <section id="talk" aria-labelledby="talk-title">
       <h2 id="talk-title">会話</h2>
       <form>
-        <label for="line">相手の言葉、または話す文章（200 文字まで）</label>
+        <label for="line">相手の言葉・コメント、または話す文章（200 文字まで）</label>
         <input id="line" maxlength="200" autocomplete="off">
         <div>
           <button>AI に返答させる</button>
@@ -85,6 +105,7 @@
     <p>「配信画面」の URL を OBS の URL 欄に貼り付けます。操作用 URL は共有しないでください。</p>
   </section>
 </main>
+</div>
 <script type="module" src="/control.js"></script>
 <script type="module" src="/view.js"></script>
 </html>

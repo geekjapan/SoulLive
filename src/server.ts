@@ -5,8 +5,8 @@ import { once } from 'node:events'
 import { setTimeout as sleep } from 'node:timers/promises'
 import {
   acceptsSpeech, defaultScene, maxBytes, modes, parts, receiveSpeech, resolvePart, sceneLimits, syncSpeech,
-  type Begin, type Format, type Inputs, type Missed, type Mode, type Model, type ModelId, type OutputStatus, type Pose, type Reserved, type Snapshot,
-  type SpeechEvent, type SpeechPacket, type SpeechState, type Values
+  type ActingFallback, type Begin, type Format, type Inputs, type Missed, type Mode, type Model, type ModelId, type OutputStatus, type Pose, type Reserved, type Snapshot,
+  type SpeechEvent, type SpeechPacket, type SpeechIdentity, type SpeechState, type Values
 } from './contract.js'
 import { openSocket, type Client } from './socket.js'
 import { inspectModel } from './model/inspect.js'
@@ -15,6 +15,7 @@ import { settleMs, Turn, type Ability } from './obs/turn.js'
 
 const shared = new Map([
   ['/view.js', 'dist/src/view.js'],
+  ['/obs/start.js', 'dist/src/obs/start.js'],
   ['/events.js', 'dist/src/events.js'],
   ['/model/player.js', 'web/model/player.js'],
   ['/model/iki-player.js', 'web/model/iki-player.js'],
@@ -89,6 +90,9 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
   let inputs: Omit<Inputs, 'manual'> = {}
   let speech: SpeechState = syncSpeech(undefined, { ...state, sentAtMs: 0 })
   let speechMouth: number | undefined
+  let speechActing: Omit<SpeechIdentity, 'sessionId'> | undefined
+  type Carry = Omit<SpeechIdentity, 'sessionId'> & { own: Values, prior: Values }
+  let actingCarry: Carry | undefined
   const utterances = new Set<string>()
   // Every open subscription. An output also has the last result it reported.
   const clients = new Map<Client, { control: boolean, id: string, last?: Report, stopped?: { id: number, outcome: string }[] }>()
@@ -312,6 +316,27 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
       if (actor.model.rig[part] && value) pose[part] = value
     }
     actor.pose = pose
+    const fallback: ActingFallback = {}, own: ActingFallback = {}, prior: ActingFallback = {}
+    if (speechActing) for (const part of parts) {
+      if (pose[part]?.source !== 'ai') continue
+      const layers = { ...inputs, ai: undefined, manual: actor.manual }
+      fallback[part] = resolvePart(part, layers)
+      if (actingCarry) {
+        own[part] = resolvePart(part, { ...layers, ai: actingCarry.own })
+        prior[part] = resolvePart(part, { ...layers, ai: actingCarry.prior })
+      }
+    }
+    if (speechActing && Object.keys(fallback).length) {
+      actor.speechActing = { ...speechActing, fallback }
+      if (actingCarry) {
+        const { utteranceId, epoch } = actingCarry
+        actor.speechActing.carry = { utteranceId, epoch, own, prior }
+      }
+    } else delete actor.speechActing
+    if (pose.mouth?.source === 'speech' && speech.active) {
+      const { utteranceId, epoch } = speech.active
+      actor.speechMouth = { utteranceId, epoch, fallback: resolvePart('mouth', { ...inputs, manual: actor.manual }) }
+    } else delete actor.speechMouth
   }
 
   /**
@@ -319,7 +344,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
    * mouth applies only while its utterance is active. Returns false for a model that is no longer current.
    */
   function perform(modelId: ModelId, next: Omit<Inputs, 'manual'>,
-    mouth?: { utteranceId: string, epoch: number, value: number }) {
+    mouth?: { utteranceId: string, epoch: number, value?: number }, carry?: Carry) {
     const { actor } = state
     if (actor?.model.id !== modelId) return false
     const { rig } = actor.model
@@ -334,9 +359,14 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
     inputs = { tracking: clean(next.tracking), ai: clean(next.ai), idle: clean(next.idle) }
     const speaking = mouth && mouth.epoch === speech.epoch && mouth.utteranceId === speech.active?.utteranceId
     speechMouth = speaking ? clean({ mouth: mouth.value }).mouth : undefined
-    const before = JSON.stringify(actor.pose)
+    // Keep the origin during natural release so late or disconnected outputs never take its tail.
+    if (!Object.keys(inputs.ai ?? {}).length) speechActing = undefined
+    else if (speaking) speechActing = { epoch: mouth.epoch, utteranceId: mouth.utteranceId }
+    actingCarry = carry && speechActing && carry.epoch === speechActing.epoch && carry.utteranceId !== speechActing.utteranceId
+      ? { ...carry, own: clean(carry.own), prior: clean(carry.prior) } : undefined
+    const before = JSON.stringify([actor.pose, actor.speechMouth, actor.speechActing])
     resolvePose()
-    if (JSON.stringify(actor.pose) !== before) commit()
+    if (JSON.stringify([actor.pose, actor.speechMouth, actor.speechActing]) !== before) commit()
     return true
   }
 
@@ -382,6 +412,8 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
     }
     if (event.kind === 'cancelAll') {
       utterances.clear()
+      if (speechActing) inputs.ai = undefined
+      speechActing = actingCarry = undefined
       asked?.settle({})
     }
     const packet = issue(event)
@@ -422,9 +454,10 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
     bytes = next.bytes
     inputs = {}
     speechMouth = undefined
+    speechActing = actingCarry = undefined
   }
   async function change(url: string, req: IncomingMessage) {
-    const { modelId, part, value, x, y, scale, enabled, mode, output } = JSON.parse((await body(req, 256)).toString())
+    const { modelId, loadRevision, part, value, x, y, scale, enabled, mode, output } = JSON.parse((await body(req, 256)).toString())
     const { actor } = state
     // This is about the pages and not about the picture, so the Snapshot stays as it is.
     if (url === '/output/number') return tellOutputs('number')
@@ -454,6 +487,7 @@ export async function start(controlPort = 17615, outputPort = 17616, memory?: Me
       if (url === '/output/reload') {
         actor.loadRevision = state.revision + 1
       } else {
+        if (loadRevision !== undefined && loadRevision !== actor.loadRevision) throw new Refusal(409)
         const name = parts.find(known => known === part)
         const axis = name && actor.model.rig[name]
         if (!axis) throw new Refusal(400)

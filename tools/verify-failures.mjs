@@ -318,11 +318,11 @@ const cases = {
     await slide(0.75)
     await until(desk, () => document.querySelector('#notice').textContent)
     assert.equal(await desk.locator('#mouth').inputValue(), '1')
-    assert.equal(await desk.locator('output').innerText(), '1.00')
+    assert.equal(await desk.locator('#manual-mouth output').innerText(), '1.00')
     await slide(0.5)
     await until(output, () => document.querySelector('canvas').dataset.mouth === '0.5')
     await until(desk, () => !document.querySelector('#notice').textContent)
-    await desk.getByText('手動固定を解除').click()
+    await desk.locator('#manual-mouth [data-action=release]').click()
     const { rest } = session.live.snapshot().actor.model.rig.mouth
     await until(output, rest => Number(document.querySelector('canvas').dataset.mouth) === rest, rest)
     assert.deepEqual(session.live.snapshot().actor.manual, {})
@@ -343,7 +343,7 @@ const cases = {
       await desk.getByText('出力を読み直す').click()
       await desk.waitForTimeout(500)
       assert(session.live.snapshot().actor.loadRevision > loadRevision, await desk.locator('#notice').innerText())
-      assert.equal(await desk.locator('fieldset').evaluate(controls => controls.disabled), true)
+      assert.equal(await desk.locator('#manual-mouth').evaluate(controls => controls.disabled), true)
     }
     await kept(page)
     await outputs(page.desk, false)

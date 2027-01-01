@@ -1,4 +1,4 @@
-import { maxBytes, type ManualCommand, type Missed, type OutputStatus, type Snapshot, type SpeechPacket, type VoiceState } from './contract.js'
+import { maxBytes, type ManualCommand, type Missed, type OutputStatus, type Part, type Snapshot, type SpeechPacket, type VoiceState } from './contract.js'
 import { mountCamera, type TuningState } from './camera.js'
 import { inspectModel } from './model/inspect.js'
 import { openPlayer } from './model/player.js'
@@ -23,14 +23,20 @@ let waitStop: Promise<unknown> = Promise.resolve()
 const headers = () => ({ 'X-Control-Key': key, ...page && { 'X-Control-Page': `${page}.${stops}.${epoch}` } })
 const input = document.querySelector<HTMLInputElement>('#file')!
 const slider = document.querySelector<HTMLInputElement>('#mouth')!
-const controls = document.querySelector('fieldset')!
+const controls = document.querySelector<HTMLFieldSetElement>('#manual-mouth')!
+const extraAxes = document.querySelector('#manual-axes')!
+const physics = document.querySelector<HTMLInputElement>('#physics')!
+const physicsStatus = document.querySelector('#physics-status')!
+let physicsState: boolean | undefined
+let changingPhysics = false
 const statusText = document.querySelector('#notice')!
-const mouthValue = document.querySelector('output')!
+const mouthValue = controls.querySelector('output')!
 const outputAlert = document.querySelector<HTMLElement>('#output-alert')!
 /** What this page has drawn. */
 let actor: Snapshot['actor'] = null
 /** What the service holds now. The two differ while a model is loading and after this page could not draw it. */
-let current: string | undefined
+let current: Snapshot['actor'] = null
+const sameModel = () => actor && current && actor.model.id === current.model.id && actor.loadRevision === current.loadRevision
 
 // Another address differs only behind the #, which alone would leave the old key in use.
 window.addEventListener('hashchange', () => location.reload())
@@ -86,7 +92,9 @@ function numbered(): Promise<void> {
 }
 if (key) numbered().catch(() => {})
 function enable() {
-  controls.disabled = !key || !actor || actor.model.id !== current || input.disabled
+  const disabled = !key || !sameModel() || input.disabled
+  controls.disabled = disabled
+  for (const axis of extraAxes.querySelectorAll('fieldset')) axis.disabled = disabled
 }
 function report(error: unknown) {
   statusText.textContent = error instanceof Error ? error.message : '操作に失敗しました。'
@@ -95,7 +103,8 @@ function report(error: unknown) {
 input.onchange = async () => {
   const file = input.files?.[0]
   if (!file) return
-  input.disabled = controls.disabled = true
+  input.disabled = true
+  enable()
   statusText.textContent = 'モデルを確認中…'
   try {
     const format = file.name.split('.').pop()?.toLowerCase()
@@ -126,41 +135,124 @@ input.onchange = async () => {
   }
 }
 
-let pending: ManualCommand | undefined
-let sending = false
-async function setMouth(value: number | null) {
-  if (!actor) return
-  pending = { modelId: actor.model.id, part: 'mouth', value }
+const pending = new Map<Part, ManualCommand>()
+let sending: ManualCommand | undefined
+async function setManual(part: Part, value: number | null) {
+  if (!actor || !sameModel() || input.disabled) return
+  pending.set(part, { modelId: actor.model.id, loadRevision: actor.loadRevision, part, value })
   if (sending) return
-  sending = true
-  try {
-    while (pending) {
-      const change = pending
-      pending = undefined
+  let failed = false
+  while (pending.size) {
+    const change = pending.values().next().value!
+    pending.delete(change.part)
+    if (!current || change.modelId !== current.model.id || change.loadRevision !== current.loadRevision) continue
+    sending = change
+    try {
       await post('/manual', JSON.stringify(change))
+      if (!failed) statusText.textContent = ''
+    } catch (error) {
+      const queued = pending.get(change.part)
+      if (queued && queued.modelId === change.modelId && queued.loadRevision === change.loadRevision) {
+        pending.delete(change.part)
+      }
+      failed = true
+      report(error)
+    } finally {
+      sending = undefined
+      showManual()
     }
-    statusText.textContent = ''
-  } catch (error) {
-    // Drop what was queued behind the failure. The value the service still has is shown below.
-    pending = undefined
-    report(error)
-  } finally {
-    // Nothing moved the slider while the edits were on their way.
-    sending = false
-    showMouth()
   }
 }
-slider.oninput = () => void setMouth(slider.valueAsNumber)
+slider.oninput = () => void setManual('mouth', slider.valueAsNumber)
 for (const button of controls.querySelectorAll('button')) {
   button.onclick = () => {
     const action = button.dataset.action as 'min' | 'max' | 'rest' | 'release'
-    if (actor) void setMouth(action === 'release' ? null : actor.model.rig.mouth[action])
+    if (actor) void setManual('mouth', action === 'release' ? null : actor.model.rig.mouth[action])
   }
 }
+
+const axisLabels = { yaw: '顔の左右', pitch: '顔の上下', roll: '顔の傾き', leftEye: '左目の開き', rightEye: '右目の開き' } as const
+const axisControls = new Map<Part, { slider: HTMLInputElement, value: HTMLOutputElement, release: HTMLButtonElement }>()
+axisControls.set('mouth', { slider, value: mouthValue, release: controls.querySelector('[data-action=release]')! })
+function makeAxes() {
+  extraAxes.replaceChildren()
+  for (const part of axisControls.keys()) if (part !== 'mouth') axisControls.delete(part)
+  for (const part of Object.keys(axisLabels) as (keyof typeof axisLabels)[]) {
+    if (!actor?.model.rig[part]) continue
+    const row = document.createElement('fieldset')
+    const title = document.createElement('legend')
+    title.textContent = axisLabels[part]
+    const slider = document.createElement('input')
+    slider.type = 'range'
+    slider.id = 'manual-' + part
+    slider.step = 'any'
+    slider.setAttribute('aria-label', title.textContent)
+    slider.oninput = () => void setManual(part, slider.valueAsNumber)
+    const value = document.createElement('output')
+    value.htmlFor.add(slider.id)
+    const release = document.createElement('button')
+    release.textContent = '手動固定を解除'
+    release.dataset.release = part
+    release.setAttribute('aria-label', title.textContent + 'の手動固定を解除')
+    release.onclick = () => void setManual(part, null)
+    axisControls.set(part, { slider, value, release })
+    row.append(title, slider, value, release)
+    extraAxes.append(row)
+  }
+}
+
+function showPhysics() {
+  physics.disabled = !key || physicsState === undefined || changingPhysics
+  if (!changingPhysics) physics.checked = physicsState === true
+  physicsStatus.textContent = changingPhysics ? '物理演算を切り替えています…'
+    : physicsState === true ? '物理演算：有効' : '物理演算：無効'
+}
+physics.onchange = async () => {
+  const enabled = physics.checked
+  changingPhysics = true
+  showPhysics()
+  try {
+    await post('/physics', JSON.stringify({ enabled }), '物理演算を切り替えられませんでした。')
+    // The successful POST can arrive before the corresponding snapshot on the event connection.
+    physicsState = enabled
+  } catch (error) {
+    report(error)
+  } finally {
+    changingPhysics = false
+    showPhysics()
+  }
+}
+
+const personaForm = document.querySelector<HTMLFormElement>('#persona')!
+const personaControls = document.querySelector<HTMLFieldSetElement>('#persona-controls')!
+const personaCard = document.querySelector<HTMLInputElement>('#persona-card')!
+const personaStatus = document.querySelector('#persona-status')!
+async function setPersona(change: { card?: string | null }) {
+  personaControls.disabled = true
+  try {
+    const response = await send('/persona', JSON.stringify(change))
+    if (response.status === 400) throw Error('人物設定は1行で500文字以内の設定を入力してください。')
+    if (!response.ok) throw Error('人物設定を読み込み・保存できません。サービスと設定ファイルを確認してください。')
+    const { card, customized } = await response.json()
+    personaCard.value = card
+    personaStatus.textContent = customized ? '変更した人物設定を使用中です。' : '既定の人物設定を使用中です。'
+  } catch (error) {
+    personaStatus.textContent = error instanceof Error ? error.message : '人物設定を読み込めませんでした。'
+  } finally {
+    personaControls.disabled = false
+  }
+}
+personaForm.onsubmit = event => {
+  event.preventDefault()
+  void setPersona({ card: personaCard.value })
+}
+document.querySelector<HTMLButtonElement>('#persona-reset')!.onclick = () => void setPersona({ card: null })
+if (key) void setPersona({})
+
 for (const [id, path] of [['#reload', '/output/reload'], ['#restore', '/model/restore']] as const) {
   outputAlert.querySelector<HTMLButtonElement>(id)!.onclick = async () => {
     try {
-      await post(path, JSON.stringify({ modelId: current }))
+      await post(path, JSON.stringify({ modelId: current?.model.id }))
       statusText.textContent = ''
     } catch (error) {
       report(error)
@@ -221,11 +313,20 @@ function showVoice() {
       'それでも再開しないときは、' + restart)
 }
 
-function showMouth() {
-  if (!actor) return
-  const value = actor.pose.mouth?.value ?? actor.model.rig.mouth.rest
-  if (!pending && !sending) slider.value = String(value)
-  mouthValue.value = value.toFixed(2)
+function showManual() {
+  for (const [part, ui] of axisControls) {
+    const axis = actor?.model.rig[part]
+    if (!axis) {
+      ui.value.value = '—'
+      continue
+    }
+    const actual = actor?.pose[part]?.value ?? axis.rest
+    ui.slider.min = String(axis.min)
+    ui.slider.max = String(axis.max)
+    if (!pending.has(part) && sending?.part !== part) ui.slider.value = String(actual)
+    ui.value.value = actual.toFixed(2)
+    ui.release.disabled = actor?.manual[part] === undefined
+  }
 }
 const result = ({ ok, status }: Pick<Response, 'ok' | 'status'>) => ok ? 'ok' : status === 403 ? 'forbidden' : 'failed'
 const talk = mountTalk(document.querySelector<HTMLElement>('#talk')!, async (path, body, signal) => {
@@ -276,6 +377,9 @@ const operator = mountOperator(document.querySelector<HTMLElement>('#operator')!
     },
     microphone: talk.microphone
   }
+}, {
+  button: document.querySelector<HTMLButtonElement>('#stop-now')!,
+  status: document.querySelector<HTMLElement>('#stop-now-status')!
 })
 /** The stops that wait for their answer. */
 const halting = new Map<number, (outcome?: Outcome) => void>()
@@ -306,7 +410,9 @@ window.addEventListener('tuning', event => face.applyTuning((event as CustomEven
 window.addEventListener('snapshot', event => {
   const { detail } = event as CustomEvent<Snapshot>
   learn(detail.speech)
-  current = detail.actor?.model.id
+  current = detail.actor
+  physicsState = detail.physics
+  showPhysics()
   enable()
   operator.snapshot(detail)
   operator.mode(detail.mode)
@@ -316,18 +422,17 @@ window.addEventListener('disconnect', event => {
   operator.link((event as CustomEvent<number>).detail === EventSource.CLOSED ? 'closed' : 'lost')
 })
 window.addEventListener('pose', event => {
-  actor = (event as CustomEvent<Snapshot>).detail.actor
+  const next = (event as CustomEvent<Snapshot>).detail.actor
+  const changed = next?.loadRevision !== actor?.loadRevision || next?.model.id !== actor?.model.id
+  actor = next
+  if (changed) makeAxes()
   enable()
+  showManual()
   if (!actor) {
-    mouthValue.value = '—'
     document.querySelector('#info')!.textContent = 'ParamMouthOpenY'
     return
   }
   const { min, max, rest } = actor.model.rig.mouth
-  slider.min = String(min)
-  slider.max = String(max)
-  showMouth()
-  controls.querySelector<HTMLButtonElement>('[data-action=release]')!.disabled = actor.manual.mouth === undefined
   document.querySelector('#info')!.textContent =
     `${actor.model.format.toUpperCase()} · ${actor.model.id.slice(7, 15)}　範囲 ${min} ～ ${max}　初期値 ${rest}`
 })

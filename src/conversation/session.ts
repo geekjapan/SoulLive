@@ -49,6 +49,11 @@ export interface Options {
 
 export const defaultCard = '名前はソウル、年齢は十九歳、一人称はわたし、口調はやわらかいくだけた口調、好きなものは歌とおしゃべり。'
 
+export function readCard(input: unknown): string | undefined {
+  if (typeof input !== 'string' || input.length > 500 || /[\p{Cc}\p{Cf}]/u.test(input)) return undefined
+  return input.trim() || undefined
+}
+
 const late = Symbol('late')
 const cancelled = Symbol('cancelled')
 
@@ -64,6 +69,9 @@ export class Conversation {
   constructor(options: Options) {
     this.#options = { card: defaultCard, allowed: everything, timeoutMs: 20000, turns: 4, id: () => crypto.randomUUID(), ...options }
   }
+
+  get card() { return this.#options.card }
+  setCard(card: string | undefined) { this.#options.card = card ?? defaultCard }
 
   get epoch() { return this.#epoch }
   /** 'down' after an engine failed or timed out: turns answer 'disconnected' until `resume`, and `say` keeps working. */

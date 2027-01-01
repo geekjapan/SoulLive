@@ -7,6 +7,7 @@ let sessionId = ''
 let disconnected = false
 const { receiver, askVoice } = openOutput({
   parent: document.body,
+  speechPose: detail => window.dispatchEvent(new CustomEvent('output-speech', { detail })),
   async load(audioId, signal) {
     const response = await fetch('/audio/' + encodeURIComponent(audioId), { signal })
     if (!response.ok) throw Error('音声を読めません。')

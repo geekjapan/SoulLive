@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { readCard } from './conversation/session.js'
 import { modes, type Mode } from './contract.js'
 import { defaultTuning, readChannels, readTuning, type FaceTuning } from './tracking/face.js'
 import type { Channels } from './tracking/tracker.js'
@@ -9,14 +10,15 @@ export interface SavedSettings {
   mode: Mode
   tuning: FaceTuning
   neutral: Channels
+  card?: string
 }
 
 export interface SettingsStore {
   load(): SavedSettings | undefined
-  save(next: SavedSettings): void
+  save(next: SavedSettings): boolean | void
 }
 
-const allowedKeys = new Set(['version', 'mode', 'tuning', 'neutral'])
+const allowedKeys = new Set(['version', 'mode', 'tuning', 'neutral', 'card'])
 
 /** Validates persisted service settings, filling omitted optional fields with defaults while rejecting invalid values. */
 export function readSettings(input: unknown): SavedSettings | undefined {
@@ -48,7 +50,9 @@ export function readSettings(input: unknown): SavedSettings | undefined {
     neutral = { ...parsed }
   }
 
-  return { version: 1, mode, tuning, neutral }
+  const card = readCard(record.card)
+  if (Object.hasOwn(record, 'card') && card === undefined) return undefined
+  return { version: 1, mode, tuning, neutral, ...card !== undefined && { card } }
 }
 
 /** Persists mode and face tracking calibration/tuning in a local JSON file using atomic rename. */
@@ -74,14 +78,16 @@ export function fileSettings(file: string): SettingsStore {
     },
     save(next: SavedSettings) {
       const valid = readSettings(next)
-      if (!valid) return
+      if (!valid) return false
       try {
         mkdirSync(dirname(file), { recursive: true })
         const temp = `${file}.${process.pid}.tmp`
-        writeFileSync(temp, JSON.stringify(valid, null, 2) + '\n', 'utf8')
+        writeFileSync(temp, JSON.stringify(valid, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
         renameSync(temp, file)
+        return true
       } catch (error) {
         console.error('設定ファイルを保存できません。', error)
+        return false
       }
     }
   }
